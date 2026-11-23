@@ -15,6 +15,14 @@ interface RefreshTokenRepositoryInterface extends OAuth2RefreshTokenRepositoryIn
     public function revokeByAuthCodeId(string $authCodeId): void;
 
     /**
+     * Revoke every refresh token associated with the given auth code ID, for a replay of a code kept in the protocol
+     * cache only: on the primary database, and in each cached copy, every write checked.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function revokeAllByAuthCodeId(string $authCodeId): void;
+
+    /**
      * Creates a new refresh token
      */
     public function getNewRefreshToken(): ?RefreshTokenEntityInterface;

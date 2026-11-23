@@ -15,6 +15,7 @@ declare(strict_types=1);
  */
 namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 
+use DateInterval;
 use DateTimeImmutable;
 use Exception;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -24,6 +25,7 @@ use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Error\Error;
 use SimpleSAML\Module\oidc\Codebooks\DateFormatsEnum;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\AccessTokenEntityInterface;
@@ -36,6 +38,8 @@ use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
 
 #[CoversClass(AccessTokenRepository::class)]
 class AccessTokenRepositoryTest extends TestCase
@@ -310,5 +314,172 @@ class AccessTokenRepositoryTest extends TestCase
         $sut->persistNewAccessToken($this->accessTokenEntityMock);
 
         $sut->revokeByAuthCodeId(self::AUTH_CODE_ID);
+    }
+
+    /**
+     * Persists tokens for the code through a repository on a real cache, and answers it with its cache adapter.
+     *
+     * @param string[] $tokenIds
+     * @return array{0: \SimpleSAML\Module\oidc\Repositories\AccessTokenRepository, 1: FaultyArrayAdapter}
+     */
+    protected function sutWithTokensFor(string $authCodeId, array $tokenIds): array
+    {
+        $adapter = new FaultyArrayAdapter();
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('getAccessTokenDuration')->willReturn(new DateInterval('PT1H'));
+        $sut = $this->sut(
+            moduleConfig: $moduleConfig,
+            protocolCache: new ProtocolCache(new Psr16Cache($adapter)),
+            helpers: new Helpers(),
+        );
+
+        foreach ($tokenIds as $tokenId) {
+            $accessToken = $this->createStub(AccessTokenEntity::class);
+            $accessToken->method('getIdentifier')->willReturn($tokenId);
+            $accessToken->method('getState')->willReturn(
+                ['id' => $tokenId, 'auth_code_id' => $authCodeId] + $this->accessTokenState,
+            );
+            $accessToken->method('getExpiryDateTime')->willReturn(new DateTimeImmutable('+1 hour'));
+            $sut->persistNewAccessToken($accessToken);
+        }
+
+        return [$sut, $adapter];
+    }
+
+    protected function isRowRevoked(string $tokenId): bool
+    {
+        $rows = $this->database->read(
+            'SELECT is_revoked FROM phpunit_oidc_access_token WHERE id = :id',
+            ['id' => $tokenId],
+        )->fetchAll();
+        $this->assertCount(1, $rows);
+
+        return (bool)$rows[0]['is_revoked'];
+    }
+
+    public function testRevokeAllByAuthCodeIdRevokesEveryRowAndEachCachedCopy(): void
+    {
+        $authCodeId = 'replayed_' . bin2hex(random_bytes(8));
+        [$sut] = $this->sutWithTokensFor($authCodeId, ["$authCodeId-cached", "$authCodeId-not-cached"]);
+        [$otherSut] = $this->sutWithTokensFor('another_code', ["$authCodeId-of-another-code"]);
+        $protocolCache = $this->getProtocolCacheOf($sut);
+        $protocolCache->delete($sut->getCacheKey("$authCodeId-not-cached"));
+
+        $sut->revokeAllByAuthCodeId($authCodeId);
+
+        $this->assertTrue($this->isRowRevoked("$authCodeId-cached"));
+        $this->assertTrue($this->isRowRevoked("$authCodeId-not-cached"));
+        $this->assertFalse($this->isRowRevoked("$authCodeId-of-another-code"));
+        // A revoked copy of every row, cached before or not.
+        foreach (["$authCodeId-cached", "$authCodeId-not-cached"] as $tokenId) {
+            $cachedCopy = $protocolCache->get(null, $sut->getCacheKey($tokenId));
+            $this->assertIsArray($cachedCopy);
+            $this->assertTrue($cachedCopy['is_revoked']);
+            $this->assertSame($authCodeId, $cachedCopy['auth_code_id']);
+        }
+        $this->assertFalse(
+            $this->getProtocolCacheOf($otherSut)
+                ->get(null, $sut->getCacheKey("$authCodeId-of-another-code"))['is_revoked'],
+        );
+    }
+
+    public function testRevokeAllByAuthCodeIdFailsWhenACachedCopyCanNotBeRevoked(): void
+    {
+        $authCodeId = 'replayed_' . bin2hex(random_bytes(8));
+        [$sut, $adapter] = $this->sutWithTokensFor($authCodeId, ["$authCodeId-1", "$authCodeId-2"]);
+        $adapter->dropWrites = true;
+
+        try {
+            $sut->revokeAllByAuthCodeId($authCodeId);
+            $this->fail('A cached copy which could not be revoked went unreported.');
+        } catch (OidcServerException $exception) {
+            $this->assertStringContainsString('2 cached copies', $exception->getMessage());
+        }
+
+        // The rows are revoked whatever the cache does.
+        $this->assertTrue($this->isRowRevoked("$authCodeId-1"));
+        $this->assertTrue($this->isRowRevoked("$authCodeId-2"));
+    }
+
+    /**
+     * A failing read looks like a miss: the cleanup must not take it for "nothing cached".
+     */
+    public function testRevokeAllByAuthCodeIdWritesRevokedCopiesWhenCacheReadsFail(): void
+    {
+        $authCodeId = 'replayed_' . bin2hex(random_bytes(8));
+        [$sut, $adapter] = $this->sutWithTokensFor($authCodeId, ["$authCodeId-1"]);
+        $adapter->missReads = true;
+
+        try {
+            $sut->revokeAllByAuthCodeId($authCodeId);
+            $this->fail('A cached copy which could not be read back went unreported.');
+        } catch (OidcServerException) {
+            // The read-back failed too, so the outcome is reported as unknown.
+        }
+
+        $adapter->missReads = false;
+        $cachedCopy = $this->getProtocolCacheOf($sut)->get(null, $sut->getCacheKey("$authCodeId-1"));
+        $this->assertIsArray($cachedCopy);
+        $this->assertTrue($cachedCopy['is_revoked']);
+    }
+
+    public function testFindByIdDoesNotCacheARowFoundOnAMissWhileCodesAreKeptInTheCacheOnly(): void
+    {
+        $tokenId = 'access_token_not_cached_again';
+        $this->accessTokenEntityMock->method('getState')->willReturn(['id' => $tokenId] + $this->accessTokenState);
+        $this->accessTokenEntityMock->method('getIdentifier')->willReturn($tokenId);
+        $this->accessTokenEntityMock->method('getExpiryDateTime')->willReturn(new DateTimeImmutable());
+        $this->accessTokenEntityFactoryMock->method('fromState')->willReturn($this->accessTokenEntityMock);
+        $this->sut()->persistNewAccessToken($this->accessTokenEntityMock);
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool => $artifact === ProtocolArtifactEnum::AuthorizationCode,
+        );
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(null);
+        $protocolCache->expects($this->never())->method('set');
+
+        $this->assertSame(
+            $this->accessTokenEntityMock,
+            $this->sut(moduleConfig: $moduleConfig, protocolCache: $protocolCache)->findById($tokenId),
+        );
+    }
+
+    protected function getProtocolCacheOf(AccessTokenRepository $sut): ProtocolCache
+    {
+        $protocolCache = (new \ReflectionProperty($sut, 'protocolCache'))->getValue($sut);
+        $this->assertInstanceOf(ProtocolCache::class, $protocolCache);
+
+        return $protocolCache;
+    }
+
+    /**
+     * A cache hit written back would overwrite a revocation written in the meantime.
+     */
+    public function testFindByIdDoesNotWriteACacheHitBack(): void
+    {
+        $this->protocolCacheMock->method('get')->willReturn($this->accessTokenState);
+        $this->protocolCacheMock->expects($this->never())->method('set');
+        $this->accessTokenEntityFactoryMock->method('fromState')->willReturn($this->accessTokenEntityMock);
+
+        $this->assertSame($this->accessTokenEntityMock, $this->sut()->findById(self::ACCESS_TOKEN_ID));
+    }
+
+    public function testFindByIdCachesARowFoundOnAMiss(): void
+    {
+        $tokenId = 'access_token_found_on_a_miss';
+        $this->accessTokenEntityMock->method('getState')->willReturn(['id' => $tokenId] + $this->accessTokenState);
+        $this->accessTokenEntityMock->method('getIdentifier')->willReturn($tokenId);
+        $this->accessTokenEntityMock->method('getExpiryDateTime')->willReturn(new DateTimeImmutable());
+        $this->accessTokenEntityFactoryMock->method('fromState')->willReturn($this->accessTokenEntityMock);
+        $this->sut()->persistNewAccessToken($this->accessTokenEntityMock);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(null);
+        $protocolCache->expects($this->once())->method('set');
+
+        $this->assertSame(
+            $this->accessTokenEntityMock,
+            $this->sut(protocolCache: $protocolCache)->findById($tokenId),
+        );
     }
 }

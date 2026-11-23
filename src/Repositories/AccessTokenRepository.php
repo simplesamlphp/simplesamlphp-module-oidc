@@ -130,6 +130,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
     {
         /** @var ?array $data */
         $data = $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
+        $isCacheHit = is_array($data);
 
         if (!is_array($data)) {
             $stmt = $this->database->read(
@@ -151,13 +152,17 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         $accessTokenEntity = $this->accessTokenEntityFactory->fromState($data);
 
-        $this->protocolCache?->set(
-            $accessTokenEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey((string)$accessTokenEntity->getIdentifier()),
-        );
+        // A cache hit is not written back: a concurrent revocation written in the meantime would be overwritten. With
+        // codes kept in the cache only, a row found on a miss is not cached either (see areAuthCodesCacheOnly()).
+        if (!$isCacheHit && !$this->areAuthCodesCacheOnly()) {
+            $this->protocolCache?->set(
+                $accessTokenEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey((string)$accessTokenEntity->getIdentifier()),
+            );
+        }
 
         return $accessTokenEntity;
     }
@@ -193,6 +198,19 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN, 0) as $id) {
             $this->revokeAccessToken((string)$id);
         }
+    }
+
+    /**
+     * {@inheritdoc}
+     * @throws \Exception
+     */
+    public function revokeAllByAuthCodeId(string $authCodeId): void
+    {
+        $this->revokeAllByAuthCodeIdOnPrimary(
+            $authCodeId,
+            $this->helpers->dateTime()->getMaxSecondsOf($this->moduleConfig->getAccessTokenDuration()) +
+            ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+        );
     }
 
     /**

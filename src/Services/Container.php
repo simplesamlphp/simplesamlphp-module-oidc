@@ -101,9 +101,12 @@ use SimpleSAML\Module\oidc\Stores\Session\LogoutTicketStoreBuilder;
 use SimpleSAML\Module\oidc\Stores\Session\LogoutTicketStoreDb;
 use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\ClassInstanceBuilder;
+use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\FederationCache;
 use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
+use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
@@ -214,7 +217,9 @@ class Container implements ContainerInterface
         $this->services[Core::class] = $core;
         $classInstanceBuilder = new ClassInstanceBuilder();
         $this->services[ClassInstanceBuilder::class] = $classInstanceBuilder;
-        $cacheFactory = new CacheFactory($moduleConfig, $loggerService, $classInstanceBuilder);
+        $lockStoreResolver = new LockStoreResolver();
+        $this->services[LockStoreResolver::class] = $lockStoreResolver;
+        $cacheFactory = new CacheFactory($moduleConfig, $loggerService, $classInstanceBuilder, $lockStoreResolver);
         $this->services[CacheFactory::class] = $cacheFactory;
         $federationCache = $cacheFactory->forFederation();
         $this->services[FederationCache::class] = $federationCache;
@@ -268,6 +273,12 @@ class Container implements ContainerInterface
         );
         $this->services[AuthCodeEntityFactory::class] = $authCodeEntityFactory;
 
+        $issuanceContext = new IssuanceContext();
+        $this->services[IssuanceContext::class] = $issuanceContext;
+
+        $consumptionGate = $cacheFactory->forConsumptionGate();
+        $this->services[ConsumptionGate::class] = $consumptionGate;
+
         $authCodeRepository = new AuthCodeRepository(
             $moduleConfig,
             $database,
@@ -275,6 +286,8 @@ class Container implements ContainerInterface
             $clientRepository,
             $authCodeEntityFactory,
             $helpers,
+            $issuanceContext,
+            $consumptionGate,
         );
         $this->services[AuthCodeRepository::class] = $authCodeRepository;
 
@@ -447,6 +460,8 @@ class Container implements ContainerInterface
             $authCodeEntityFactory,
             $refreshTokenIssuer,
             $helpers,
+            $loggerService,
+            $issuanceContext,
         );
         $this->services[AuthCodeGrant::class] = $authCodeGrantFactory->build();
 

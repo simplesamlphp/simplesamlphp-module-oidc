@@ -16,6 +16,14 @@ interface AccessTokenRepositoryInterface extends OAuth2AccessTokenRepositoryInte
     public function revokeByAuthCodeId(string $authCodeId): void;
 
     /**
+     * Revoke every access token associated with the given auth code ID, for a replay of a code kept in the protocol
+     * cache only: on the primary database, and in each cached copy, every write checked.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function revokeAllByAuthCodeId(string $authCodeId): void;
+
+    /**
      * Create a new access token
      *
      * @param \League\OAuth2\Server\Entities\ClientEntityInterface $clientEntity

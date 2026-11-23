@@ -15,6 +15,7 @@ declare(strict_types=1);
  */
 namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 
+use DateInterval;
 use DateTimeImmutable;
 use DateTimeZone;
 use League\OAuth2\Server\Entities\RefreshTokenEntityInterface;
@@ -32,6 +33,9 @@ use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
 use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
 
 /**
  * @covers \SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository
@@ -227,5 +231,97 @@ class RefreshTokenRepositoryTest extends TestCase
         $this->refreshTokenEntityMock->expects($this->once())->method('revoke');
 
         $this->repository->revokeByAuthCodeId(self::AUTH_CODE_ID);
+    }
+
+    public function testRevokeAllByAuthCodeIdRevokesEveryRowAndEachCachedCopy(): void
+    {
+        $authCodeId = 'replayed_' . bin2hex(random_bytes(8));
+        $protocolCache = new ProtocolCache(new Psr16Cache(new FaultyArrayAdapter()));
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('getRefreshTokenDuration')->willReturn(new DateInterval('P1M'));
+        $repository = new RefreshTokenRepository(
+            $moduleConfig,
+            Database::getInstance(),
+            $protocolCache,
+            $this->accessTokenRepositoryMock,
+            $this->refreshTokenEntityFactoryMock,
+            new Helpers(),
+        );
+        foreach (['cached', 'not-cached'] as $suffix) {
+            $repository->persistNewRefreshToken(new RefreshTokenEntity(
+                "$authCodeId-$suffix",
+                new DateTimeImmutable('tomorrow', new DateTimeZone('UTC')),
+                $this->accessTokenMock,
+                $authCodeId,
+            ));
+        }
+        $protocolCache->delete($repository->getCacheKey("$authCodeId-not-cached"));
+
+        $repository->revokeAllByAuthCodeId($authCodeId);
+
+        foreach (['cached', 'not-cached'] as $suffix) {
+            $rows = Database::getInstance()->read(
+                'SELECT is_revoked FROM phpunit_oidc_refresh_token WHERE id = :id',
+                ['id' => "$authCodeId-$suffix"],
+            )->fetchAll();
+            $this->assertCount(1, $rows);
+            $this->assertSame(1, (int)$rows[0]['is_revoked']);
+        }
+        // A revoked copy of every row, cached before or not.
+        foreach (['cached', 'not-cached'] as $suffix) {
+            $cachedCopy = $protocolCache->get(null, $repository->getCacheKey("$authCodeId-$suffix"));
+            $this->assertIsArray($cachedCopy);
+            $this->assertTrue($cachedCopy['is_revoked']);
+        }
+    }
+
+    /**
+     * A cache hit written back would overwrite a revocation written in the meantime.
+     */
+    public function testFindByIdDoesNotWriteACacheHitBack(): void
+    {
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn([
+            'id' => self::REFRESH_TOKEN_ID,
+            'access_token_id' => self::ACCESS_TOKEN_ID,
+        ]);
+        $protocolCache->expects($this->never())->method('set');
+        $this->refreshTokenEntityFactoryMock->method('fromState')->willReturn($this->refreshTokenEntityMock);
+        $this->accessTokenRepositoryMock->method('findById')->willReturn($this->accessTokenMock);
+        $repository = new RefreshTokenRepository(
+            new ModuleConfig(),
+            Database::getInstance(),
+            $protocolCache,
+            $this->accessTokenRepositoryMock,
+            $this->refreshTokenEntityFactoryMock,
+            new Helpers(),
+        );
+
+        $this->assertSame($this->refreshTokenEntityMock, $repository->findById(self::REFRESH_TOKEN_ID));
+    }
+
+    public function testFindByIdCachesARowFoundOnAMiss(): void
+    {
+        $refreshToken = new RefreshTokenEntity(
+            'refresh_token_found_on_a_miss',
+            new DateTimeImmutable('tomorrow', new DateTimeZone('UTC')),
+            $this->accessTokenMock,
+        );
+        $this->repository->persistNewRefreshToken($refreshToken);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(null);
+        $protocolCache->expects($this->once())->method('set');
+        $this->refreshTokenEntityFactoryMock->method('fromState')->willReturn($refreshToken);
+        $this->accessTokenRepositoryMock->method('findById')->willReturn($this->accessTokenMock);
+        $repository = new RefreshTokenRepository(
+            new ModuleConfig(),
+            Database::getInstance(),
+            $protocolCache,
+            $this->accessTokenRepositoryMock,
+            $this->refreshTokenEntityFactoryMock,
+            new Helpers(),
+        );
+
+        $this->assertSame($refreshToken, $repository->findById('refresh_token_found_on_a_miss'));
     }
 }

@@ -101,6 +101,7 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
     {
         /** @var ?array $data */
         $data = $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
+        $isCacheHit = is_array($data);
 
         if (!is_array($data)) {
             $stmt = $this->database->read(
@@ -122,13 +123,17 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
 
         $refreshTokenEntity = $this->refreshTokenEntityFactory->fromState($data);
 
-        $this->protocolCache?->set(
-            $refreshTokenEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey((string)$refreshTokenEntity->getIdentifier()),
-        );
+        // A cache hit is not written back: a concurrent revocation written in the meantime would be overwritten. With
+        // codes kept in the cache only, a row found on a miss is not cached either (see areAuthCodesCacheOnly()).
+        if (!$isCacheHit && !$this->areAuthCodesCacheOnly()) {
+            $this->protocolCache?->set(
+                $refreshTokenEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey((string)$refreshTokenEntity->getIdentifier()),
+            );
+        }
 
         return $refreshTokenEntity;
     }
@@ -162,6 +167,19 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN, 0) as $id) {
             $this->revokeRefreshToken((string)$id);
         }
+    }
+
+    /**
+     * {@inheritdoc}
+     * @throws \Exception
+     */
+    public function revokeAllByAuthCodeId(string $authCodeId): void
+    {
+        $this->revokeAllByAuthCodeIdOnPrimary(
+            $authCodeId,
+            $this->helpers->dateTime()->getMaxSecondsOf($this->moduleConfig->getRefreshTokenDuration()) +
+            ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+        );
     }
 
     /**

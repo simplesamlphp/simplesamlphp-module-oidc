@@ -21,6 +21,7 @@ use League\OAuth2\Server\ResponseTypes\RedirectResponse;
 use League\OAuth2\Server\ResponseTypes\ResponseTypeInterface;
 use LogicException;
 use Psr\Http\Message\ServerRequestInterface;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\Interfaces\AccessTokenEntityInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\AuthCodeEntityInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\RefreshTokenEntityInterface;
@@ -28,6 +29,7 @@ use SimpleSAML\Module\oidc\Entities\UserEntity;
 use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\AuthCodeEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
+use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AccessTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AuthCodeRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\RefreshTokenRepositoryInterface;
@@ -59,9 +61,12 @@ use SimpleSAML\Module\oidc\Server\ResponseTypes\Interfaces\AuthTimeResponseTypeI
 use SimpleSAML\Module\oidc\Server\ResponseTypes\Interfaces\NonceResponseTypeInterface;
 use SimpleSAML\Module\oidc\Server\ResponseTypes\Interfaces\SessionIdResponseTypeInterface;
 use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
+use SimpleSAML\Module\oidc\Services\LoggerService;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
+use Throwable;
 
 use function array_key_exists;
 
@@ -165,6 +170,9 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         protected AuthCodeEntityFactory $authCodeEntityFactory,
         protected RefreshTokenIssuer $refreshTokenIssuer,
         protected Helpers $helpers,
+        protected ModuleConfig $moduleConfig,
+        protected LoggerService $loggerService,
+        protected IssuanceContext $issuanceContext,
     ) {
         parent::__construct($authCodeRepository, $refreshTokenRepository, $authCodeTTL);
 
@@ -277,7 +285,11 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             'auth_code_id'          => $authCode->getIdentifier(),
             'scopes'                => $authCode->getScopes(),
             'user_id'               => $authCode->getUserIdentifier(),
-            'expire_time'           => (new DateTimeImmutable())->add($this->authCodeTTL)->getTimestamp(),
+            // With codes kept in the cache only, the code's one deadline, computed before it was persisted: its cache
+            // entries take their TTLs from it too. Otherwise counted from now, after the persist, as before.
+            'expire_time'           => $this->isAuthCodeCacheOnly() ?
+                $authCode->getExpiryDateTime()->getTimestamp() :
+                (new DateTimeImmutable())->add($this->authCodeTTL)->getTimestamp(),
             'code_challenge'        => $authorizationRequest->getCodeChallenge(),
             'code_challenge_method' => $authorizationRequest->getCodeChallengeMethod(),
             'nonce'                 => $authorizationRequest->getNonce(),
@@ -383,6 +395,32 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         ResponseTypeInterface $responseType,
         DateInterval $accessTokenTTL,
     ): ResponseTypeInterface {
+        // A fresh issuance nonce for each redemption, which a code kept in the cache only records when this request
+        // consumes it.
+        $this->issuanceContext->begin();
+
+        try {
+            return $this->respondToAccessTokenRequestWithIssuanceNonce($request, $responseType, $accessTokenTTL);
+        } finally {
+            $this->issuanceContext->end();
+        }
+    }
+
+    /**
+     * With authorization codes kept in the protocol cache only, the code's binding to the client, the redirect URI
+     * and the PKCE proof are checked first, then the evidence of an earlier use, then the code's expiry: tokens are
+     * revoked only on a request which proved it holds the code, and a replay after the expiry still revokes them.
+     * Otherwise the order is the one from before.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \JsonException
+     * @throws \Throwable
+     */
+    protected function respondToAccessTokenRequestWithIssuanceNonce(
+        ServerRequestInterface $request,
+        ResponseTypeInterface $responseType,
+        DateInterval $accessTokenTTL,
+    ): ResponseTypeInterface {
         // OAuth2 implementation
         //[$clientId] = $this->getClientCredentials($request);
 
@@ -447,11 +485,11 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
             $this->validateAuthorizationCode($authCodePayload, $client, $request);
 
-            $scopes = $this->scopeRepository->finalizeScopes(
-                $this->validateScopes($authCodePayload->scopes),
-                $this->getIdentifier(),
+            // With codes kept in the cache only, the scopes come after the replay check: a scope no longer
+            // supported must not keep a replay from its cleanup.
+            $scopes = $this->isAuthCodeCacheOnly() ? null : $this->finalizeAuthorizationCodeScopes(
+                $authCodePayload,
                 $client,
-                $authCodePayload->user_id,
             );
         } catch (LogicException $e) {
             throw OAuthServerException::invalidRequest('code', 'Cannot decrypt the authorization code', $e);
@@ -504,6 +542,11 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                     );
                 }
             }
+        }
+
+        if ($scopes === null) {
+            $this->validateAuthorizationCodeUse($authCodePayload);
+            $scopes = $this->finalizeAuthorizationCodeScopes($authCodePayload, $client);
         }
 
         /** @var array $claims */
@@ -570,10 +613,115 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             throw OidcServerException::serverError('Unexpected auth code repository entity type.');
         }
 
-        // Revoke used auth code
-        $this->authCodeRepository->revokeAuthCode($authCodePayload->auth_code_id);
+        // Consume the used auth code. With codes in the database this revokes it, as before.
+        $isConsumed = $this->authCodeRepository->consumeAuthCode(
+            $authCodePayload->auth_code_id,
+            (int)$authCodePayload->expire_time,
+            $accessToken->getExpiryDateTime()->getTimestamp(),
+        );
+
+        if (!$isConsumed) {
+            // Another request consumed the code first: RFC 6749 section 4.1.2, as on a replay found at the start.
+            $this->loggerService->warning(
+                'An authorization code was redeemed after another request had consumed it: a replay, or a lock ' .
+                'store failure. Revoking the tokens issued for it.',
+                ['client_id' => $client->getIdentifier()],
+            );
+            $this->revokeTokensOfReplayedCode($authCodePayload->auth_code_id, (int)$authCodePayload->expire_time);
+            throw OAuthServerException::invalidGrant('Authorization code has been revoked');
+        }
 
         return $responseType;
+    }
+
+    /**
+     * For authorization codes kept in the protocol cache only: the evidence of an earlier use, then the code's
+     * expiry, once the request proved it holds the code.
+     *
+     * @psalm-param AuthCodePayloadObject $authCodePayload
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function validateAuthorizationCodeUse(object $authCodePayload): void
+    {
+        if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
+            throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+        }
+
+        if ($this->authCodeRepository->isAuthCodeRevoked($authCodePayload->auth_code_id) === true) {
+            // Code is reused, all related tokens must be revoked, per https://tools.ietf.org/html/rfc6749#section-4.1.2
+            $this->revokeTokensOfReplayedCode($authCodePayload->auth_code_id, (int)$authCodePayload->expire_time);
+            throw OAuthServerException::invalidGrant('Authorization code has been revoked');
+        }
+
+        if (time() > $authCodePayload->expire_time) {
+            throw OAuthServerException::invalidGrant('Authorization code has expired');
+        }
+    }
+
+    /**
+     * For authorization codes kept in the protocol cache only. Each step runs whatever the others do: the replay is
+     * recorded in the code's guard, which invalidates the access tokens kept in the cache only for the code, and the
+     * tokens with database rows are revoked. A failure is logged; the request is refused either way, and a later
+     * replay runs the steps again for as long as the evidence lasts.
+     */
+    protected function revokeTokensOfReplayedCode(string $authCodeId, int $deadline): void
+    {
+        try {
+            if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+            }
+            $this->authCodeRepository->recordAuthCodeReplay($authCodeId, $deadline);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'Could not record an authorization code replay in the protocol cache: access tokens kept in the ' .
+                'cache only for the code stay valid until they expire. ' . $exception->getMessage(),
+            );
+        }
+
+        try {
+            if (! is_a($this->accessTokenRepository, AccessTokenRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected access token repository entity type.');
+            }
+            $this->accessTokenRepository->revokeAllByAuthCodeId($authCodeId);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'Could not revoke the access tokens of a replayed authorization code. ' . $exception->getMessage(),
+            );
+        }
+
+        try {
+            if (! is_a($this->refreshTokenRepository, RefreshTokenRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected refresh token repository entity type.');
+            }
+            $this->refreshTokenRepository->revokeAllByAuthCodeId($authCodeId);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'Could not revoke the refresh tokens of a replayed authorization code. ' . $exception->getMessage(),
+            );
+        }
+    }
+
+    /**
+     * @psalm-param AuthCodePayloadObject $authCodePayload
+     * @return \League\OAuth2\Server\Entities\ScopeEntityInterface[]
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    protected function finalizeAuthorizationCodeScopes(
+        object $authCodePayload,
+        OAuth2ClientEntityInterface $client,
+    ): array {
+        return $this->scopeRepository->finalizeScopes(
+            $this->validateScopes($authCodePayload->scopes),
+            $this->getIdentifier(),
+            $client,
+            $authCodePayload->user_id,
+        );
+    }
+
+    protected function isAuthCodeCacheOnly(): bool
+    {
+        return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode);
     }
 
     /**
@@ -611,15 +759,20 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             throw OidcServerException::serverError('Unexpected refresh token repository entity type.');
         }
 
-        if (time() > $authCodePayload->expire_time) {
-            throw OAuthServerException::invalidGrant('Authorization code has expired');
-        }
+        // With codes kept in the protocol cache only, these two come after the PKCE check
+        // (validateAuthorizationCodeUse()).
+        if (!$this->isAuthCodeCacheOnly()) {
+            if (time() > $authCodePayload->expire_time) {
+                throw OAuthServerException::invalidGrant('Authorization code has expired');
+            }
 
-        if ($this->authCodeRepository->isAuthCodeRevoked($authCodePayload->auth_code_id) === true) {
-            // Code is reused, all related tokens must be revoked, per https://tools.ietf.org/html/rfc6749#section-4.1.2
-            $this->accessTokenRepository->revokeByAuthCodeId($authCodePayload->auth_code_id);
-            $this->refreshTokenRepository->revokeByAuthCodeId($authCodePayload->auth_code_id);
-            throw OAuthServerException::invalidGrant('Authorization code has been revoked');
+            if ($this->authCodeRepository->isAuthCodeRevoked($authCodePayload->auth_code_id) === true) {
+                // Code is reused, all related tokens must be revoked, per
+                // https://tools.ietf.org/html/rfc6749#section-4.1.2
+                $this->accessTokenRepository->revokeByAuthCodeId($authCodePayload->auth_code_id);
+                $this->refreshTokenRepository->revokeByAuthCodeId($authCodePayload->auth_code_id);
+                throw OAuthServerException::invalidGrant('Authorization code has been revoked');
+            }
         }
 
         if ($authCodePayload->client_id !== $client->getIdentifier()) {
