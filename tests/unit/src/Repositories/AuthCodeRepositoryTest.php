@@ -822,7 +822,8 @@ class AuthCodeRepositoryTest extends TestCase
     {
         $authCode = $this->issueCacheOnly();
         $codeId = $authCode->getIdentifier();
-        $deadline = time();
+        // A second ahead, so the check before the claim passes even if the clock ticks before it runs.
+        $deadline = time() + 1;
         $lockStore = $this->lockStoreRunningAfterClaim(function () use ($deadline): void {
             while (time() <= $deadline) {
                 usleep(20000);
