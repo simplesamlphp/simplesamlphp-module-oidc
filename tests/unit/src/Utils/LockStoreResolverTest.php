@@ -80,9 +80,6 @@ class LockStoreResolverTest extends TestCase
             'remove failed' => ['memcached://10.255.255.1?remove_failed_servers=1'],
             'replicas' => ['memcached://10.255.255.1?number_of_replicas=1'],
             'buffer writes off' => ['memcached://10.255.255.1?buffer_writes=0'],
-            // The extension reads the string "true" as 0: the client built from it does not buffer, and what is
-            // checked is the client built.
-            'buffer writes as a string' => ['memcached://10.255.255.1?buffer_writes=true'],
         ];
     }
 
@@ -90,6 +87,26 @@ class LockStoreResolverTest extends TestCase
     #[RequiresPhpExtension('memcached')]
     public function testAcceptsMemcachedDsn(string $dsn): void
     {
+        $this->sut()->validate($dsn);
+        $this->addToAssertionCount(1);
+    }
+
+    /**
+     * Builds of the memcached extension read the string "true" for a boolean option differently: 3.4.0 reads it as
+     * 0, the build CI installs as on. What is checked is the client built from the DSN, so the verdict follows it.
+     */
+    #[RequiresPhpExtension('memcached')]
+    public function testJudgesBufferWritesGivenAsAStringByTheClientBuilt(): void
+    {
+        $dsn = 'memcached://10.255.255.1?buffer_writes=true';
+        $client = $this->sut()->buildClient($dsn);
+        $this->assertInstanceOf(\Memcached::class, $client);
+
+        if ((bool)$client->getOption(\Memcached::OPT_BUFFER_WRITES)) {
+            $this->expectException(ConfigurationError::class);
+            $this->expectExceptionMessage('buffer_writes');
+        }
+
         $this->sut()->validate($dsn);
         $this->addToAssertionCount(1);
     }
