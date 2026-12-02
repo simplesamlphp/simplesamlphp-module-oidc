@@ -327,14 +327,17 @@ $config = [
     /**
      * (optional) Protocol artifacts kept in the protocol cache only, without a database row. Empty by default: the
      * database stores every artifact, and the protocol cache (if set) sits in front of it. Keeping authorization
-     * codes in the cache only takes two database writes off every login.
+     * codes in the cache only takes two database writes off every login. Keeping access tokens in the cache only as
+     * well takes one more off every login without a refresh token; it requires AuthorizationCode in the list.
      *
      * Requires the protocol cache adapter above to be MemcachedAdapter or RedisAdapter, and a lock store (next
-     * option). Read "Keeping authorization codes in the cache only" in the configuration documentation first:
-     * switching this on or off has to be coordinated across all nodes, and logins stop while the cache is down.
+     * option). Read "Keeping authorization codes and access tokens in the cache only" in the configuration
+     * documentation first: switching this on or off has to be coordinated across all nodes, and logins stop while
+     * the cache is down.
      */
     ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AccessToken,
     ],
 
     /**

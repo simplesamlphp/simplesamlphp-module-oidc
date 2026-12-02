@@ -348,6 +348,52 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
     }
 
     /**
+     * Whether the code is kept in the protocol cache only, for an access token issued for it to follow the code's
+     * storage: from this request's memory, else from the code's cache keys. A code found in neither is taken to have a
+     * database row, and its token is then stored in the database.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Psr\SimpleCache\InvalidArgumentException
+     */
+    public function isKeptInCacheOnly(string $codeId): bool
+    {
+        if (array_key_exists($codeId, $this->cacheOnlyResidency)) {
+            return $this->cacheOnlyResidency[$codeId];
+        }
+
+        if (!$this->isCacheOnly()) {
+            return false;
+        }
+
+        [$entry, $guard] = $this->readCacheOnlyState($codeId);
+
+        if ($entry === null && $guard === null) {
+            return false;
+        }
+
+        return $this->cacheOnlyResidency[$codeId] = true;
+    }
+
+    /**
+     * The code's part of the validity of an access token kept in the cache only, issued for the code with the given
+     * issuance nonce: the code's entry consumed by the request with that nonce, and its guard clean. Both keys are read
+     * raw, together; a key missing, from an eviction or a failed read, answers false.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Psr\SimpleCache\InvalidArgumentException
+     */
+    public function isConsumedWithIssuanceNonce(string $codeId, string $issuanceNonce): bool
+    {
+        if ($issuanceNonce === '') {
+            return false;
+        }
+
+        [$entry, $guard] = $this->readCacheOnlyState($codeId);
+
+        return $this->showsOwnConsumption($entry, $guard, $issuanceNonce);
+    }
+
+    /**
      * Removes expired auth codes.
      * @throws \Exception
      */
@@ -407,7 +453,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
      * 3. its entry and guard read again: a use found answers a replay, a lost entry or guard server_error, and the
      *    deadline passed in the meantime invalid_grant (the claim then spends the expired code);
      * 4. the consumed entry written with this request's issuance nonce; a write which can not be confirmed answers a
-     *    replay if another request's consumption or a replay is found instead, else server_error;
+     *    replay if another request's consumption or a replay is found instead, goes on if this request's own
+     *    consumption and a clean guard are found (only the read-back missed), else server_error;
      * 5. both read once more: a replay recorded in the meantime, or a consumption by another request, answers a
      *    replay, so that the caller revokes the tokens rather than returning them; anything but this request's
      *    consumed entry and a clean guard is server_error.
@@ -472,14 +519,18 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             );
         } catch (OidcServerException $exception) {
             // Another request's consumption written over this one before its read-back (its lock was lost), or a
-            // replay recorded meanwhile, is a replay; anything else leaves the outcome unknown.
+            // replay recorded meanwhile, is a replay. This request's own consumption found, with a clean guard, means
+            // the write landed and only its read-back missed: confirmed, and checked once more below. Anything else
+            // leaves the outcome unknown.
             [$entry, $guard] = $this->readCacheOnlyState($codeId);
 
             if ($this->showsUseByAnother($entry, $guard, $issuanceNonce)) {
                 return false;
             }
 
-            throw $exception;
+            if (!$this->showsOwnConsumption($entry, $guard, $issuanceNonce)) {
+                throw $exception;
+            }
         }
 
         [$entry, $guard] = $this->readCacheOnlyState($codeId);
@@ -597,6 +648,21 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
         $entryNonce = $entry[self::KEY_CACHE_ONLY_ISSUANCE_NONCE] ?? null;
 
         return !is_string($entryNonce) || !hash_equals($issuanceNonce, $entryNonce);
+    }
+
+    /**
+     * The code consumed by the request with this issuance nonce, and its guard clean.
+     */
+    protected function showsOwnConsumption(?array $entry, ?string $guard, string $issuanceNonce): bool
+    {
+        if ($guard !== self::GUARD_CLEAN || ($entry[self::KEY_CACHE_ONLY_STATUS] ?? null) !== self::STATUS_CONSUMED) {
+            return false;
+        }
+
+        /** @var mixed $entryNonce */
+        $entryNonce = $entry[self::KEY_CACHE_ONLY_ISSUANCE_NONCE] ?? null;
+
+        return $issuanceNonce !== '' && is_string($entryNonce) && hash_equals($entryNonce, $issuanceNonce);
     }
 
     protected function consumedEntryFrom(array $entry): array

@@ -17,8 +17,10 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
+use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Entities\UserEntity;
@@ -27,6 +29,9 @@ use SimpleSAML\Module\oidc\Factories\Entities\AuthCodeEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ScopeEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
+use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
+use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
+use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AccessTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AuthCodeRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\RefreshTokenRepositoryInterface;
@@ -41,8 +46,13 @@ use SimpleSAML\Module\oidc\Server\RequestRules\Rules\CodeVerifierRule;
 use SimpleSAML\Module\oidc\Server\RequestTypes\AuthorizationRequest;
 use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
+use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
+use Symfony\Component\Lock\Store\InMemoryStore;
 
 /**
  * @covers \SimpleSAML\Module\oidc\Server\Grants\AuthCodeGrant
@@ -611,5 +621,142 @@ class AuthCodeGrantTest extends TestCase
         [$entityExpiry, $payloadExpiry] = $this->issueCodeWithASlowPersist(false);
 
         $this->assertGreaterThan($entityExpiry, $payloadExpiry);
+    }
+
+    /**
+     * A redemption through the grant, on real code and access token repositories with codes and access tokens kept in
+     * the protocol cache only: the token the grant issues is bound to its code, so it is valid once the redemption
+     * consumed the code, and refused once a replay of the code is recorded.
+     */
+    public function testCacheOnlyRedemptionIssuesATokenBoundToItsCode(): void
+    {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturn(true);
+        $moduleConfig->method('getAccessTokenDuration')->willReturn(new DateInterval('PT1H'));
+        $moduleConfig->method('getAuthCodeDuration')->willReturn(new DateInterval('PT10M'));
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        // Codes and tokens kept in the cache only never reach the database; the replay's cleanup UPDATEs do.
+        $database = $this->createStub(Database::class);
+        $database->method('applyPrefix')->willReturnArgument(0);
+        $clientRepository = $this->createStub(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($this->clientStub);
+        $helpers = new Helpers();
+        $authCodeRepository = new AuthCodeRepository(
+            $moduleConfig,
+            $database,
+            $protocolCache,
+            $clientRepository,
+            new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
+            $helpers,
+            $this->issuanceContext,
+            new ConsumptionGate(new InMemoryStore()),
+        );
+        $hydratedAccessToken = $this->createStub(AccessTokenEntity::class);
+        $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->method('fromState')->willReturn($hydratedAccessToken);
+        $accessTokenRepository = new AccessTokenRepository(
+            $moduleConfig,
+            $database,
+            $protocolCache,
+            $clientRepository,
+            $accessTokenEntityFactory,
+            $helpers,
+            $authCodeRepository,
+            $this->issuanceContext,
+        );
+
+        // The grant's tokens, as its factory builds them: with whatever code id the grant passes.
+        $issuedAccessTokenFactory = $this->createStub(AccessTokenEntityFactory::class);
+        $issuedAccessTokenFactory->method('fromData')->willReturnCallback(
+            function (
+                string $id,
+                $client,
+                array $scopes,
+                DateTimeImmutable $expiry,
+                $userIdentifier = null,
+                ?string $authCodeId = null,
+            ): AccessTokenEntity {
+                $accessToken = $this->createStub(AccessTokenEntity::class);
+                $accessToken->method('getIdentifier')->willReturn($id);
+                $accessToken->method('getAuthCodeId')->willReturn($authCodeId);
+                $accessToken->method('getExpiryDateTime')->willReturn($expiry);
+                $accessToken->method('getState')->willReturn([
+                    'id' => $id,
+                    'scopes' => '["openid"]',
+                    'expires_at' => $expiry->format('Y-m-d H:i:s'),
+                    'user_id' => (string)$userIdentifier,
+                    'client_id' => self::CLIENT_ID,
+                    'is_revoked' => false,
+                    'auth_code_id' => $authCodeId,
+                    'requested_claims' => '[]',
+                ]);
+
+                return $accessToken;
+            },
+        );
+        $requestRulesManager = $this->createStub(RequestRulesManager::class);
+        $requestRulesManager->method('check')->willReturnCallback(function (): ResultBag {
+            $resultBag = new ResultBag();
+            $resultBag->add(new Result(ClientIdRule::class, $this->clientStub));
+            $resultBag->add(new Result(ClientAuthenticationRule::class, null));
+            $resultBag->add(new Result(CodeVerifierRule::class, self::CODE_VERIFIER));
+
+            return $resultBag;
+        });
+        $scopeRepository = $this->createStub(ScopeRepositoryInterface::class);
+        $scopeRepository->method('getScopeEntityByIdentifier')->willReturnCallback(
+            fn(string $identifier): ScopeEntity => new ScopeEntity($identifier),
+        );
+        $scopeRepository->method('finalizeScopes')->willReturnArgument(0);
+        $grant = new AuthCodeGrant(
+            $authCodeRepository,
+            $accessTokenRepository,
+            $this->refreshTokenRepositoryMock,
+            new DateInterval('PT10M'),
+            $requestRulesManager,
+            $this->requestParamsResolverStub,
+            $issuedAccessTokenFactory,
+            $this->authCodeEntityFactoryStub,
+            $this->refreshTokenIssuerStub,
+            $helpers,
+            $moduleConfig,
+            $this->loggerServiceMock,
+            $this->issuanceContext,
+        );
+        $grant->setEncryptionKey($this->encryptionKey);
+        $grant->setScopeRepository($scopeRepository);
+
+        $codeId = 'code_' . bin2hex(random_bytes(16));
+        $deadline = time() + 600;
+        $authCodeRepository->persistNewAuthCode(new AuthCodeEntity(
+            $codeId,
+            $this->clientStub,
+            [new ScopeEntity('openid')],
+            (new DateTimeImmutable())->setTimestamp($deadline),
+            'user-id',
+            self::REDIRECT_URI,
+            null,
+        ));
+        $request = $this->tokenRequest(['auth_code_id' => $codeId, 'expire_time' => $deadline]);
+        $issued = [];
+        $responseType = $this->createStub(ResponseTypeInterface::class);
+        $responseType->method('setAccessToken')->willReturnCallback(function ($accessToken) use (&$issued): void {
+            $issued[] = $accessToken;
+        });
+
+        $grant->respondToAccessTokenRequest($request, $responseType, new DateInterval('PT1H'));
+
+        $this->assertCount(1, $issued);
+        $this->assertInstanceOf(AccessTokenEntity::class, $issued[0]);
+        $tokenId = $issued[0]->getIdentifier();
+        $this->assertSame($codeId, $issued[0]->getAuthCodeId());
+        $this->assertFalse($accessTokenRepository->isAccessTokenRevoked($tokenId));
+
+        // A replay of the code: refused, and the token issued for it is refused from then on.
+        $this->assertOAuthError(
+            'invalid_grant',
+            fn() => $grant->respondToAccessTokenRequest($request, $responseType, new DateInterval('PT1H')),
+        );
+        $this->assertTrue($accessTokenRepository->isAccessTokenRevoked($tokenId));
     }
 }

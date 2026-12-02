@@ -856,6 +856,73 @@ class AuthCodeRepositoryTest extends TestCase
     }
 
     /**
+     * The consumed entry lands, but its read-back misses: the recovery read finds this request's own consumption and
+     * a clean guard, which confirms it, so the request does not end in an error while its token is valid.
+     */
+    public function testCacheOnlyConsumptionWhoseReadBackMissesButWhoseWriteLandedIsConfirmed(): void
+    {
+        $sut = $this->sut();
+        $authCode = $this->issueCacheOnly($sut);
+        $codeId = $authCode->getIdentifier();
+        $issuanceNonce = (string)$this->issuanceContext->getNonce();
+        $entryKey = ProtocolCache::keyFor(...$sut->getEntryCacheKeyElements($codeId));
+        $this->cacheAdapter->afterSave = function (string $key) use ($entryKey): void {
+            if ($key !== $entryKey) {
+                return;
+            }
+
+            $this->cacheAdapter->afterSave = null;
+            $reads = 0;
+            $this->cacheAdapter->beforeRead = function () use (&$reads): void {
+                // The write's own read-back misses; every later read is served.
+                $this->cacheAdapter->missReads = ++$reads === 1;
+            };
+        };
+
+        $this->assertTrue($sut->consumeAuthCode($codeId, time() + 600));
+
+        $this->cacheAdapter->beforeRead = null;
+        $this->cacheAdapter->missReads = false;
+        $this->assertTrue($sut->isConsumedWithIssuanceNonce($codeId, $issuanceNonce));
+    }
+
+    /**
+     * After the recovery read confirmed this request's consumption, the final read still runs: a replay recorded in
+     * between is a replay, so that the caller revokes the tokens rather than returning them.
+     */
+    public function testCacheOnlyConsumptionConfirmedByItsRecoveryReadStillFindsALaterReplay(): void
+    {
+        $sut = $this->sut();
+        $authCode = $this->issueCacheOnly($sut);
+        $codeId = $authCode->getIdentifier();
+        $entryKey = ProtocolCache::keyFor(...$sut->getEntryCacheKeyElements($codeId));
+        $this->cacheAdapter->afterSave = function (string $key) use ($sut, $codeId, $entryKey): void {
+            if ($key !== $entryKey) {
+                return;
+            }
+
+            $this->cacheAdapter->afterSave = null;
+            $reads = 0;
+            $this->cacheAdapter->beforeRead = function () use ($sut, $codeId, &$reads): void {
+                $reads++;
+                // 1: the write's own read-back, which misses; 2 and 3: the recovery read of the entry and the guard;
+                // 4 and 5: the final read, before whose guard read a replay is recorded.
+                $this->cacheAdapter->missReads = $reads === 1;
+                if ($reads === 4) {
+                    $this->cacheAdapter->beforeRead = null;
+                    $this->protocolCache->set(
+                        AuthCodeRepository::GUARD_REPLAYED,
+                        600,
+                        ...$sut->getGuardCacheKeyElements($codeId),
+                    );
+                }
+            };
+        };
+
+        $this->assertFalse($sut->consumeAuthCode($codeId, time() + 600));
+    }
+
+    /**
      * Runs the callback once, after this request's consumed entry is written and read back, before the final read:
      * what another request, or an eviction, does in between.
      */
@@ -1106,5 +1173,59 @@ class AuthCodeRepositoryTest extends TestCase
         $this->expectException(OidcServerException::class);
 
         $sut->recordAuthCodeReplay($authCode->getIdentifier(), time() + 300);
+    }
+
+    public function testIsKeptInCacheOnlyFromTheRequestsMemoryElseFromTheCodesCacheKeys(): void
+    {
+        $authCode = $this->issueCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $codeWithARow = $this->newAuthCode();
+        $this->sut(false)->persistNewAuthCode($codeWithARow);
+        $anotherRequest = $this->sut();
+
+        $this->assertTrue($anotherRequest->isKeptInCacheOnly($codeId));
+        // A code with a row, or found nowhere, is taken to have a row.
+        $this->assertFalse($anotherRequest->isKeptInCacheOnly($codeWithARow->getIdentifier()));
+        $this->assertFalse($anotherRequest->isKeptInCacheOnly('code_found_nowhere'));
+        // Known to this request: from its memory, whatever the cache holds now.
+        $this->protocolCache->delete(...$anotherRequest->getEntryCacheKeyElements($codeId));
+        $this->protocolCache->delete(...$anotherRequest->getGuardCacheKeyElements($codeId));
+        $this->assertTrue($anotherRequest->isKeptInCacheOnly($codeId));
+        // With codes in the database, no code is.
+        $this->assertFalse($this->sut(false)->isKeptInCacheOnly($codeId));
+    }
+
+    public function testIsConsumedWithIssuanceNonce(): void
+    {
+        $sut = $this->sut();
+        $authCode = $this->issueCacheOnly($sut);
+        $codeId = $authCode->getIdentifier();
+        $deadline = $authCode->getExpiryDateTime()->getTimestamp();
+        $issuanceNonce = (string)$this->issuanceContext->getNonce();
+
+        $this->assertFalse($sut->isConsumedWithIssuanceNonce($codeId, $issuanceNonce));
+
+        $this->assertTrue($sut->consumeAuthCode($codeId, $deadline));
+
+        $this->assertTrue($sut->isConsumedWithIssuanceNonce($codeId, $issuanceNonce));
+        $this->assertFalse($sut->isConsumedWithIssuanceNonce($codeId, 'another nonce'));
+        $this->assertFalse($sut->isConsumedWithIssuanceNonce($codeId, ''));
+
+        $sut->recordAuthCodeReplay($codeId, $deadline);
+
+        $this->assertFalse($sut->isConsumedWithIssuanceNonce($codeId, $issuanceNonce));
+    }
+
+    public function testIsConsumedWithIssuanceNonceNeedsBothKeys(): void
+    {
+        $sut = $this->sut();
+        $authCode = $this->issueCacheOnly($sut);
+        $codeId = $authCode->getIdentifier();
+        $issuanceNonce = (string)$this->issuanceContext->getNonce();
+        $this->assertTrue($sut->consumeAuthCode($codeId, $authCode->getExpiryDateTime()->getTimestamp()));
+
+        $this->protocolCache->delete(...$sut->getGuardCacheKeyElements($codeId));
+
+        $this->assertFalse($sut->isConsumedWithIssuanceNonce($codeId, $issuanceNonce));
     }
 }

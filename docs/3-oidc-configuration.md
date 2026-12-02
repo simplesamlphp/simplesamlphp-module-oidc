@@ -19,21 +19,27 @@ It complements the inline comments in `config/module_oidc.php`.
 
 The configured database is the primary storage for protocol artifacts:
 access tokens, authorization codes, refresh tokens, clients, and user
-records, unless authorization codes are kept in the cache only (below). In
+records, unless authorization codes or access tokens are kept in the cache
+only (below). In
 production, you should also configure a cache in front of the DB to improve
 performance during traffic spikes.
 
 Caching uses Symfony Cache, so any compatible adapter can be used. See the
 `module_oidc.php` configuration file for adapter selection and parameters.
 
-### Keeping authorization codes in the cache only
+### Keeping authorization codes and access tokens in the cache only
 
 With the protocol cache in front of the database, the reads of a login come
 from the cache, but each login still writes the authorization code to the
-database twice: when the code is issued, and when it is redeemed. With
-`ProtocolArtifactEnum::AuthorizationCode` in
+database twice, when the code is issued and when it is redeemed, and the access
+token once. With `ProtocolArtifactEnum::AuthorizationCode` in
 `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes are kept in
-the protocol cache only, and these two writes are gone. It is off by default.
+the protocol cache only, and the two writes of the code are gone. With
+`ProtocolArtifactEnum::AccessToken` in the list as well, new access tokens are
+kept in the cache only too, except those for which a refresh token is issued
+(see [Access tokens in the cache only](#access-tokens-in-the-cache-only)).
+`AccessToken` requires `AuthorizationCode`, since such a token depends on its
+code's cache entries. Both are off by default.
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -116,11 +122,14 @@ tokens; a refresh token issued for the code stays usable then. The database
 rows are revoked on the primary database, and a revoked copy of each is
 written to the cache; the rows are read for that from the primary database on
 SimpleSAMLphp 2.5.3.1 and later, and from any database before, where a
-secondary may miss tokens issued moments before. A replay racing the original
+secondary may miss tokens issued moments before. While access tokens are kept
+in the cache only, no copies are written, since cached copies of rows are not
+trusted then. A replay racing the original
 redemption relies on its record in the cache: if the cache refuses that write,
 the tokens of the original redemption may stay usable until they expire (the
 error is logged).
-- Access and refresh tokens are still stored in the database and cached when
+- With authorization codes alone in the list, access and refresh tokens are
+still stored in the database and cached when
 issued, but a token found in the database on a cache miss is no longer cached
 again, so that a lookup can not overwrite a revoked copy. When a token's
 cached copy is evicted, it is read from the database, where a secondary which
@@ -134,9 +143,68 @@ cache, writes fail instead, and logins answer `server_error`.
 confirm its writes issues no credentials (`server_error`), and the user may
 have to log in again. Logins stop while the cache or the lock store is down
 (see the runbook below); there is no automatic fallback to the database.
-- Flushing or restarting the cache cancels the logins in progress.
+- Flushing the cache, or restarting it without keeping its data, cancels the
+logins in progress.
 - Codes issued before the switch, with a database row, keep working; their
 redemption is recorded in the database only.
+
+#### Access tokens in the cache only
+
+With `ProtocolArtifactEnum::AccessToken` in the list as well, a new access
+token is written to the cache only, and the write is read back. Such a token
+is valid only while all of these hold:
+
+- its cache entry is there and not revoked;
+- for a token issued for an authorization code, the code's cache entries show
+that the token request which issued the token redeemed the code, and that no
+replay of the code was seen.
+
+So a replay of a code invalidates all of the code's tokens kept in the cache
+only at once, and such a token issued by a request which lost a race for the
+code never becomes valid; a request which fails hands out no tokens. A token
+issued for no code (by the implicit grant) depends on its own entry only; the
+refresh grant issues a refresh token with each access token, so its tokens go
+to the database too (below). A token issued for a code with a database row
+(one issued before codes were kept in the cache only) is stored in the
+database, as before.
+
+What else changes:
+
+- An access token for which a refresh token is issued (with the
+`offline_access` scope, and at every refresh) is written to the database as
+well, before the refresh token: the refresh token refers to it, and the
+refresh grant reads it from the database, also after it expired. From then on
+it is a token with a database row. So logins with a refresh token keep the
+access token's database write.
+- Tokens with a database row (those above, those issued before the switch)
+and refresh tokens are neither cached nor trusted from the cache: a cached copy
+of them is no longer kept current. They are read from the database at the
+UserInfo endpoint and at a refresh (reads, not writes), and their revocation
+is written to the database only. On a database with secondaries, such a read
+may go to a secondary which does not have a token written moments before yet:
+a UserInfo request right after a login with a refresh token can then be
+refused (HTTP 401).
+- Checking a bearer token kept in the cache only and issued for a code takes
+one cache round trip more than before: its code's entries are read after its
+own entry (and before the client, as always).
+- Each token kept in the cache only adds a cache entry for its lifetime and a
+minute. A revoked one keeps it for an upper bound of the access token lifetime
+(a few hours more, or a few days more for a lifetime in months) and a minute.
+So does a token written to the database for its refresh token, at every login
+with a refresh token and at every refresh: its entry is then no longer
+trusted, only read to see that it is no longer kept in the cache only.
+- A token kept in the cache only can not be looked up in the database. When
+its entry, or one of its code's, is lost (evicted, or gone with a flush of the
+cache or a restart which does not keep its data), the token is refused with
+HTTP 401 and the client needs a new one. Tokens with a database row are not
+affected.
+- If the cache refuses to record a replay of a code while it still serves
+reads, the code's tokens kept in the cache only may stay valid until they
+expire, unless a later replay of the code is recorded; the error is logged.
+- A refresh which fails after the old refresh token was revoked (when the new
+access token can not be written, for example) leaves the client without a
+usable refresh token, as a database failure at that point does with the
+option off.
 
 #### Switching it on or off, and changing lifetimes
 
@@ -149,8 +217,9 @@ longer keeps current.
 Removing an artifact from the list also needs a cache namespace which has
 never been used (a new namespace argument for the adapter), or a backend-wide
 flush you verify independently: copies cached before are stale. That cancels
-the logins in progress, and forgets the `private_key_jwt` client assertions
-already used. Adding an artifact keeps the namespace.
+the logins in progress, invalidates the access tokens kept in the cache only,
+and forgets the `private_key_jwt` client assertions already used. Adding an
+artifact keeps the namespace.
 
 Change the authorization code or access token lifetime the same way, drained
 and on every node: the cache entries take their TTLs from the lifetimes set
@@ -158,7 +227,13 @@ when they are written.
 
 #### Outage runbook
 
-Logins fail while the cache or the lock store is down.
+Logins fail while the cache is down. Logins with the authorization code flow
+also fail while the lock store is down: codes kept in the cache only can not
+be redeemed then. While the cache is down, UserInfo requests with access
+tokens kept in the cache only fail too, and so do token refreshes with access
+tokens kept in the cache only: a refresh which gets as far as storing its new
+access token has revoked the old refresh token by then, so its client has to
+log in again.
 
 1. To run on the database alone: with traffic drained, clear
 `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol
@@ -172,8 +247,8 @@ not be verified on Redis; an independently verified backend-wide flush is the
 alternative. The same applies to a cache restored from a snapshot, or after a
 Redis failover which may have dropped recent writes.
 
-Codes kept in the cache only before the outage are lost, and their users log
-in again.
+Codes and access tokens kept in the cache only before the outage are lost, and
+their users log in again.
 
 ## Relying Party (RP) administration
 

@@ -314,6 +314,8 @@ class Container implements ContainerInterface
             $clientRepository,
             $accessTokenEntityFactory,
             $helpers,
+            $authCodeRepository,
+            $issuanceContext,
         );
         $this->services[AccessTokenRepository::class] = $accessTokenRepository;
 

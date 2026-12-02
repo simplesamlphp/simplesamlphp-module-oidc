@@ -67,6 +67,16 @@ abstract class AbstractDatabaseRepository
     }
 
     /**
+     * Whether new access tokens are kept in the protocol cache only. Tokens with a database row (refresh tokens, and
+     * access tokens issued before the switch or promoted for a refresh token) are then neither trusted from the cache
+     * nor written to it: their cached copies are no longer kept current.
+     */
+    protected function areAccessTokensCacheOnly(): bool
+    {
+        return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken);
+    }
+
+    /**
      * Whether a cached value is an entry kept in the protocol cache only.
      */
     protected function isCacheOnlyEntry(mixed $data): bool
@@ -96,6 +106,9 @@ abstract class AbstractDatabaseRepository
      * are kept in the cache only, a token read from the database is not cached again (findById()), so the revoked
      * copy is not overwritten by a lookup which read the row before it was revoked.
      *
+     * While access tokens are kept in the cache only, no cached copy of a row is trusted, so the UPDATE is all there
+     * is to do: no rows are read and no copies written.
+     *
      * @param int $cachedCopyTtl Seconds; an upper bound of the tokens' lifetime, since stored expiries can not be
      * trusted for a TTL.
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When a row or a cached copy could not be
@@ -113,12 +126,6 @@ abstract class AbstractDatabaseRepository
                     'auth_code_id' => $authCodeId,
                 ],
             );
-
-            $selectStatement = "SELECT * FROM $tableName WHERE auth_code_id = :auth_code_id";
-            $selectParameters = ['auth_code_id' => $authCodeId];
-            $rows = (method_exists($this->database, 'readPrimary') ?
-                $this->database->readPrimary($selectStatement, $selectParameters) :
-                $this->database->read($selectStatement, $selectParameters))->fetchAll(PDO::FETCH_ASSOC);
         } catch (Throwable $exception) {
             throw OidcServerException::serverError(
                 'Could not revoke the tokens issued for an authorization code.',
@@ -126,8 +133,22 @@ abstract class AbstractDatabaseRepository
             );
         }
 
-        if ($this->protocolCache === null) {
+        if ($this->protocolCache === null || $this->areAccessTokensCacheOnly()) {
             return;
+        }
+
+        try {
+            $selectStatement = "SELECT * FROM $tableName WHERE auth_code_id = :auth_code_id";
+            $selectParameters = ['auth_code_id' => $authCodeId];
+            $rows = (method_exists($this->database, 'readPrimary') ?
+                $this->database->readPrimary($selectStatement, $selectParameters) :
+                $this->database->read($selectStatement, $selectParameters))->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $exception) {
+            throw OidcServerException::serverError(
+                'Could not read the revoked tokens issued for an authorization code: their cached copies stay ' .
+                'valid for readers of the cache until they expire.',
+                $exception,
+            );
         }
 
         $failures = 0;

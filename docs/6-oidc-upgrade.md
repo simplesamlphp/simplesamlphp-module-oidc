@@ -11,10 +11,13 @@ New options, disabled by default:
 in the protocol cache only, without a database row. With
 `ProtocolArtifactEnum::AuthorizationCode` in it, authorization codes are no
 longer written to the database, which takes two database writes off every
-login. It requires a Memcached or Redis protocol cache and a lock store, and
-switching it on or off has to be coordinated across all nodes: read "Keeping
-authorization codes in the cache only" in the configuration documentation.
-Set it only once every node runs this version.
+login. With `ProtocolArtifactEnum::AccessToken` as well, access tokens are not
+either, unless a refresh token is issued for them: one more write off every
+login without a refresh token. It requires a Memcached or Redis protocol cache
+and a lock store, and switching it on or off has to be coordinated across all
+nodes: read "Keeping authorization codes and access tokens in the cache only"
+in the configuration documentation. Set it only once every node runs this
+version.
 - `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE`: the lock store for
 the option above, given as a DSN or as a client object.
 
@@ -25,6 +28,9 @@ Changes a client can see, with the new options off too:
 - A token request with an unexpired authorization code the OP does not know
 gets `invalid_grant`, HTTP 400. It ended on the SimpleSAMLphp error page, with
 HTTP 500.
+- A UserInfo request with an access token the OP does not know gets
+`access_denied`, HTTP 401, as a request with a revoked token does. It ended on
+the SimpleSAMLphp error page, with HTTP 500.
 
 ## Version 6.4 to 6.5
 
