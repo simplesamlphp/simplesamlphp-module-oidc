@@ -14,13 +14,24 @@ jobs:
       fail-fast: false
       matrix:
         php-versions: ["8.3", "8.4", "8.5"]
+    # Servers for the cache-only artifact tests which run against real backends (CacheOnlyBackendsTest).
+    services:
+      memcached:
+        image: memcached:1.6
+        ports:
+          - 11211:11211
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
 
     steps:
       - name: Setup PHP, with composer and extensions
         uses: shivammathur/setup-php@v2 #https://github.com/shivammathur/setup-php
         with:
           php-version: ${{ matrix.php-versions }}
-          # memcached and redis: the cache-only artifact tests build (but never connect) clients of both.
+          # memcached and redis: the cache-only artifact tests build clients of both, and the integration tests
+          # connect them to the servers above.
           extensions: mbstring, xml, memcached, redis
           tools: composer:v2
           coverage: pcov
@@ -66,6 +77,11 @@ jobs:
           ./vendor/bin/phpunit $NO_COVERAGE
 
       - name: Run integration tests
+        env:
+          OIDC_TEST_MEMCACHED_HOST: 127.0.0.1:11211
+          OIDC_TEST_REDIS_HOST: 127.0.0.1:6379
+          # Fail, rather than skip, the real-backend tests if a server is not given.
+          OIDC_TEST_BACKENDS_REQUIRED: "1"
         run: |
           echo $NO_COVERAGE
           ./vendor/bin/phpunit $NO_COVERAGE --no-configuration -c phpunit.integration.xml
@@ -208,11 +224,20 @@ jobs:
         run: php vendor/bin/psalm --show-info=true
 
   conformance-suite:
+    # Named, since the default name would list every matrix value, the compose file arguments included.
+    name: Conformance suite, SSP ${{ matrix.ssp-version }}, ${{ matrix.protocol-storage }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         ssp-version: ["v2.5.0"]
+        # cache-only: authorization codes and access tokens kept in the protocol cache only, on Memcached.
+        protocol-storage: ["database", "cache-only"]
+        include:
+          - protocol-storage: database
+            compose-files: -f docker/docker-compose.yml
+          - protocol-storage: cache-only
+            compose-files: -f docker/docker-compose.yml -f docker/docker-compose.cache-only.yml
     env:
       SUITE_BASE_URL: https://localhost.emobix.co.uk:8443
       VERSION: release-v5.3.4
@@ -245,7 +270,7 @@ jobs:
         working-directory: ./main
         # Must run after conformance suite since they share a docker network.
         run: |
-          SSP_VERSION=${{ matrix.ssp-version }} OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml --project-directory . up -d --build
+          SSP_VERSION=${{ matrix.ssp-version }} OIDC_VERSION=@dev docker compose ${{ matrix.compose-files }} --project-directory . up -d --build
           sleep 30
         # while ! curl -skfail https://op.local.stack-dev.cirrusidentity.com/.well-known/openid-configuration >/dev/null; do sleep 2; done
       - name: Run Basic conformance tests
@@ -260,6 +285,31 @@ jobs:
       - name: Run RP backchannel
         run: |
           ./conformance-suite/scripts/run-test-plan.py     "oidcc-backchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]" ./main/conformance-tests/conformance-back-channel-logout-ci.json
+      - name: Check where codes and access tokens were stored
+        working-directory: ./main
+        # The plans pass in either mode, so they can not tell a cache-only run which fell back to the database. A
+        # code or access token kept in the cache only never gets a database row; one stored in the database always
+        # does. Access tokens that back a refresh token are written to the database in both modes, so only the others
+        # are counted. Users are written in both modes (the seeded database has none), which shows the queries read
+        # the OP's database.
+        run: |
+          count() {
+            docker compose ${{ matrix.compose-files }} --project-directory . exec -T oidc-op \
+              sqlite3 /var/simplesamlphp/data/mydb.sq3 "SELECT COUNT(*) FROM $1"
+          }
+          users=$(count oidc_user)
+          codes=$(count oidc_auth_code)
+          tokens=$(count "oidc_access_token a WHERE NOT EXISTS
+            (SELECT 1 FROM oidc_refresh_token r WHERE r.access_token_id = a.id)")
+          echo "User rows: $users, authorization code rows: $codes, access token rows without a refresh token: $tokens"
+          [ "$users" -gt 0 ] || { echo "::error::No user in the database: the check does not read the OP's."; exit 1; }
+          if [ "${{ matrix.protocol-storage }}" = "cache-only" ]; then
+            [ "$codes" = "0" ] || { echo "::error::Codes reached the database in a cache-only run."; exit 1; }
+            [ "$tokens" = "0" ] || { echo "::error::Access tokens reached the database in a cache-only run."; exit 1; }
+          else
+            [ "$codes" -gt 0 ] || { echo "::error::No code reached the database in a database run."; exit 1; }
+            [ "$tokens" -gt 0 ] || { echo "::error::No access token reached the database in a database run."; exit 1; }
+          fi
       - name: Dump OP logs
         if: failure()
         working-directory: ./main
@@ -268,11 +318,11 @@ jobs:
         # failed check anywhere. The reason is in the OP's log, which otherwise leaves with the container.
         # Same compose invocation as "Start SSP docker", so this addresses the project that step created.
         run: |
-          docker compose -f docker/docker-compose.yml --project-directory . logs --no-color --tail 2000 oidc-op || true
+          docker compose ${{ matrix.compose-files }} --project-directory . logs --no-color --tail 2000 oidc-op || true
       - name: Stop SSP
         working-directory: ./main
         run: |
-          docker compose -f docker/docker-compose.yml down
+          docker compose ${{ matrix.compose-files }} --project-directory . down
       - name: Stop Conformance Suite
         working-directory: ./conformance-suite
         # cleaning up errors out on removing the network, so add "|| true" to prevent that from breaking the build

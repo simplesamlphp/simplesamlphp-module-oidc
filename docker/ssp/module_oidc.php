@@ -121,3 +121,19 @@ $config = [
         // Use defaults
     ],
 ];
+
+// Set by docker/docker-compose.cache-only.yml: authorization codes and access tokens kept in the protocol cache only,
+// on this Memcached server ("host:port"), which is the lock store too.
+$cacheOnlyMemcached = getenv('OIDC_CONFORMANCE_MEMCACHED');
+if (is_string($cacheOnlyMemcached) && $cacheOnlyMemcached !== '') {
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER] = \Symfony\Component\Cache\Adapter\MemcachedAdapter::class;
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER_ARGUMENTS] = [
+        \Symfony\Component\Cache\Adapter\MemcachedAdapter::createConnection("memcached://$cacheOnlyMemcached"),
+        'oidcConformance',
+    ];
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS] = [
+        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
+        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AccessToken,
+    ];
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE] = "memcached://$cacheOnlyMemcached";
+}

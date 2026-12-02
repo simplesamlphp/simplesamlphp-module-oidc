@@ -36,7 +36,8 @@ use Symfony\Component\Lock\Store\RedisStore;
 
 /**
  * The checked store and the consumption gate against real backends. Skipped unless servers are given by
- * environment: OIDC_TEST_MEMCACHED_HOST and OIDC_TEST_REDIS_HOST, each "host" or "host:port".
+ * environment: OIDC_TEST_MEMCACHED_HOST and OIDC_TEST_REDIS_HOST, each "host" or "host:port". With
+ * OIDC_TEST_BACKENDS_REQUIRED=1, as CI sets it, a missing server fails the test instead.
  */
 #[CoversClass(ProtocolCache::class)]
 #[CoversClass(ConsumptionGate::class)]
@@ -71,9 +72,14 @@ class CacheOnlyBackendsTest extends TestCase
 
     protected function hostOrSkip(string $backend): string
     {
-        $host = getenv($backend === 'redis' ? 'OIDC_TEST_REDIS_HOST' : 'OIDC_TEST_MEMCACHED_HOST');
+        $variable = $backend === 'redis' ? 'OIDC_TEST_REDIS_HOST' : 'OIDC_TEST_MEMCACHED_HOST';
+        $host = getenv($variable);
 
         if (!is_string($host) || $host === '') {
+            // A skip would let a CI run which lost its servers pass without testing anything.
+            if (getenv('OIDC_TEST_BACKENDS_REQUIRED') === '1') {
+                $this->fail("No $backend server given in $variable, and OIDC_TEST_BACKENDS_REQUIRED is set.");
+            }
             $this->markTestSkipped("No $backend server given.");
         }
 
