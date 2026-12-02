@@ -221,7 +221,9 @@ class AuthenticationServiceTest extends TestCase
 
         $this->userRepositoryMock->expects($this->once())->method('getUserEntityByIdentifier')
             ->willReturn($this->userEntityMock);
-        $this->userRepositoryMock->expects($this->once())->method('update')->with($this->userEntityMock);
+        $this->userRepositoryMock->expects($this->once())->method('updateIfClaimsChanged')
+            ->with($this->userEntityMock);
+        $this->userRepositoryMock->expects($this->never())->method('update');
 
         $this->claimTranslatorExtractorMock->expects($this->once())->method('extract')
             ->with(['openid'], $this->isType('array'))
@@ -231,6 +233,41 @@ class AuthenticationServiceTest extends TestCase
             $this->mock()->getAuthenticateUser(self::STATE),
             $this->userEntityMock,
         );
+    }
+
+    /**
+     * The repository decides whether to write, from the database row, so the user it gets must carry this login's
+     * claims already when it is called.
+     */
+    public function testItHandsAnExistingUserWithThisLoginsClaimsToTheConditionalUpdate(): void
+    {
+        $storedUser = (new UserEntityFactory(new Helpers()))->fromState([
+            'id' => self::USERNAME,
+            'claims' => json_encode(self::USER_ENTITY_ATTRIBUTES),
+            'updated_at' => '2026-01-02 03:04:05',
+            'created_at' => '2026-01-01 00:00:00',
+        ]);
+        $attributes = [...self::USER_ENTITY_ATTRIBUTES, 'mail' => ['user@example.org']];
+
+        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('client123');
+        $this->claimTranslatorExtractorMock->method('extract')->willReturn([]);
+
+        $this->userRepositoryMock->expects($this->once())->method('getUserEntityByIdentifier')
+            ->with(self::USERNAME)->willReturn($storedUser);
+        $this->userRepositoryMock->expects($this->once())->method('updateIfClaimsChanged')
+            ->with($this->callback(
+                fn (UserEntity $user): bool => $user === $storedUser && $user->getClaims() === $attributes,
+            ))
+            ->willReturn(true);
+        $this->userRepositoryMock->expects($this->never())->method('update');
+        $this->userRepositoryMock->expects($this->never())->method('add');
+        $this->userEntityFactoryMock->expects($this->never())->method('fromData');
+
+        $user = $this->mock()->getAuthenticateUser([...self::STATE, 'Attributes' => $attributes]);
+
+        $this->assertSame($storedUser, $user);
+        $this->assertSame($attributes, $user->getClaims());
     }
 
     /**

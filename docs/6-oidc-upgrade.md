@@ -32,6 +32,23 @@ HTTP 500.
 `access_denied`, HTTP 401, as a request with a revoked token does. It ended on
 the SimpleSAMLphp error page, with HTTP 500.
 
+A change in the database, with the new options off too: a login reads the
+user's row (table `oidc_user`), and writes nothing when both the row and the
+user's protocol cache entry hold the user's claims already, encoded as JSON
+and compared as strings (without a protocol cache, the row alone decides). In
+any other case, a row that can not be read included, it writes the row and
+the cache entry, as every login did before. So `updated_at`, the time the row
+was last written, no longer moves on a login with unchanged claims, and no
+longer tracks the last login; nothing else in the module records the last
+login. Such a login does not renew the user's cache entry either, so the entry
+is read again from the database when it expires. The row is read as other
+lookups are, so with database secondaries it may come from one that has not
+caught up yet: a login that brings back a user's earlier claims moments after
+another login stored a change can leave the changed claims in the row, and the
+earlier ones in the cache entry until it expires, if the protocol cache does
+not show the change either (there is no cache, the caches are local to each
+node, writing to it failed, or the entry was refilled from a secondary).
+
 ## Version 6.4 to 6.5
 
 New option, disabled by default:

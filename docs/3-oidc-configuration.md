@@ -30,9 +30,13 @@ Caching uses Symfony Cache, so any compatible adapter can be used. See the
 ### Keeping authorization codes and access tokens in the cache only
 
 With the protocol cache in front of the database, the reads of a login come
-from the cache, but each login still writes the authorization code to the
-database twice, when the code is issued and when it is redeemed, and the access
-token once. With `ProtocolArtifactEnum::AuthorizationCode` in
+from the cache while it holds what they need, except one read of the user's
+row, which tells whether the user's claims have changed (the row is written
+only then, on the user's first login, or when the cache's copy of the user
+disagrees). But each login still writes the authorization code to the
+database twice, when the code is issued and when it is redeemed, and the
+access token once. With
+`ProtocolArtifactEnum::AuthorizationCode` in
 `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes are kept in
 the protocol cache only, and the two writes of the code are gone. With
 `ProtocolArtifactEnum::AccessToken` in the list as well, new access tokens are
