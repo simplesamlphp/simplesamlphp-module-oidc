@@ -566,15 +566,15 @@ tested combination: `simplesamlphp/simplesamlphp:^2.5.3.1` is declared in
 `composer.json`, so installing into an older host fails at `composer require`
 instead of at runtime.
 
-| OIDC module | Tested SimpleSAMLphp |  PHP   |
-|:------------|:---------------------|:------:|
-| v7\*        | v2.5.3.1             | \>=8.3 |
-| v6.4.\*     | v2.5.\*              | \>=8.3 |
-| v6.3.\*     | v2.3.\*, v2.4.\*     | \>=8.2 |
-| v5.\*       | v2.1.\*              | \>=8.1 |
-| v4.\*       | v2.0.\*              | \>=8.0 |
-| v3.\*       | v2.0.\*              | \>=7.4 |
-| v2.\*       | v1.19.\*             | \>=7.4 |
+| OIDC module        | Tested SimpleSAMLphp |  PHP   |
+|:-------------------|:---------------------|:------:|
+| v7\*               | v2.5.3.1             | \>=8.3 |
+| v6.4.\* to v6.6.\* | v2.5.\*              | \>=8.3 |
+| v6.3.\*            | v2.3.\*, v2.4.\*     | \>=8.2 |
+| v5.\*              | v2.1.\*              | \>=8.1 |
+| v4.\*              | v2.0.\*              | \>=8.0 |
+| v3.\*              | v2.0.\*              | \>=7.4 |
+| v2.\*              | v1.19.\*             | \>=7.4 |
 
 Upgrading? See the [upgrade guide](6-oidc-upgrade.md).
 
