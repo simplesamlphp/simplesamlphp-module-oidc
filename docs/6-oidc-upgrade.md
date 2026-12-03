@@ -3,6 +3,52 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.5 to 6.6
+
+New options, disabled by default:
+
+- `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`: protocol artifacts kept
+in the protocol cache only, without a database row. With
+`ProtocolArtifactEnum::AuthorizationCode` in it, authorization codes are no
+longer written to the database, which takes two database writes off every
+login. With `ProtocolArtifactEnum::AccessToken` as well, access tokens are not
+either, unless a refresh token is issued for them: one more write off every
+login without a refresh token. It requires a Memcached or Redis protocol cache
+and a lock store, and switching it on or off has to be coordinated across all
+nodes: read "Keeping authorization codes and access tokens in the cache only"
+in the configuration documentation. Set it only once every node runs this
+version.
+- `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE`: the lock store for
+the option above, given as a DSN or as a client object.
+
+New dependency: `symfony/lock`.
+
+Changes a client can see, with the new options off too:
+
+- A token request with an unexpired authorization code the OP does not know
+gets `invalid_grant`, HTTP 400. It ended on the SimpleSAMLphp error page, with
+HTTP 500.
+- A UserInfo request with an access token the OP does not know gets
+`access_denied`, HTTP 401, as a request with a revoked token does. It ended on
+the SimpleSAMLphp error page, with HTTP 500.
+
+A change in the database, with the new options off too: a login reads the
+user's row (table `oidc_user`), and writes nothing when both the row and the
+user's protocol cache entry hold the user's claims already, encoded as JSON
+and compared as strings (without a protocol cache, the row alone decides). In
+any other case, a row that can not be read included, it writes the row and
+the cache entry, as every login did before. So `updated_at`, the time the row
+was last written, no longer moves on a login with unchanged claims, and no
+longer tracks the last login; nothing else in the module records the last
+login. Such a login does not renew the user's cache entry either, so the entry
+is read again from the database when it expires. The row is read as other
+lookups are, so with database secondaries it may come from one that has not
+caught up yet: a login that brings back a user's earlier claims moments after
+another login stored a change can leave the changed claims in the row, and the
+earlier ones in the cache entry until it expires, if the protocol cache does
+not show the change either (there is no cache, the caches are local to each
+node, writing to it failed, or the entry was refilled from a secondary).
+
 ## Version 6.4 to 6.5
 
 New option, disabled by default:

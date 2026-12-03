@@ -121,7 +121,13 @@ Conformance tests are easier to run locally. See [Conformance](5-oidc-conformanc
 
 Docker Compose runs multiple containers to ease testing. It builds an
 image containing the OIDC module. You can remove `--build` to reuse an
-existing container.
+existing container. Run the commands below from the root of this
+repository.
+
+The containers join the conformance suite's Docker network,
+`conformance-suite_default`, so start the suite first (see
+[Conformance](5-oidc-conformance.md)). To run the OP without the suite,
+create the network with `docker network create conformance-suite_default`.
 
 ```bash
 # Use current branch/git checkout. Composer installs local checkout
@@ -129,6 +135,11 @@ OIDC_VERSION=@dev docker-compose -f docker/docker-compose.yml --project-director
 
 # Use a specific module version
 OIDC_VERSION=dev-master docker-compose -f docker/docker-compose.yml --project-directory . up --build
+
+# Keep authorization codes and access tokens in the protocol cache only,
+# on a Memcached container which is also the lock store
+OIDC_VERSION=@dev docker-compose -f docker/docker-compose.yml \
+  -f docker/docker-compose.cache-only.yml --project-directory . up --build
 ```
 
 Visit the OP and verify a few clients exist:

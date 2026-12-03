@@ -153,7 +153,8 @@ class AuthenticationService
 
         if ($user) {
             $user->setClaims($claims);
-            $this->userRepository->update($user);
+            // Writes nothing when the user's database row and cache entry hold these claims already.
+            $this->userRepository->updateIfClaimsChanged($user);
         } else {
             $user = $this->userEntityFactory->fromData($userId, $claims);
             $this->userRepository->add($user);

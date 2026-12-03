@@ -325,6 +325,42 @@ $config = [
 //    ],
 
     /**
+     * (optional) Protocol artifacts kept in the protocol cache only, without a database row. Empty by default: the
+     * database stores every artifact, and the protocol cache (if set) sits in front of it. Keeping authorization
+     * codes in the cache only takes two database writes off every login. Keeping access tokens in the cache only as
+     * well takes one more off every login without a refresh token; it requires AuthorizationCode in the list.
+     *
+     * Requires the protocol cache adapter above to be MemcachedAdapter or RedisAdapter, and a lock store (next
+     * option). Read "Keeping authorization codes and access tokens in the cache only" in the configuration
+     * documentation first: switching this on or off has to be coordinated across all nodes, and logins stop while
+     * the cache is down.
+     */
+    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AccessToken,
+    ],
+
+    /**
+     * Lock store which lets an authorization code kept in the cache only be redeemed once: a DSN, from which the
+     * module builds a client of its own, connected lazily (memcached:, redis:, rediss:, valkey: or valkeys:), or a
+     * client object (Memcached, Redis, RedisCluster, RedisArray, a Relay or a Predis client). Only used when the
+     * option above is not empty. The documentation explains the trade-offs of each choice.
+     */
+    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => null,
+    // The cache's own Memcached servers: the simplest set-up.
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'memcached://localhost:11211',
+    // A dedicated instance which never evicts (Redis with "maxmemory-policy noeviction", or memcached -M).
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://locks.example.org:6379',
+    // A client object, for a set-up a DSN can not express. It must not be left in a transaction or a pipeline.
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => (static function (): \Memcached {
+//        $client = new \Memcached();
+//        $client->setOption(\Memcached::OPT_BINARY_PROTOCOL, true);
+//        $client->setSaslAuthData('user', 'password');
+//        $client->addServer('locks.example.org', 11211);
+//        return $client;
+//    })(),
+
+    /**
     * Protocol cache duration for particular entities. This is only relevant if protocol cache adapter is set up.
     * For duration format info, check https://www.php.net/manual/en/dateinterval.construct.php.
     */

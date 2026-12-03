@@ -35,8 +35,15 @@ Next, run your SSP OIDC image.
 ### Run SSP
 
 Run SSP with OIDC on the same Docker network as the conformance tests so
-containers can communicate. See the "Docker Compose" section in the
-README for details.
+containers can communicate. See
+[Docker Compose](4-oidc-docker.md#docker-compose) for details.
+
+To test with authorization codes and access tokens kept in the protocol
+cache only, start SSP with `docker/docker-compose.cache-only.yml` as well
+(the same section shows the command). CI runs every plan in both modes,
+and checks after a cache-only run that no authorization code reached the
+database, and no access token either, except those that back a refresh
+token.
 
 ### Run conformance tests (interactive)
 

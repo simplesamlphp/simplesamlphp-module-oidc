@@ -29,6 +29,7 @@ use SimpleSAML\Module\oidc\Entities\UserEntity;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\ErrorResponder;
 use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use Symfony\Component\HttpFoundation\Request;
@@ -68,9 +69,11 @@ class UserInfoController
         /** @var string[] $scopes */
         $scopes = $authorization->getAttribute('oauth_scopes');
 
+        // Looked up again after the validator: a token which is gone, or kept in the protocol cache only and no longer
+        // valid (its code replayed in the meantime, for one), is refused as the validator refuses it.
         $accessToken = $this->accessTokenRepository->findById($tokenId);
         if (!$accessToken instanceof AccessTokenEntity) {
-            throw new Error\UserNotFound('Access token not found');
+            throw OidcServerException::accessDenied('Access token not found');
         }
         $user = $this->getUser($accessToken);
 

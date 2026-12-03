@@ -157,4 +157,78 @@ class UserRepository extends AbstractDatabaseRepository implements UserRepositor
             $this->getCacheKey($userEntity->getIdentifier()),
         );
     }
+
+    /**
+     * Updates the user, as every login did before, unless both its database row and its protocol cache entry hold
+     * its claims already: then nothing is written, so a login whose claims have not changed leaves updated_at as it
+     * is and does not renew the cache entry. Claims are compared as stored, as JSON strings, with the claims as the
+     * entity would store them. Without a protocol cache the row alone decides.
+     *
+     * The row decides because the cache entry can differ from it (a cache write that failed after an UPDATE, caches
+     * local to each node, a lookup refilling the cache from an older row), and a write skipped on the entry's word
+     * would leave the row outdated. The entry must agree too. Another login's update writes the row and then the
+     * entry, so this login skips only if it read each of them before that update wrote it; the update finishes after
+     * it, and its claims stand in both places. Otherwise one of the reads shows the change and this login updates as
+     * well, so its own claims stand in both, as before. Nothing is ever written to the cache from the row.
+     *
+     * The row is read with read(), as lookups are, so a database secondary that has not caught up with a change
+     * written moments before shows the earlier claims; a login bringing them back then writes nothing if the cache
+     * entry does not show the change either: no cache, caches local to each node, a cache write that failed, or an
+     * entry refilled from such a secondary or from a row read before the change. The row then keeps the change while
+     * the entry holds the earlier claims, until it expires or a login writes. A row or a cache entry that can not be
+     * read, a missing row and a missing cache entry all lead to the update.
+     *
+     * @return bool Whether the user was updated.
+     * @throws \Exception
+     */
+    public function updateIfClaimsChanged(UserEntity $userEntity): bool
+    {
+        /** @var string|false $claims The JSON update() writes; false for claims json_encode() refuses. */
+        $claims = $userEntity->getState()['claims'];
+
+        try {
+            $stmt = $this->database->read(
+                "SELECT * FROM {$this->getTableName()} WHERE id = :id",
+                [
+                    'id' => $userEntity->getIdentifier(),
+                ],
+            );
+            /** @var array|false $row */
+            $row = current($stmt->fetchAll());
+        } catch (Exception) {
+            // A secondary that is down, or a standby that cancelled the query.
+            $row = false;
+        }
+
+        if (
+            is_array($row) &&
+            ($row['claims'] ?? null) === $claims &&
+            $this->isCachedWithClaims($userEntity, $claims)
+        ) {
+            return false;
+        }
+
+        $this->update($userEntity);
+        return true;
+    }
+
+    /**
+     * Whether the user's protocol cache entry holds these claims, as stored; true when there is no protocol cache.
+     */
+    protected function isCachedWithClaims(UserEntity $userEntity, string|false $claims): bool
+    {
+        if ($this->protocolCache === null) {
+            return true;
+        }
+
+        try {
+            /** @var ?array $cachedState */
+            $cachedState = $this->protocolCache->get(null, $this->getCacheKey($userEntity->getIdentifier()));
+        } catch (Exception) {
+            // Counts as a miss, so the user is updated, as when the row can not be read.
+            return false;
+        }
+
+        return is_array($cachedState) && ($cachedState['claims'] ?? null) === $claims;
+    }
 }

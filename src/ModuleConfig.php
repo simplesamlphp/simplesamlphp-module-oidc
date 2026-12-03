@@ -23,9 +23,14 @@ use ReflectionClass;
 use SimpleSAML\Configuration;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Bridges\SspBridge;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
+use SimpleSAML\Module\oidc\Helpers\DateTime as DateTimeHelper;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
+use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
 use SimpleSAML\OpenID\Codebooks\ScopesEnum;
 use SimpleSAML\OpenID\Codebooks\TrustMarkStatusEndpointUsagePolicyEnum;
+use Symfony\Component\Cache\Adapter\MemcachedAdapter;
+use Symfony\Component\Cache\Adapter\RedisAdapter;
 
 class ModuleConfig
 {
@@ -36,6 +41,16 @@ class ModuleConfig
      * Default file name for module configuration. Can be overridden in constructor, for example, for testing purposes.
      */
     final public const string DEFAULT_FILE_NAME = 'module_oidc.php';
+
+    /**
+     * Memcached reads a TTL above 30 days as a Unix timestamp.
+     */
+    final public const int MEMCACHED_MAX_RELATIVE_TTL_SECONDS = 30 * 86400;
+
+    /**
+     * Added to the TTLs of entries the protocol cache is the only authority on, beyond the moment they are needed.
+     */
+    final public const int CACHE_ONLY_TTL_MARGIN_SECONDS = 60;
 
     final public const string OPTION_PKI_PRIVATE_KEY_PASSPHRASE = 'pass_phrase';
     final public const string OPTION_PKI_PRIVATE_KEY_FILENAME = 'privatekey';
@@ -96,6 +111,8 @@ class ModuleConfig
     final public const string OPTION_PROTOCOL_CLIENT_ENTITY_CACHE_DURATION = 'protocol_client_entity_cache_duration';
     final public const string OPTION_PROTOCOL_DISCOVERY_SHOW_CLAIMS_SUPPORTED =
     'protocol_discover_show_claims_supported';
+    final public const string OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS = 'protocol_cache_only_artifacts';
+    final public const string OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE = 'protocol_cache_only_lock_store';
     final public const string OPTION_DISALLOW_IMPLICIT_FOR_CONFIDENTIAL_CLIENTS =
     'disallow_implicit_for_confidential_clients';
 
@@ -147,6 +164,7 @@ class ModuleConfig
         array $overrides = [], // Primarily used for easy (unit) testing overrides.
         ?Configuration $sspConfig = null,
         private readonly SspBridge $sspBridge = new SspBridge(),
+        private readonly LockStoreResolver $lockStoreResolver = new LockStoreResolver(),
     ) {
         $this->moduleConfig = Configuration::loadFromArray(
             array_merge(Configuration::getConfig($fileName)->toArray(), $overrides),
@@ -228,6 +246,89 @@ class ModuleConfig
                     ' null value or string value indicating particular supported ACR.');
             }
         }
+
+        $this->validateProtocolCacheOnlyArtifacts();
+    }
+
+    /**
+     * Checks the cache-only artifacts and their lock store, without connecting to anything: validation runs on every
+     * request, and an unreachable lock store must not take down the pages which do not use it.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     * @throws \Exception
+     */
+    private function validateProtocolCacheOnlyArtifacts(): void
+    {
+        /** @var mixed $artifacts */
+        $artifacts = $this->config()->getOptionalValue(self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS, []);
+
+        if (!is_array($artifacts)) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s must be an array of %s cases.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                ProtocolArtifactEnum::class,
+            ));
+        }
+
+        /** @psalm-suppress MixedAssignment */
+        foreach ($artifacts as $artifact) {
+            if (!$artifact instanceof ProtocolArtifactEnum) {
+                throw new ConfigurationError(sprintf(
+                    'Config option %s must contain %s cases only.',
+                    self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                    ProtocolArtifactEnum::class,
+                ));
+            }
+        }
+
+        if ($artifacts === []) {
+            return;
+        }
+
+        if (
+            in_array(ProtocolArtifactEnum::AccessToken, $artifacts, true) &&
+            !in_array(ProtocolArtifactEnum::AuthorizationCode, $artifacts, true)
+        ) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s: %s requires %s, since an access token kept in the cache only depends on its ' .
+                'authorization code\'s cache entries.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                ProtocolArtifactEnum::AccessToken->name,
+                ProtocolArtifactEnum::AuthorizationCode->name,
+            ));
+        }
+
+        $adapterClass = $this->getProtocolCacheAdapterClass();
+
+        // Subclasses are accepted on trust that they keep their parent's storage behaviour. Wrappers (chain, proxy)
+        // could confirm a write from a layer which does not persist it, and node-local adapters (array, filesystem,
+        // APCu) do not share entries between nodes.
+        if (
+            $adapterClass === null ||
+            (!is_a($adapterClass, MemcachedAdapter::class, true) && !is_a($adapterClass, RedisAdapter::class, true))
+        ) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s requires the protocol cache adapter (%s) to be %s or %s.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                self::OPTION_PROTOCOL_CACHE_ADAPTER,
+                MemcachedAdapter::class,
+                RedisAdapter::class,
+            ));
+        }
+
+        // Memcached reads a TTL above 30 days as a Unix timestamp, and the lock store passes its TTL on as given.
+        $lockTtl = $this->getProtocolCacheOnlyLockTtl();
+        if ($lockTtl > self::MEMCACHED_MAX_RELATIVE_TTL_SECONDS) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s: the authorization code lifetime (%s) makes the lock TTL %d seconds, above the ' .
+                '30 days a lock store accepts.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                self::OPTION_TOKEN_AUTHORIZATION_CODE_TTL,
+                $lockTtl,
+            ));
+        }
+
+        $this->lockStoreResolver->validate($this->getProtocolCacheOnlyLockStore());
     }
 
     public function moduleName(): string
@@ -488,6 +589,46 @@ class ModuleConfig
     public function getProtocolCacheAdapterArguments(): array
     {
         return $this->config()->getOptionalArray(self::OPTION_PROTOCOL_CACHE_ADAPTER_ARGUMENTS, []);
+    }
+
+    /**
+     * Artifacts kept in the protocol cache only, without a database row. Empty by default.
+     *
+     * @return \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum[]
+     */
+    public function getProtocolCacheOnlyArtifacts(): array
+    {
+        /** @var mixed $artifacts */
+        $artifacts = $this->config()->getOptionalValue(self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS, []);
+
+        // Validated on construction; filtered for the type checkers.
+        return is_array($artifacts) ?
+        array_values(array_filter($artifacts, fn(mixed $a): bool => $a instanceof ProtocolArtifactEnum)) :
+        [];
+    }
+
+    public function isProtocolArtifactCacheOnly(ProtocolArtifactEnum $artifact): bool
+    {
+        return in_array($artifact, $this->getProtocolCacheOnlyArtifacts(), true);
+    }
+
+    /**
+     * The lock store consuming authorization codes kept in the protocol cache only: a DSN or a client object.
+     */
+    public function getProtocolCacheOnlyLockStore(): mixed
+    {
+        return $this->config()->getOptionalValue(self::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE, null);
+    }
+
+    /**
+     * TTL of a claim in the lock store, in seconds: an upper bound of the authorization code lifetime, plus margin.
+     *
+     * @throws \Exception
+     */
+    public function getProtocolCacheOnlyLockTtl(): int
+    {
+        return (new DateTimeHelper())->getMaxSecondsOf($this->getAuthCodeDuration()) +
+        self::CACHE_ONLY_TTL_MARGIN_SECONDS;
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\integration\Repositories;
 
+use DateInterval;
 use League\OAuth2\Server\CryptKey;
 use PDO;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -15,20 +16,28 @@ use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Entities\RefreshTokenEntity;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Entities\UserEntity;
 use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
+use SimpleSAML\Module\oidc\Factories\Entities\RefreshTokenEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ScopeEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\UserEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AbstractDatabaseRepository;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
+use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Services\JsonWebTokenBuilderService;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
 use Testcontainers\Container\MySQLContainer;
 use Testcontainers\Container\PostgresContainer;
 use Testcontainers\Wait\WaitForHealthCheck;
@@ -67,6 +76,8 @@ class AccessTokenRepositoryTest extends TestCase
     protected array $accessTokenState;
     protected AccessTokenEntityFactory $accessTokenEntityFactory;
     protected CryptKey $privateKey;
+    protected Database $database;
+    protected ClientRepository $clientRepository;
 
     public static function setUpBeforeClass(): void
     {
@@ -173,7 +184,11 @@ class AccessTokenRepositoryTest extends TestCase
             $clientRepositoryMock,
             $this->accessTokenEntityFactory,
             new Helpers(),
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         );
+        $this->database = $database;
+        $this->clientRepository = $clientRepositoryMock;
 
         $client = self::clientRepositoryGetClient(self::CLIENT_ID);
         $this->mock->getDatabase()->write('DELETE from ' . $clientRepositoryMock->getTableName());
@@ -310,6 +325,71 @@ class AccessTokenRepositoryTest extends TestCase
         $isRevoked = $this->accessTokenRepository->isAccessTokenRevoked(self::ACCESS_TOKEN_ID);
 
         $this->assertTrue($isRevoked);
+    }
+
+    /**
+     * With access tokens kept in the protocol cache only, a refresh token's access token is promoted to the database
+     * before the refresh token is stored, which the refresh token's foreign key needs (enforced on MySQL and
+     * PostgreSQL; SQLite runs with foreign keys off, so the access token's row is asserted explicitly).
+     */
+    #[DataProvider('databaseToTest')]
+    public function testPromotionSatisfiesTheRefreshTokenForeignKey(string $database): void
+    {
+        $this->useDatabase(self::$$database);
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturn(true);
+        $moduleConfig->method('getAccessTokenDuration')->willReturn(new DateInterval('PT1H'));
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $helpers = new Helpers();
+        $accessTokenRepository = new AccessTokenRepository(
+            $moduleConfig,
+            $this->database,
+            $protocolCache,
+            $this->clientRepository,
+            $this->accessTokenEntityFactory,
+            $helpers,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
+        );
+        $refreshTokenRepository = new RefreshTokenRepository(
+            $moduleConfig,
+            $this->database,
+            $protocolCache,
+            $accessTokenRepository,
+            new RefreshTokenEntityFactory($helpers),
+            $helpers,
+        );
+        $tokenId = 'promoted_' . bin2hex(random_bytes(16));
+        // An access token of the refresh grant: for no authorization code.
+        $accessToken = $this->accessTokenEntityFactory->fromData(
+            $tokenId,
+            self::clientRepositoryGetClient(self::CLIENT_ID),
+            $this->scopes,
+            new \DateTimeImmutable('+1 hour'),
+            self::USER_ID,
+        );
+        $accessTokenRepository->persistNewAccessToken($accessToken);
+        $this->assertSame([], $this->accessTokenRows($tokenId));
+
+        $refreshTokenRepository->persistNewRefreshToken(new RefreshTokenEntity(
+            'refresh_' . $tokenId,
+            new \DateTimeImmutable('+1 month'),
+            $accessToken,
+        ));
+
+        $this->assertCount(1, $this->accessTokenRows($tokenId));
+        $this->assertCount(1, $this->database->read(
+            'SELECT id FROM ' . $refreshTokenRepository->getTableName() . ' WHERE access_token_id = :id',
+            ['id' => $tokenId],
+        )->fetchAll());
+    }
+
+    protected function accessTokenRows(string $tokenId): array
+    {
+        return $this->database->read(
+            'SELECT id FROM ' . $this->accessTokenRepository->getTableName() . ' WHERE id = :id',
+            ['id' => $tokenId],
+        )->fetchAll();
     }
 
     /**
