@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Repositories;
 
+use Exception;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use League\OAuth2\Server\Repositories\ClientRepositoryInterface;
 use PDO;
 use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
@@ -21,6 +23,8 @@ use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 class ClientRepository extends AbstractDatabaseRepository implements ClientRepositoryInterface
 {
     final public const string TABLE_NAME = 'oidc_client';
+
+    private const string DRIVER_MYSQL = 'mysql';
 
 
     public function __construct(
@@ -117,6 +121,30 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
             }
         }
 
+        $clientEntity = $this->findOnPrimary($clientIdentifier, $owner);
+
+        if ($clientEntity === null) {
+            return null;
+        }
+
+        $this->protocolCache?->set(
+            $clientEntity->getState(),
+            $this->moduleConfig->getProtocolClientEntityCacheDuration(),
+            $this->getCacheKey($clientEntity->getIdentifier()),
+        );
+
+        return $clientEntity;
+    }
+
+
+    /**
+     * The client with exactly this ID as the primary has it, whatever the cache holds (see self::findById()).
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    private function findOnPrimary(string $clientIdentifier, ?string $owner): ?ClientEntityInterface
+    {
         /**
          * @var string $query
          * @var array $params
@@ -147,15 +175,7 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
             return null;
         }
 
-        $clientEntity = $this->clientEntityFactory->fromState($row);
-
-        $this->protocolCache?->set(
-            $clientEntity->getState(),
-            $this->moduleConfig->getProtocolClientEntityCacheDuration(),
-            $this->getCacheKey($clientEntity->getIdentifier()),
-        );
-
-        return $clientEntity;
+        return $this->clientEntityFactory->fromState($row);
     }
 
 
@@ -547,16 +567,48 @@ EOS
             }
         } finally {
             $this->allowedOriginRepository->clearCache($allowedOrigins);
-            $this->protocolCache?->delete($this->getCacheKey($client->getIdentifier()));
-            if (($entityIdentifier = $client->getEntityIdentifier()) !== null) {
-                $this->protocolCache?->delete($this->getCacheKey($entityIdentifier));
-            }
+            $this->deleteFromCache($client);
         }
     }
 
 
+    private function deleteFromCache(ClientEntityInterface $client): void
+    {
+        $this->protocolCache?->delete($this->getCacheKey($client->getIdentifier()));
+        if (($entityIdentifier = $client->getEntityIdentifier()) !== null) {
+            $this->protocolCache?->delete($this->getCacheKey($entityIdentifier));
+        }
+    }
+
+
+    /**
+     * Writes the client over the row of its registration: the row with exactly its ID which was created when the
+     * client was (its created_at, or none), and, given an owner, is the owner's.
+     *
+     * A row with the ID and another creation time belongs to a client registered under the ID after this one was
+     * deleted, which must not take this one's data. Neither must a client registered after the deletion under an ID
+     * which MySQL and MariaDB take for this one's (see self::findById()), which is why the ID is compared exactly
+     * there too. Creation times are kept to the second, so a client registered under the very same ID within the
+     * second this one was still matches.
+     *
+     * The client is cached only when the update counted its row. When it counts none, the client's cache entries are
+     * deleted and the row is looked for again on the primary: MySQL counts only the rows a statement changed, so a row
+     * the update left as it was counts as none there. Such a row is left for the next lookup to cache, since it may
+     * have changed again since the update. When there is none, ClientNotFoundException is raised: a caller holding a
+     * copy cached before the client was deleted would otherwise cache it again, for another cache lifetime every time
+     * it called.
+     *
+     * The creation time is matched, not written: no update changes it.
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
+     */
     public function update(ClientEntityInterface $client, ?string $owner = null): void
     {
+        $state = $this->preparePdoState($client->getState());
+        $createdAt = isset($state[ClientEntity::KEY_CREATED_AT]) ? (string)$state[ClientEntity::KEY_CREATED_AT] : null;
+        unset($state[ClientEntity::KEY_CREATED_AT]);
+
         $stmt = sprintf(
             <<<EOF
             UPDATE %s SET
@@ -579,12 +631,10 @@ EOS
                 signed_jwks_uri = :signed_jwks_uri,
                 registration_type = :registration_type,
                 updated_at = :updated_at,
-                created_at = :created_at,
                 expires_at = :expires_at,
                 is_generic = :is_generic,
                 extra_metadata = :extra_metadata,
                 registration_access_token = :registration_access_token
-            WHERE id = :id
 EOF
             ,
             $this->getTableName(),
@@ -594,15 +644,23 @@ EOF
          * @var string $sqlQuery
          * @var array $params
          */
-        [$sqlQuery, $params] = $this->addOwnerWhereClause(
+        [$sqlQuery, $params] = $this->addRegistrationWhereClause(
             $stmt,
-            $this->preparePdoState($client->getState()),
+            $state,
+            $client->getIdentifier(),
+            $createdAt,
             $owner,
         );
-        $this->database->write(
-            $sqlQuery,
-            $params,
-        );
+
+        if ((int)$this->database->write($sqlQuery, $params) === 0) {
+            $this->deleteFromCache($client);
+
+            if (!$this->holdsRegistration($client->getIdentifier(), $createdAt, $owner)) {
+                throw new ClientNotFoundException('Client not found.');
+            }
+
+            return;
+        }
 
         $this->protocolCache?->set(
             $client->getState(),
@@ -616,6 +674,74 @@ EOF
                 $this->getCacheKey($entityIdentifier),
             );
         }
+    }
+
+
+    /**
+     * Restricts a query which has no WHERE clause yet to the row of a client's registration (see self::update()).
+     *
+     * MySQL and MariaDB compare the ID as the column's collation has it, which the module leaves to the database's
+     * default: case-insensitively, and with some collations ignoring trailing spaces. There the ID is also compared
+     * as its bytes, both sides converted to one character set first, since the column's may not be the connection's.
+     * The plain comparison stays, for the primary key's index.
+     */
+    private function addRegistrationWhereClause(
+        string $query,
+        array $params,
+        string $clientIdentifier,
+        ?string $createdAt,
+        ?string $owner,
+    ): array {
+        $query .= ' WHERE id = :id';
+        $params[ClientEntity::KEY_ID] = $clientIdentifier;
+
+        if ($this->database->getDriver() === self::DRIVER_MYSQL) {
+            $query .= ' AND HEX(CONVERT(id USING utf8mb4)) = HEX(CONVERT(:exact_id USING utf8mb4))';
+            $params['exact_id'] = $clientIdentifier;
+        }
+
+        if ($createdAt === null) {
+            $query .= ' AND created_at IS NULL';
+        } else {
+            $query .= ' AND created_at = :created_at';
+            $params[ClientEntity::KEY_CREATED_AT] = $createdAt;
+        }
+
+        return $this->addOwnerWhereClause($query, $params, $owner);
+    }
+
+
+    /**
+     * Whether the primary has the row of this registration (see self::update()). Its ID and creation time are
+     * compared here as well, exactly: the database may take another ID for this one (see self::findById()).
+     */
+    private function holdsRegistration(string $clientIdentifier, ?string $createdAt, ?string $owner): bool
+    {
+        /**
+         * @var string $query
+         * @var array $params
+         */
+        [$query, $params] = $this->addRegistrationWhereClause(
+            "SELECT id, created_at FROM {$this->getTableName()}",
+            [],
+            $clientIdentifier,
+            $createdAt,
+            $owner,
+        );
+
+        /** @var mixed $row */
+        foreach ($this->database->readPrimary($query, $params)->fetchAll() as $row) {
+            if (
+                is_array($row) &&
+                ($row[ClientEntity::KEY_ID] ?? null) === $clientIdentifier &&
+                array_key_exists(ClientEntity::KEY_CREATED_AT, $row) &&
+                $row[ClientEntity::KEY_CREATED_AT] === $createdAt
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
 
@@ -692,13 +818,53 @@ EOF
     }
 
 
+    /**
+     * The generic client for verifiable credential issuance, built from the configuration and written over its row,
+     * or registered when it has none.
+     *
+     * The client written over the row keeps the row's creation time, which self::update() matches. The row may be
+     * gone, or belong to a client registered since, by the time it is written: it is then looked up again on the
+     * primary, and a client another request has registered meanwhile is taken as it is. Otherwise the client is
+     * registered anew.
+     *
+     * @throws \Exception
+     */
     public function getGenericForVci(): ClientEntityInterface
     {
         $client = $this->clientEntityFactory->getGenericForVci();
-        if ($this->findById($client->getIdentifier()) === null) {
-            $this->add($client);
-        } else {
+        $existingClient = $this->findById($client->getIdentifier());
+
+        if ($existingClient === null) {
+            return $this->registerGenericForVci($client);
+        }
+
+        $client = $this->clientEntityFactory->getGenericForVci($existingClient);
+
+        try {
             $this->update($client);
+
+            return $client;
+        } catch (ClientNotFoundException) {
+            // Gone, or registered anew, since it was looked up; the update has deleted the cached copy.
+        }
+
+        return $this->findOnPrimary($client->getIdentifier(), null) ??
+        $this->registerGenericForVci($this->clientEntityFactory->getGenericForVci());
+    }
+
+
+    /**
+     * Registers the generic client, or takes the one a concurrent request has registered first, whose row makes this
+     * insert fail. Another failure, which leaves no row behind, is raised.
+     *
+     * @throws \Exception
+     */
+    private function registerGenericForVci(ClientEntityInterface $client): ClientEntityInterface
+    {
+        try {
+            $this->add($client);
+        } catch (Exception $exception) {
+            return $this->findOnPrimary($client->getIdentifier(), null) ?? throw $exception;
         }
 
         return $client;

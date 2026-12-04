@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit\Factories\Entities;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use JsonException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
@@ -1517,6 +1518,47 @@ class ClientEntityFactoryTest extends TestCase
         $this->assertEquals($client->getCreatedAt(), $client->getUpdatedAt());
         // A generic client is not issued with an expiry.
         $this->assertNull($client->getExpiresAt());
+    }
+
+
+    /**
+     * Built over the client as registered, the generic client keeps its creation time, none included: the
+     * repository writes it over the row created then, and a fresh time would match no row.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('registeredCreationTimeProvider')]
+    public function testTheGenericVciClientBuiltOverTheRegisteredOneKeepsItsCreationTime(
+        ?DateTimeImmutable $registeredAt,
+    ): void {
+        $registeredClient = $this->sut()->fromData(
+            id: $this->sutForVci('salt')->getGenericForVci()->getIdentifier(),
+            secret: 'registered-secret',
+            name: 'VCI Generic Client',
+            description: '',
+            redirectUri: ['openid-credential-offer://'],
+            scopes: ['openid'],
+            isEnabled: true,
+            updatedAt: $registeredAt,
+            createdAt: $registeredAt,
+            isGeneric: true,
+        );
+
+        $client = $this->sutForVci('salt')->getGenericForVci($registeredClient);
+
+        $this->assertSame($registeredAt, $client->getCreatedAt());
+        // Updated now, which no registration time given here is.
+        $this->assertInstanceOf(DateTimeImmutable::class, $client->getUpdatedAt());
+        $this->assertNotEquals($registeredAt, $client->getUpdatedAt());
+    }
+
+
+    public static function registeredCreationTimeProvider(): array
+    {
+        return [
+            'registered at a time' => [new DateTimeImmutable('2020-01-02 03:04:05', new DateTimeZone('UTC'))],
+            'registered with none' => [null],
+        ];
     }
 
 

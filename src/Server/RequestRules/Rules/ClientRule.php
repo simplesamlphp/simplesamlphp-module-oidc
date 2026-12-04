@@ -8,6 +8,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Codebooks\RegistrationTypeEnum;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Forms\ClientForm;
 use SimpleSAML\Module\oidc\Helpers;
@@ -391,7 +392,18 @@ class ClientRule extends AbstractRule
 
         // All is verified, We can persist (new) client registration.
         if ($existingClient) {
-            $this->clientRepository->update($registrationClient);
+            // A registration deleted, or replaced by a client registered since under its ID, after it was looked up
+            // is not registered again from here: the keys which verified the Request Object may be the old
+            // registration's, carried over when the metadata names none, and the ID may now be another client's. The
+            // RP's next request looks the client up anew.
+            try {
+                $this->clientRepository->update($registrationClient);
+            } catch (ClientNotFoundException) {
+                $this->loggerService->error(
+                    'ClientRule: Client registration is gone since it was looked up: ' . $clientEntityId,
+                );
+                return null;
+            }
         } else {
             $this->clientRepository->add($registrationClient);
         }

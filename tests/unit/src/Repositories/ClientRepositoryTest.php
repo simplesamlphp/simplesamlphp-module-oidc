@@ -4,23 +4,32 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 
+use DateInterval;
+use DateTimeImmutable;
+use DateTimeZone;
 use Exception;
 use PDO;
 use PDOStatement;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
+use SimpleSAML\Module\oidc\Bridges\SspBridge;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
+use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
 
 #[CoversClass(ClientRepository::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -364,9 +373,15 @@ class ClientRepositoryTest extends TestCase
 
         // Owner can not update other clients
         $notOwnedClient =  self::getClient($unownedClientId, false, false, 'otherUser');
-        $this->repository->update($notOwnedClient, $owner);
+        try {
+            $this->repository->update($notOwnedClient, $owner);
+            $this->fail('An update of a client the owner does not have was taken.');
+        } catch (ClientNotFoundException) {
+        }
         $foundClient = $this->repository->findById($unownedClientId);
         $this->assertNotNull($foundClient);
+        $unownedRows = $this->rowsWithId($this->repository->getTableName(), $unownedClientId);
+        $this->assertTrue((bool)$unownedRows[0]['is_enabled']);
 
         // Owner can delete their own client
         $this->repository->delete($ownedClient, $owner);
@@ -377,6 +392,311 @@ class ClientRepositoryTest extends TestCase
         $this->repository->delete($notOwnedClient, $owner);
         $foundClient = $this->repository->findById($unownedClientId);
         $this->assertNotNull($foundClient);
+    }
+
+
+    /**
+     * A copy of a deleted client, cached again by a lookup which raced the deletion and then written back by a caller
+     * holding it, must not be cached once more: it would stand in for the client for another cache lifetime every
+     * time its holder called. The update deletes the copies under both its keys instead.
+     */
+    public function testAnUpdateOfADeletedClientIsRefusedAndClearsItsCachedCopies(): void
+    {
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $client = self::getClient(
+            'deleted-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+        );
+        $sut->add($client);
+        $staleCopy = $sut->findById('deleted-client');
+        $this->assertInstanceOf(ClientEntityInterface::class, $staleCopy);
+        $sut->delete($client);
+        foreach (['deleted-client', 'https://rp.example.org'] as $key) {
+            $protocolCache->set($client->getState(), new DateInterval('PT10M'), $sut->getCacheKey($key));
+        }
+
+        $this->assertUpdateRefused($sut, $staleCopy);
+
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('deleted-client')));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('https://rp.example.org')));
+        $this->assertNull($sut->findById('deleted-client'));
+        $this->assertSame([], $this->rowsWithId($sut->getTableName(), 'deleted-client'));
+    }
+
+
+    /**
+     * A client registered under a deleted client's ID is another client, created at another time, whose row a stale
+     * copy of the deleted one must not overwrite.
+     */
+    public function testAnUpdateDoesNotTakeOverAClientRegisteredSinceUnderTheSameId(): void
+    {
+        $sut = $this->repositoryWithTheRealFactory();
+        $deletedClient = self::getClient('reused-id', createdAt: self::at('10:00:00'));
+        $sut->add($deletedClient);
+        $sut->delete($deletedClient);
+        $sut->add(self::getClient('reused-id', createdAt: self::at('10:00:01'), name: 'Registered since'));
+
+        $this->assertUpdateRefused($sut, self::getClient('reused-id', enabled: false, createdAt: self::at('10:00:00')));
+
+        $row = $this->rowsWithId($sut->getTableName(), 'reused-id')[0];
+        $this->assertSame('Registered since', $row['name']);
+        $this->assertSame('2026-01-01 10:00:01', $row['created_at']);
+        $this->assertTrue((bool)$row['is_enabled']);
+    }
+
+
+    /**
+     * The row written is the one created when the client was, a client without a creation time included (one
+     * registered before the column had a value), and the creation time stays as it was.
+     */
+    #[DataProvider('creationTimesProvider')]
+    public function testAnUpdateWritesOnlyTheRowCreatedWhenTheClientWas(
+        ?string $rowCreatedAt,
+        ?string $clientCreatedAt,
+        bool $isWritten,
+    ): void {
+        $sut = $this->repositoryWithTheRealFactory();
+        $sut->add(self::getClient('dated-client', createdAt: self::at($rowCreatedAt)));
+        $update = self::getClient('dated-client', createdAt: self::at($clientCreatedAt), name: 'Renamed');
+
+        if ($isWritten) {
+            $sut->update($update);
+        } else {
+            $this->assertUpdateRefused($sut, $update);
+        }
+
+        $row = $this->rowsWithId($sut->getTableName(), 'dated-client')[0];
+        $this->assertSame($isWritten ? 'Renamed' : 'Client', $row['name']);
+        $this->assertSame($rowCreatedAt === null ? null : '2026-01-01 ' . $rowCreatedAt, $row['created_at']);
+    }
+
+
+    public static function creationTimesProvider(): array
+    {
+        return [
+            'the same time' => ['10:00:00', '10:00:00', true],
+            'neither has one' => [null, null, true],
+            'another time' => ['10:00:00', '10:00:01', false],
+            'a row without one' => [null, '10:00:00', false],
+            'a client without one' => ['10:00:00', null, false],
+        ];
+    }
+
+
+    /**
+     * MySQL counts only the rows an update changed, so one left as it was counts as none there: the primary then
+     * tells it from a row which is gone. Either way the client is not cached, and the copy cached before goes: the
+     * row may have changed again since the update. Every update here is counted as changing nothing.
+     */
+    public function testAnUpdateCountedAsChangingNoRowIsTakenWhenThePrimaryHasTheRowAndCachesNothing(): void
+    {
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache, $this->databaseCountingNoUpdatedRow());
+        $client = self::getClient(
+            'unchanged-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+        );
+        $sut->add($client);
+        $this->assertNotNull($protocolCache->get(null, $sut->getCacheKey('unchanged-client')));
+        $this->assertNotNull($protocolCache->get(null, $sut->getCacheKey('https://rp.example.org')));
+
+        $sut->update($client);
+
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('unchanged-client')));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('https://rp.example.org')));
+
+        $sut->delete($client);
+        $this->assertUpdateRefused($sut, $client);
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('unchanged-client')));
+    }
+
+
+    /**
+     * When an update is counted as changing no row, the row found on the primary is the client's only with exactly
+     * its ID and creation time: the database may take another ID for the client's own (MySQL and MariaDB compare
+     * them case-insensitively by default).
+     */
+    #[DataProvider('rowsFoundOnThePrimaryProvider')]
+    public function testARowFoundOnThePrimaryIsTheClientsOnlyWithExactlyItsIdAndCreationTime(
+        ?string $clientCreatedAt,
+        array $rowsFound,
+        bool $isTheClients,
+    ): void {
+        $database = Database::getInstance();
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('write')->willReturn(0);
+        $databaseMock->method('readPrimary')->willReturnCallback(function () use ($rowsFound): PDOStatement {
+            $statementMock = $this->createMock(PDOStatement::class);
+            $statementMock->method('fetchAll')->willReturn($rowsFound);
+
+            return $statementMock;
+        });
+        $sut = $this->repositoryWithTheRealFactory(null, $databaseMock);
+        $client = self::getClient('cased-client', createdAt: self::at($clientCreatedAt));
+
+        if ($isTheClients) {
+            $sut->update($client);
+            $this->addToAssertionCount(1);
+        } else {
+            $this->assertUpdateRefused($sut, $client);
+        }
+    }
+
+
+    public static function rowsFoundOnThePrimaryProvider(): array
+    {
+        $at = '2026-01-01 10:00:00';
+        $later = '2026-01-01 10:00:01';
+
+        return [
+            'its own' => ['10:00:00', [['id' => 'cased-client', 'created_at' => $at]], true],
+            'its own, without a creation time' => [null, [['id' => 'cased-client', 'created_at' => null]], true],
+            'another spelling of its ID' => ['10:00:00', [['id' => 'CASED-CLIENT', 'created_at' => $at]], false],
+            'another creation time' => ['10:00:00', [['id' => 'cased-client', 'created_at' => $later]], false],
+            'a creation time, for one without' => [null, [['id' => 'cased-client', 'created_at' => $at]], false],
+            'none for a client with one' => ['10:00:00', [['id' => 'cased-client', 'created_at' => null]], false],
+            'no creation time read' => ['10:00:00', [['id' => 'cased-client']], false],
+            'no creation time read for a client without one' => [null, [['id' => 'cased-client']], false],
+            'none' => ['10:00:00', [], false],
+        ];
+    }
+
+
+    public function testTheGenericClientIsRegisteredWhenItHasNoRow(): void
+    {
+        $sut = $this->repositoryWithTheRealFactory();
+
+        $client = $sut->getGenericForVci();
+
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame($client->getState()['created_at'], $row['created_at']);
+        $this->assertNotNull($row['created_at']);
+    }
+
+
+    /**
+     * The generic client is written over its row on every use, and keeps the row's creation time.
+     */
+    public function testTheGenericClientKeepsTheCreationTimeOfItsRow(): void
+    {
+        $sut = $this->repositoryWithTheRealFactory();
+        $sut->add($this->registeredGenericClient('2020-01-01 10:00:00'));
+
+        $client = $sut->getGenericForVci();
+
+        $this->assertSame('2020-01-01 10:00:00', $client->getState()['created_at']);
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame('2020-01-01 10:00:00', $row['created_at']);
+        // Written over, with the client as the configuration has it now.
+        $this->assertSame($client->getSecret(), $row['secret']);
+        $this->assertNotSame('registered-secret', $row['secret']);
+    }
+
+
+    /**
+     * Two requests may both find no generic client and register it: the second insert fails on the row of the first,
+     * whose client is then taken.
+     */
+    public function testTheGenericClientRegisteredFirstByAConcurrentRequestIsTaken(): void
+    {
+        $database = Database::getInstance();
+        $winningRepository = $this->repositoryWithTheRealFactory();
+        $winner = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $hasRaced = false;
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $stmt, array $params = []) use ($database, $winningRepository, $winner, &$hasRaced) {
+                if (!$hasRaced && str_starts_with(ltrim($stmt), 'INSERT')) {
+                    $hasRaced = true;
+                    $winningRepository->add($winner);
+                }
+
+                return $database->write($stmt, $params);
+            },
+        );
+        $sut = $this->repositoryWithTheRealFactory(null, $databaseMock);
+
+        $client = $sut->getGenericForVci();
+
+        $this->assertTrue($hasRaced);
+        $this->assertSame('registered-secret', $client->getSecret());
+        $this->assertSame('2020-01-01 10:00:00', $client->getState()['created_at']);
+    }
+
+
+    /**
+     * A registration of the generic client which fails for any other reason leaves no row, and its failure is raised.
+     */
+    public function testAFailedRegistrationOfTheGenericClientIsRaised(): void
+    {
+        $database = Database::getInstance();
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willThrowException(new Exception('Database error: no space left'));
+        $sut = $this->repositoryWithTheRealFactory(null, $databaseMock);
+
+        $this->expectException(Exception::class);
+        $this->expectExceptionMessage('Database error: no space left');
+
+        $sut->getGenericForVci();
+    }
+
+
+    /**
+     * A cached generic client whose row is gone is registered anew rather than refused.
+     */
+    public function testTheGenericClientIsRegisteredAnewWhenItsCachedRowIsGone(): void
+    {
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $registeredClient = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $sut->add($registeredClient);
+        Database::getInstance()->write(
+            "DELETE FROM {$sut->getTableName()} WHERE id = :id",
+            ['id' => $registeredClient->getIdentifier()],
+        );
+
+        $client = $sut->getGenericForVci();
+
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame($client->getState()['created_at'], $row['created_at']);
+        $this->assertNotSame('2020-01-01 10:00:00', $row['created_at']);
+    }
+
+
+    /**
+     * A cached generic client whose row another request has registered anew in the meantime gives way to that row,
+     * which is taken as it is.
+     */
+    public function testTheGenericClientRegisteredAnewMeanwhileIsTakenAsItIs(): void
+    {
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $staleClient = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $sut->add($staleClient);
+        $database = Database::getInstance();
+        $database->write(
+            "UPDATE {$sut->getTableName()} SET created_at = :created_at, secret = :secret WHERE id = :id",
+            [
+                'created_at' => '2020-01-01 10:00:01',
+                'secret' => 'meanwhile-secret',
+                'id' => $staleClient->getIdentifier(),
+            ],
+        );
+
+        $client = $sut->getGenericForVci();
+
+        $this->assertSame('2020-01-01 10:00:01', $client->getState()['created_at']);
+        $this->assertSame('meanwhile-secret', $client->getSecret());
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame('meanwhile-secret', $row['secret']);
     }
 
 
@@ -1012,11 +1332,13 @@ class ClientRepositoryTest extends TestCase
         ?string $owner = null,
         ?string $entityId = null,
         ?array $federationJwks = null,
+        ?DateTimeImmutable $createdAt = null,
+        string $name = 'Client',
     ): ClientEntityInterface {
         return new ClientEntity(
             identifier: $id,
             secret: 'clientsecret',
-            name: 'Client',
+            name: $name,
             description: 'Description',
             redirectUri: ['http://localhost/redirect'],
             scopes: ['openid'],
@@ -1026,6 +1348,103 @@ class ClientRepositoryTest extends TestCase
             owner: $owner,
             entityIdentifier: $entityId,
             federationJwks: $federationJwks,
+            createdAt: $createdAt,
         );
+    }
+
+
+    /**
+     * A time of 2026-01-01 in UTC, as a client is created at, or none.
+     */
+    private static function at(?string $time): ?DateTimeImmutable
+    {
+        return $time === null ? null : new DateTimeImmutable('2026-01-01 ' . $time, new DateTimeZone('UTC'));
+    }
+
+
+    private function assertUpdateRefused(ClientRepository $sut, ClientEntityInterface $client): void
+    {
+        try {
+            $sut->update($client);
+            $this->fail('The update was taken.');
+        } catch (ClientNotFoundException $exception) {
+            $this->assertSame('Client not found.', $exception->getMessage());
+        }
+    }
+
+
+    /**
+     * A repository which builds clients from their state as the module does, so that what it stores, caches and
+     * finds can be compared.
+     */
+    private function repositoryWithTheRealFactory(
+        ?ProtocolCache $protocolCache = null,
+        ?Database $database = null,
+    ): ClientRepository {
+        return new ClientRepository(
+            new ModuleConfig(),
+            $database ?? Database::getInstance(),
+            $protocolCache,
+            $this->realClientEntityFactory(),
+            $this->allowedOriginRepository,
+        );
+    }
+
+
+    private function realClientEntityFactory(): ClientEntityFactory
+    {
+        $sspConfigMock = $this->createMock(Configuration::class);
+        $sspConfigMock->method('getString')->willReturn('deployment-secret-salt');
+        $moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $moduleConfigMock->method('sspConfig')->willReturn($sspConfigMock);
+        $moduleConfigMock->method('getVciCredentialConfigurationIdsSupported')->willReturn(['CredentialA']);
+
+        return new ClientEntityFactory($this->createStub(SspBridge::class), new Helpers(), $moduleConfigMock);
+    }
+
+
+    /**
+     * The generic client for verifiable credential issuance as registered at the given time.
+     */
+    private function registeredGenericClient(string $createdAt): ClientEntityInterface
+    {
+        $createdAt = new DateTimeImmutable($createdAt, new DateTimeZone('UTC'));
+
+        return new ClientEntity(
+            identifier: $this->realClientEntityFactory()->getGenericForVci()->getIdentifier(),
+            secret: 'registered-secret',
+            name: 'VCI Generic Client',
+            description: 'Generic client for Verifiable Credential Issuance flows.',
+            redirectUri: ['openid-credential-offer://'],
+            scopes: ['openid', 'CredentialA'],
+            isEnabled: true,
+            isConfidential: false,
+            updatedAt: $createdAt,
+            createdAt: $createdAt,
+            isGeneric: true,
+        );
+    }
+
+
+    /**
+     * The test database, but with every update counted as changing no row, as MySQL counts one which leaves the row
+     * as it was.
+     */
+    private function databaseCountingNoUpdatedRow(): Database
+    {
+        $database = Database::getInstance();
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('read')->willReturnCallback($database->read(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $stmt, array $params = []) use ($database): int|bool {
+                $affectedRows = $database->write($stmt, $params);
+
+                return str_starts_with(ltrim($stmt), 'UPDATE') ? 0 : $affectedRows;
+            },
+        );
+
+        return $databaseMock;
     }
 }

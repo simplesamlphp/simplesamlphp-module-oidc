@@ -10,6 +10,7 @@ use SimpleSAML\Module\oidc\Codebooks\DcrRegistrationAuthEnum;
 use SimpleSAML\Module\oidc\Codebooks\RegistrationTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -144,7 +145,7 @@ class RegistrationController
         // persist the new hash and return the new plaintext (RFC 7592 Section 2.1 permits the returned token to
         // differ from the one issued previously; the client must then use the new token).
         $registrationAccessToken = $this->issueRegistrationAccessToken($client);
-        $this->clientRepository->update($client);
+        $this->updateAuthenticatedClient($client);
 
         return $this->jsonResponse(
             $this->buildClientInformationResponse($client, $registrationAccessToken),
@@ -195,7 +196,7 @@ class RegistrationController
         // Rotate the Registration Access Token: RFC 7592 Section 3 requires it in the response, and only its hash is
         // stored. The factory carries over the previous hash from the existing client, which we overwrite here.
         $registrationAccessToken = $this->issueRegistrationAccessToken($updatedClient);
-        $this->clientRepository->update($updatedClient);
+        $this->updateAuthenticatedClient($updatedClient);
 
         return $this->jsonResponse(
             $this->buildClientInformationResponse($updatedClient, $registrationAccessToken),
@@ -252,6 +253,25 @@ class RegistrationController
         }
 
         return $client;
+    }
+
+
+    /**
+     * Stores the client a configuration request was authenticated for (self::authenticateConfigurationRequest()).
+     * One which is no longer registered by then, deleted or replaced by a client registered since under its ID, is
+     * answered as a client which was never found, and the Registration Access Token issued for it is returned to no
+     * one.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \JsonException
+     */
+    protected function updateAuthenticatedClient(ClientEntityInterface $client): void
+    {
+        try {
+            $this->clientRepository->update($client);
+        } catch (ClientNotFoundException $exception) {
+            throw OidcServerException::accessDenied('Invalid Registration Access Token.', previous: $exception);
+        }
     }
 
 

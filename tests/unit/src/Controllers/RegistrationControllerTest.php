@@ -19,6 +19,7 @@ use SimpleSAML\Module\oidc\Codebooks\RegistrationTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
 use SimpleSAML\Module\oidc\Controllers\RegistrationController;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -858,6 +859,40 @@ class RegistrationControllerTest extends TestCase
             'read' => ['GET'],
             'update' => ['PUT'],
             'delete' => ['DELETE'],
+        ];
+    }
+
+
+    /**
+     * A client deleted, or replaced by one registered since under its ID, after its configuration request was
+     * authenticated is answered as a client which does not exist, and the Registration Access Token issued for it on
+     * the way is returned to no one.
+     */
+    #[DataProvider('configurationWriteProvider')]
+    public function testAClientGoneBeforeItIsStoredIsAnsweredAsOneWhichDoesNotExist(string $method): void
+    {
+        $this->givenAFindableClient();
+        $this->clientEntityFactoryMock->method('fromRegistrationData')->willReturn($this->clientMock);
+        $this->clientRepositoryMock->expects($this->once())->method('update')
+            ->with($this->identicalTo($this->clientMock))
+            ->willThrowException(new ClientNotFoundException('Client not found.'));
+
+        $forAClientGoneSince = $this->sut()->registration($this->configurationRequest($method));
+        $forAClientWhichDoesNotExist = $this->sut()->registration(
+            $this->configurationRequest($method, 'no-such-client'),
+        );
+
+        $this->assertSame(401, $forAClientGoneSince->getStatusCode());
+        $this->assertSame($forAClientWhichDoesNotExist->getContent(), $forAClientGoneSince->getContent());
+        $this->assertStringNotContainsString('registration_access_token', (string)$forAClientGoneSince->getContent());
+    }
+
+
+    public static function configurationWriteProvider(): array
+    {
+        return [
+            'read' => ['GET'],
+            'update' => ['PUT'],
         ];
     }
 

@@ -18,6 +18,7 @@ use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
 use SimpleSAML\Module\oidc\Controllers\Admin\ClientController;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Exceptions\OidcException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Factories\FormFactory;
@@ -254,6 +255,31 @@ class ClientControllerTest extends TestCase
             ->with($this->clientEntityMock);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('secret'));
+
+        $this->sut()->resetSecret($request);
+    }
+
+
+    /**
+     * A client deleted, or replaced by one registered since under its ID, after the page found it is answered as one
+     * the page could not find, and no message says its secret was changed.
+     */
+    public function testASecretResetOfAClientGoneSinceItWasFoundIsAnsweredAsAClientNotFound(): void
+    {
+        $request = Request::create(
+            '/resetSecret?client_id=clientId',
+            'POST',
+            ['client_id' => 'clientId', 'secret' => '123'],
+        );
+        $this->clientEntityMock->method('getSecret')->willReturn('123');
+        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->expects($this->once())->method('update')
+            ->with($this->clientEntityMock)
+            ->willThrowException(new ClientNotFoundException('Client not found.'));
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        $this->expectException(OidcException::class);
+        $this->expectExceptionMessage('Client not found.');
 
         $this->sut()->resetSecret($request);
     }
@@ -725,6 +751,33 @@ class ClientControllerTest extends TestCase
 
         $this->clientRepositoryMock->expects($this->once())->method('update')
             ->with($updatedClientMock, 'user@example.org');
+
+        $this->sut()->edit($request);
+    }
+
+
+    /**
+     * A client deleted, or replaced by one registered since under its ID, after the page found it is answered as one
+     * the page could not find, before its allowed origins are written and with no message saying it was saved.
+     */
+    public function testAnEditOfAClientGoneSinceItWasFoundIsAnsweredAsAClientNotFound(): void
+    {
+        $request = Request::create('/edit?client_id=clientId', 'GET', ['client_id' => 'clientId']);
+        $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $updatedClientMock = $this->createMock(ClientEntityInterface::class);
+        $this->clientFormMock->method('isSuccess')->willReturn(true);
+        $this->clientFormMock->method('getValues')->willReturn($this->sampleFormData);
+        $this->clientEntityFactoryMock->method('fromData')->willReturn($updatedClientMock);
+        $this->clientRepositoryMock->expects($this->once())->method('update')
+            ->with($updatedClientMock)
+            ->willThrowException(new ClientNotFoundException('Client not found.'));
+        $this->allowedOriginRepositoryMock->expects($this->never())->method('set');
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        $this->expectException(OidcException::class);
+        $this->expectExceptionMessage('Client not found.');
 
         $this->sut()->edit($request);
     }

@@ -18,6 +18,7 @@ use RuntimeException;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Codebooks\RegistrationTypeEnum;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -202,6 +203,8 @@ class ClientRuleTest extends TestCase
 
     private ?Throwable $cacheWriteFailure = null;
 
+    private ?Throwable $updateFailure = null;
+
     /** What the collaborators were actually asked to do. */
     private ?string $lookedUpClientId = null;
 
@@ -321,6 +324,10 @@ class ClientRuleTest extends TestCase
 
         $this->clientRepositoryMock->method('update')
             ->willReturnCallback(function (ClientEntityInterface $client): void {
+                if ($this->updateFailure !== null) {
+                    throw $this->updateFailure;
+                }
+
                 $this->updatedClients[] = $client;
             });
 
@@ -916,6 +923,23 @@ class ClientRuleTest extends TestCase
         $this->assertSame([], $this->addedClients);
         // The existing record is handed to the factory so the update builds on it instead of replacing it.
         $this->assertSame($this->existingClient, $this->registrationArguments[3]);
+    }
+
+
+    /**
+     * A registration deleted, or replaced by a client registered since under its ID, while the request was being
+     * verified is not registered again from here: the keys which verified the request object may have been the old
+     * registration's, and the ID may now be another client's.
+     */
+    public function testRefusesWhenTheExistingClientIsGoneByTheTimeItIsUpdated(): void
+    {
+        $this->arrangeFederation();
+        $this->existingClient = $this->existingClient();
+        $this->updateFailure = new ClientNotFoundException('Client not found.');
+
+        $this->assertClientIsRefused();
+
+        $this->logContaining('error', 'Client registration is gone since it was looked up');
     }
 
 

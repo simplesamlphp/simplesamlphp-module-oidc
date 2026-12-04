@@ -653,7 +653,11 @@ class ClientEntityFactory
     }
 
 
-    public function getGenericForVci(): ClientEntityInterface
+    /**
+     * The generic client for verifiable credential issuance, as the configuration has it. Given the client as it is
+     * registered, the one built keeps its creation time, which ClientRepository::update() matches to find its row.
+     */
+    public function getGenericForVci(?ClientEntityInterface $existingClient = null): ClientEntityInterface
     {
         $clientId = self::GENERIC_VCI_CLIENT_ID_PREFIX .
         hash('sha256', 'vci_'  . $this->moduleConfig->sspConfig()->getString('secretsalt'));
@@ -662,7 +666,8 @@ class ClientEntityFactory
 
         $credentialConfigurationIdsSupported = $this->moduleConfig->getVciCredentialConfigurationIdsSupported();
 
-        $createdAt = $this->helpers->dateTime()->getUtc();
+        $updatedAt = $this->helpers->dateTime()->getUtc();
+        $createdAt = $existingClient ? $existingClient->getCreatedAt() : $updatedAt;
 
         return $this->fromData(
             id: $clientId,
@@ -672,7 +677,7 @@ class ClientEntityFactory
             redirectUri: ['openid-credential-offer://'],
             scopes: ['openid', ...$credentialConfigurationIdsSupported],
             isEnabled: true,
-            updatedAt: $createdAt,
+            updatedAt: $updatedAt,
             createdAt: $createdAt,
             isGeneric: true,
         );
