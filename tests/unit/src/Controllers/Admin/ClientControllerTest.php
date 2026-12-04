@@ -324,6 +324,32 @@ class ClientControllerTest extends TestCase
     }
 
 
+    /**
+     * A client deleted, or replaced by one registered since under its ID, after the page found it is answered as one
+     * the page could not find, with no message or log line saying it was deleted.
+     */
+    public function testADeletionOfAClientGoneSinceItWasFoundIsAnsweredAsAClientNotFound(): void
+    {
+        $request = Request::create(
+            '/delete?client_id=clientId',
+            'POST',
+            ['client_id' => 'clientId', 'secret' => '123'],
+        );
+        $this->clientEntityMock->method('getSecret')->willReturn('123');
+        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->expects($this->once())->method('delete')
+            ->with($this->clientEntityMock)
+            ->willThrowException(new ClientNotFoundException('Client not found.'));
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+        $this->loggerMock->expects($this->never())->method('warning');
+
+        $this->expectException(OidcException::class);
+        $this->expectExceptionMessage('Client not found.');
+
+        $this->sut()->delete($request);
+    }
+
+
     public function testDeleteThrowsIfCurrentSecretNotValid(): void
     {
         $request = Request::create(

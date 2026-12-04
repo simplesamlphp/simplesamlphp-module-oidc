@@ -535,15 +535,24 @@ EOS
 
 
     /**
+     * Deletes the row of the client's registration, as self::update() matches it: a caller holding a copy of a
+     * client deleted since must not delete a client registered since under its ID (or, on MySQL and MariaDB, under
+     * an ID which they take for it). When no row is deleted, ClientNotFoundException is raised: the client is gone
+     * already, belongs to another owner, or its ID to another client. A deletion counts the rows it removed on every
+     * database, so no row means none was there.
+     *
      * The client's allowed origins go with it, and so do the CORS answers cached for them, so that a request from
      * the origin of a deleted client is refused from then on. On MySQL and PostgreSQL the foreign key takes the
      * origins with the client, which is why they are read first: nothing is left afterwards to say which answers to
      * clear. SQLite enforces foreign keys only on a connection which turns them on, which SimpleSAML\Database does
-     * not, so the origins are deleted here as well. Only those of a client this deleted, though: one the owner does
-     * not have keeps its origins.
+     * not, so the origins are deleted here as well. Only those of a client this deleted, though: the origins of a
+     * client this did not delete are kept.
      *
      * The cached answers and the cached client are cleared even when deleting the origins fails, by which time the
-     * client is gone: a cached client would still be authenticated until it expired.
+     * client is gone: a cached client would still be authenticated until it expired. So they are when no row is
+     * deleted: a cached copy of the client is stale then.
+     *
+     * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
      */
     public function delete(ClientEntityInterface $client, ?string $owner = null): void
     {
@@ -553,21 +562,26 @@ EOS
          * @var string $sqlQuery
          * @var array $params
          */
-        [$sqlQuery, $params] = $this->addOwnerWhereClause(
-            "DELETE FROM {$this->getTableName()} WHERE id = :id",
-            [
-                'id' => $client->getIdentifier(),
-            ],
+        [$sqlQuery, $params] = $this->addRegistrationWhereClause(
+            "DELETE FROM {$this->getTableName()}",
+            [],
+            $client->getIdentifier(),
+            self::getCreatedAtFromState($client->getState()),
             $owner,
         );
 
         try {
-            if ((int) $this->database->write($sqlQuery, $params) > 0) {
+            $isDeleted = (int) $this->database->write($sqlQuery, $params) > 0;
+            if ($isDeleted) {
                 $this->allowedOriginRepository->delete($client->getIdentifier());
             }
         } finally {
             $this->allowedOriginRepository->clearCache($allowedOrigins);
             $this->deleteFromCache($client);
+        }
+
+        if (!$isDeleted) {
+            throw new ClientNotFoundException('Client not found.');
         }
     }
 
@@ -606,7 +620,7 @@ EOS
     public function update(ClientEntityInterface $client, ?string $owner = null): void
     {
         $state = $this->preparePdoState($client->getState());
-        $createdAt = isset($state[ClientEntity::KEY_CREATED_AT]) ? (string)$state[ClientEntity::KEY_CREATED_AT] : null;
+        $createdAt = self::getCreatedAtFromState($state);
         unset($state[ClientEntity::KEY_CREATED_AT]);
 
         $stmt = sprintf(
@@ -674,6 +688,15 @@ EOF
                 $this->getCacheKey($entityIdentifier),
             );
         }
+    }
+
+
+    /**
+     * The creation time of a client's registration, from its state (ClientEntity::getState()), or null for none.
+     */
+    private static function getCreatedAtFromState(array $state): ?string
+    {
+        return isset($state[ClientEntity::KEY_CREATED_AT]) ? (string)$state[ClientEntity::KEY_CREATED_AT] : null;
     }
 
 

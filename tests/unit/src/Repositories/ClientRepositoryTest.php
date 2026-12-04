@@ -389,7 +389,7 @@ class ClientRepositoryTest extends TestCase
         $this->assertNull($foundClient);
 
         // Owner cannot delete unowned client
-        $this->repository->delete($notOwnedClient, $owner);
+        $this->assertDeletionRefused($this->repository, $notOwnedClient, $owner);
         $foundClient = $this->repository->findById($unownedClientId);
         $this->assertNotNull($foundClient);
     }
@@ -470,6 +470,63 @@ class ClientRepositoryTest extends TestCase
         $row = $this->rowsWithId($sut->getTableName(), 'dated-client')[0];
         $this->assertSame($isWritten ? 'Renamed' : 'Client', $row['name']);
         $this->assertSame($rowCreatedAt === null ? null : '2026-01-01 ' . $rowCreatedAt, $row['created_at']);
+    }
+
+
+    /**
+     * The row deleted is the one created when the client was, as for an update; another is left as it is.
+     */
+    #[DataProvider('creationTimesProvider')]
+    public function testADeletionRemovesOnlyTheRowCreatedWhenTheClientWas(
+        ?string $rowCreatedAt,
+        ?string $clientCreatedAt,
+        bool $isDeleted,
+    ): void {
+        $sut = $this->repositoryWithTheRealFactory();
+        $sut->add(self::getClient('dated-client', createdAt: self::at($rowCreatedAt)));
+        $client = self::getClient('dated-client', createdAt: self::at($clientCreatedAt));
+
+        if ($isDeleted) {
+            $sut->delete($client);
+        } else {
+            $this->assertDeletionRefused($sut, $client);
+        }
+
+        $this->assertCount($isDeleted ? 0 : 1, $this->rowsWithId($sut->getTableName(), 'dated-client'));
+    }
+
+
+    /**
+     * A stale copy of a deleted client, as a caller authenticated against a copy cached again by a lookup which raced
+     * the deletion holds, must not delete a client registered since under its ID, nor that client's allowed origins.
+     * Its cached copies go under both its keys, as a deletion's always do, and the next lookup finds the client
+     * registered since.
+     */
+    public function testADeletionOfAClientDeletedSinceIsRefusedAndLeavesAClientRegisteredSinceAsItIs(): void
+    {
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $deletedClient = self::getClient(
+            'reused-id',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+        );
+        $sut->add($deletedClient);
+        $sut->delete($deletedClient);
+        $sut->add(self::getClient('reused-id', createdAt: self::at('10:00:01'), name: 'Registered since'));
+        $this->allowedOriginRepository->set('reused-id', ['https://registered-since.example.org']);
+        foreach (['reused-id', 'https://rp.example.org'] as $key) {
+            $protocolCache->set($deletedClient->getState(), new DateInterval('PT10M'), $sut->getCacheKey($key));
+        }
+
+        $this->assertDeletionRefused($sut, $deletedClient);
+
+        $row = $this->rowsWithId($sut->getTableName(), 'reused-id')[0];
+        $this->assertSame('Registered since', $row['name']);
+        $this->assertSame(['https://registered-since.example.org'], $this->allowedOriginRepository->get('reused-id'));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('reused-id')));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('https://rp.example.org')));
+        $this->assertSame('Registered since', $sut->findById('reused-id')?->getName());
     }
 
 
@@ -805,7 +862,7 @@ class ClientRepositoryTest extends TestCase
         $this->repository->add($client);
         $this->allowedOriginRepository->set('client-of-another-owner', ['https://other-owner.example.org']);
 
-        $this->repository->delete($client, 'homer@example.com');
+        $this->assertDeletionRefused($this->repository, $client, 'homer@example.com');
 
         $this->assertSame(
             ['https://other-owner.example.org'],
@@ -1367,6 +1424,20 @@ class ClientRepositoryTest extends TestCase
         try {
             $sut->update($client);
             $this->fail('The update was taken.');
+        } catch (ClientNotFoundException $exception) {
+            $this->assertSame('Client not found.', $exception->getMessage());
+        }
+    }
+
+
+    private function assertDeletionRefused(
+        ClientRepository $sut,
+        ClientEntityInterface $client,
+        ?string $owner = null,
+    ): void {
+        try {
+            $sut->delete($client, $owner);
+            $this->fail('The deletion was taken.');
         } catch (ClientNotFoundException $exception) {
             $this->assertSame('Client not found.', $exception->getMessage());
         }

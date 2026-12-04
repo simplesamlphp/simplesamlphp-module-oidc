@@ -865,15 +865,17 @@ class RegistrationControllerTest extends TestCase
 
     /**
      * A client deleted, or replaced by one registered since under its ID, after its configuration request was
-     * authenticated is answered as a client which does not exist, and the Registration Access Token issued for it on
-     * the way is returned to no one.
+     * authenticated is answered as a client which does not exist, and no Registration Access Token is returned: the
+     * one a read or an update issues on the way goes to no one.
      */
     #[DataProvider('configurationWriteProvider')]
-    public function testAClientGoneBeforeItIsStoredIsAnsweredAsOneWhichDoesNotExist(string $method): void
-    {
+    public function testAClientGoneBeforeItIsStoredIsAnsweredAsOneWhichDoesNotExist(
+        string $method,
+        string $repositoryMethod,
+    ): void {
         $this->givenAFindableClient();
         $this->clientEntityFactoryMock->method('fromRegistrationData')->willReturn($this->clientMock);
-        $this->clientRepositoryMock->expects($this->once())->method('update')
+        $this->clientRepositoryMock->expects($this->once())->method($repositoryMethod)
             ->with($this->identicalTo($this->clientMock))
             ->willThrowException(new ClientNotFoundException('Client not found.'));
 
@@ -891,8 +893,9 @@ class RegistrationControllerTest extends TestCase
     public static function configurationWriteProvider(): array
     {
         return [
-            'read' => ['GET'],
-            'update' => ['PUT'],
+            'read' => ['GET', 'update'],
+            'update' => ['PUT', 'update'],
+            'delete' => ['DELETE', 'delete'],
         ];
     }
 

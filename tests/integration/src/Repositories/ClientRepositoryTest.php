@@ -137,6 +137,49 @@ class ClientRepositoryTest extends TestCase
     }
 
 
+    /**
+     * Nor may a stale copy of the deleted client delete the client registered since.
+     */
+    #[DataProvider('replacementProvider')]
+    public function testADeletionDoesNotTakeAClientRegisteredSince(
+        string $database,
+        string $replacementId,
+        string $replacementCreatedAt,
+    ): void {
+        $this->useDatabase(self::$$database);
+        $deletedClient = self::client('replaced-client', '2026-01-01 10:00:00');
+        $this->repository->add($deletedClient);
+        $this->repository->delete($deletedClient);
+        $this->repository->add(self::client($replacementId, $replacementCreatedAt, 'Registered since'));
+
+        try {
+            $this->repository->delete($deletedClient);
+            $this->fail('The deletion was taken.');
+        } catch (ClientNotFoundException $exception) {
+            $this->assertSame('Client not found.', $exception->getMessage());
+        }
+
+        $this->assertSame(
+            [['id' => $replacementId, 'name' => 'Registered since', 'created_at' => $replacementCreatedAt]],
+            $this->storedRows(),
+        );
+    }
+
+
+    #[DataProvider('databaseToTest')]
+    public function testADeletionRemovesTheRowOfAClientWithOrWithoutACreationTime(string $database): void
+    {
+        $this->useDatabase(self::$$database);
+        $this->repository->add(self::client('dated-client', '2026-01-01 10:00:00'));
+        $this->repository->add(self::client('undated-client', null));
+
+        $this->repository->delete(self::client('dated-client', '2026-01-01 10:00:00'));
+        $this->repository->delete(self::client('undated-client', null));
+
+        $this->assertSame([], $this->storedRows());
+    }
+
+
     public static function replacementProvider(): array
     {
         $cases = [];

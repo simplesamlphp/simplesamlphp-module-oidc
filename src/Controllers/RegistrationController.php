@@ -209,13 +209,21 @@ class RegistrationController
      * Handle a Client Delete Request (RFC 7592, Section 2.3) at the Client
      * Configuration Endpoint.
      *
+     * A client which is no longer registered by the time it is deleted, deleted already or replaced by a client
+     * registered since under its ID, is answered as a client which was never found, as Section 2.3 has it for a
+     * client which does not exist.
+     *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     protected function delete(Request $request): Response
     {
         $client = $this->authenticateConfigurationRequest($request);
 
-        $this->clientRepository->delete($client);
+        try {
+            $this->clientRepository->delete($client);
+        } catch (ClientNotFoundException $exception) {
+            throw OidcServerException::accessDenied('Invalid Registration Access Token.', previous: $exception);
+        }
 
         return $this->routes->newResponse('', Response::HTTP_NO_CONTENT);
     }
