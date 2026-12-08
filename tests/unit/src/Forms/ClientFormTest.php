@@ -41,7 +41,12 @@ class ClientFormTest extends TestCase
     public function setUp(): void
     {
         parent::setUp();
-        $this->csrfProtectionMock =  $this->createMock(CsrfProtection::class);
+        // Nette's own setParent() stays, so that addComponent() gives the control its name: since nette/forms
+        // 3.3.2 every control of a form must have one, and getName() is final, so a mock can not stub it.
+        $this->csrfProtectionMock = $this->getMockBuilder(CsrfProtection::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getToken'])
+            ->getMock();
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->serverRequestMock = $this->createMock(ServerRequest::class);
         $this->sspBridgeMock = $this->createMock(SspBridge::class);
