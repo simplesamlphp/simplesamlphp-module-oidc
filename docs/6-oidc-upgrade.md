@@ -3,6 +3,16 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.6.0 to 6.6.1
+
+`web-token/jwt-framework` v4.2 is now accepted next to v3
+(`^3.4.10 || ~4.2.10`). All v3 releases are affected by published security
+advisories, and recent Composer versions refuse to install such packages by
+default, so with them the module could no longer be installed or updated.
+Composer now installs v4.2. v4.3 is not accepted: it deprecates the static
+`JWKFactory` methods the module uses, and the SimpleSAMLphp error handler logs
+each deprecation notice as an error. No configuration change is required.
+
 ## Version 6.5 to 6.6
 
 New options, disabled by default:
