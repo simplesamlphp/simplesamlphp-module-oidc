@@ -45,6 +45,7 @@
     "symfony/cache": "^7.4",
     "symfony/expression-language": "^7.4.21",
     "symfony/intl": "^7.4",
+    "symfony/lock": "^7.4.24",
     "symfony/psr-http-message-bridge": "^7.4"
   },
   "require-dev": {

@@ -148,6 +148,10 @@ services:
     factory: ['@SimpleSAML\Module\oidc\Factories\CacheFactory', 'forFederation'] # Can return null
   SimpleSAML\Module\oidc\Utils\ProtocolCache:
     factory: ['@SimpleSAML\Module\oidc\Factories\CacheFactory', 'forProtocol'] # Can return null
+  SimpleSAML\Module\oidc\Utils\LockStoreResolver: ~
+  SimpleSAML\Module\oidc\Utils\IssuanceContext: ~ # Shared: one issuance nonce for the grant and the repositories
+  SimpleSAML\Module\oidc\Utils\ConsumptionGate:
+    factory: ['@SimpleSAML\Module\oidc\Factories\CacheFactory', 'forConsumptionGate'] # Can return null
 
   # Use Nyholm\Psr7 package as PSR HTTP Factories.
   Nyholm\Psr7\Factory\Psr17Factory: ~

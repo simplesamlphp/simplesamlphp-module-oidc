@@ -4,14 +4,18 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Admin\ConfigOverview;
 
+use SensitiveParameter;
+use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Locale\Translate;
 use SimpleSAML\Module\oidc\Codebooks\ConfigOverviewValueTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\DcrRegistrationAuthEnum;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Factories\ClaimTranslatorExtractorFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Services\Introspection\IntrospectionReleasePolicyInterface;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
+use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\ValueAbstracts\IntrospectionUpstream;
 use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
@@ -55,6 +59,7 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
         DateIntervalFormatter $dateIntervalFormatter,
         LoggerService $logger,
         protected readonly ClaimTranslatorExtractorFactory $claimTranslatorExtractorFactory,
+        protected readonly LockStoreResolver $lockStoreResolver = new LockStoreResolver(),
     ) {
         parent::__construct($moduleConfig, $routes, $dateIntervalFormatter, $logger);
     }
@@ -1024,6 +1029,111 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
                     Translate::noop('Not used, since no cache adapter is configured.'),
                 ),
             ),
+            $this->guardRow(
+                Translate::noop('Cache-Only Protocol Artifacts'),
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                function (): Row {
+                    $artifactNames = array_map(
+                        static fn(ProtocolArtifactEnum $artifact): string => $artifact->name,
+                        $this->moduleConfig->getProtocolCacheOnlyArtifacts(),
+                    );
+
+                    return new Row(
+                        Translate::noop('Cache-Only Protocol Artifacts'),
+                        $artifactNames === [] ? Translate::noop('None') : $artifactNames,
+                        $artifactNames === [] ?
+                        ConfigOverviewValueTypeEnum::Text :
+                        ConfigOverviewValueTypeEnum::StringList,
+                        ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                        Translate::noop(
+                            'Protocol artifacts kept in the protocol cache only, without a database row. This ' .
+                            'requires a Memcached or Redis protocol cache adapter, and a lock store. When none is ' .
+                            'listed, every artifact is kept in the database.',
+                        ),
+                    );
+                },
+            ),
+            $this->guardRow(
+                Translate::noop('Cache-Only Lock Store'),
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE,
+                function (): Row {
+                    /** @var mixed $lockStore */
+                    $lockStore = $this->moduleConfig->getProtocolCacheOnlyLockStore();
+                    $description = $this->lockStoreResolver->describe($lockStore);
+                    // The configuration refuses a lock store which is missing or malformed while an artifact is
+                    // kept in the cache only, so the overview only renders a usable one then.
+                    $isUsed = $this->moduleConfig->getProtocolCacheOnlyArtifacts() !== [];
+
+                    return new Row(
+                        Translate::noop('Cache-Only Lock Store'),
+                        $description ?? Translate::noop('N/A'),
+                        // A DSN scheme or a client class is data, the 'N/A' placeholder is UI text.
+                        $description === null ?
+                        ConfigOverviewValueTypeEnum::Text :
+                        ConfigOverviewValueTypeEnum::RawText,
+                        ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE,
+                        $isUsed ?
+                        Translate::noop(
+                            'Lets only one request consume each authorization code kept in the protocol cache ' .
+                            'only. Shown by its DSN scheme or its client class, since a DSN can carry credentials.',
+                        ) :
+                        Translate::noop(
+                            'Not used, since no protocol artifact is kept in the cache only. A lock store is ' .
+                            'shown by its DSN scheme or its client class, since a DSN can carry credentials.',
+                        ),
+                        $isUsed ? null : $this->warnOfAnUnusedLockStore($lockStore),
+                    );
+                },
+            ),
+        );
+    }
+
+
+    /**
+     * The configuration checks a lock store only while a protocol artifact is kept in the cache only, so an unused
+     * one is checked here, the same way and without connecting to it: the store, then the lock TTL it would have to
+     * keep. The reason for a refusal goes to the log, since the screen renders no exception message; the check's
+     * messages never quote the DSN.
+     */
+    protected function warnOfAnUnusedLockStore(#[SensitiveParameter] mixed $lockStore): ?string
+    {
+        if ($lockStore === null) {
+            return null;
+        }
+
+        try {
+            $this->lockStoreResolver->validate($lockStore);
+        } catch (ConfigurationError $error) {
+            return $this->warnOfARefusedLockStore($error);
+        }
+
+        try {
+            $lockTtl = $this->moduleConfig->getProtocolCacheOnlyLockTtl();
+        } catch (Throwable) {
+            // The authorization code lifetime's own row reports its fault.
+            return null;
+        }
+
+        try {
+            $this->moduleConfig->validateProtocolCacheOnlyLockTtl($lockStore, $lockTtl);
+        } catch (ConfigurationError $error) {
+            return $this->warnOfARefusedLockStore($error);
+        }
+
+        return null;
+    }
+
+
+    protected function warnOfARefusedLockStore(ConfigurationError $error): string
+    {
+        $this->logger->warning(
+            'Configuration overview: the lock store, unused for now, would be refused once a protocol ' .
+            'artifact is kept in the cache only. ' . $error->getMessage(),
+        );
+
+        return Translate::noop(
+            'This lock store would be refused as soon as a protocol artifact is kept in the cache only. The ' .
+            'reason was written to the SimpleSAMLphp log.',
         );
     }
 

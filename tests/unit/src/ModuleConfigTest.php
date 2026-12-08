@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit;
 
 use DateInterval;
+use DateMalformedIntervalStringException;
 use Defuse\Crypto\Key;
 use Jose\Component\Core\JWK;
+use Memcached;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Configuration;
@@ -19,6 +22,7 @@ use SimpleSAML\Module\oidc\Bridges\SspBridge;
 use SimpleSAML\Module\oidc\Bridges\SspBridge\Utils;
 use SimpleSAML\Module\oidc\Codebooks\ApiScopesEnum;
 use SimpleSAML\Module\oidc\Codebooks\DcrRegistrationAuthEnum;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Codebooks\StatusListExpiryLaneEnum;
 use SimpleSAML\Module\oidc\Codebooks\StatusListKeyProfileEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciCredentialBindingPolicyEnum;
@@ -54,11 +58,16 @@ use SimpleSAML\OpenID\ValueAbstracts\SignatureKeyPairBag;
 use SimpleSAML\OpenID\ValueAbstracts\SignatureKeyPairConfigBag;
 use SimpleSAML\Utils\Config;
 use SimpleSAML\Utils\HTTP;
+use stdClass;
+use Symfony\Component\Cache\Adapter\ApcuAdapter;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Adapter\ChainAdapter;
 use Symfony\Component\Cache\Adapter\FilesystemAdapter;
 use Symfony\Component\Cache\Adapter\MemcachedAdapter;
 use Symfony\Component\Cache\Adapter\NullAdapter;
+use Symfony\Component\Cache\Adapter\ProxyAdapter;
+use Symfony\Component\Cache\Adapter\RedisAdapter;
+use Symfony\Component\Cache\Adapter\RedisTagAwareAdapter;
 
 /**
  * Two branches are deliberately left uncovered here, both defensive depth rather than reachable
@@ -7266,5 +7275,368 @@ class ModuleConfigTest extends TestCase
         $this->assertSame([], $sut->getAuthSourcesToUsersEmailAttributeMap());
         $this->assertSame('mail', $sut->getDefaultUsersEmailAttributeName());
         $this->assertSame('mail', $sut->getUsersEmailAttributeNameForAuthSourceId('default-sp'));
+    }
+
+
+    /**
+     * Overrides keeping authorization codes in the protocol cache only, on Memcached, with no server reachable.
+     */
+    protected function cacheOnlyOverrides(array $overrides = []): array
+    {
+        return array_merge(
+            [
+                ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'PT10M',
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => MemcachedAdapter::class,
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::AuthorizationCode],
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'memcached://10.255.255.1:11211',
+            ],
+            $overrides,
+        );
+    }
+
+
+    public function testNoArtifactIsKeptInTheCacheOnlyByDefault(): void
+    {
+        $sut = $this->sut(overrides: [ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => null]);
+
+        $this->assertSame([], $sut->getProtocolCacheOnlyArtifacts());
+        $this->assertFalse($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
+        $this->assertNull($sut->getProtocolCacheOnlyLockStore());
+    }
+
+
+    /**
+     * @return array<string,array{0: array}>
+     */
+    public static function acceptedCacheOnlyProvider(): array
+    {
+        return [
+            'codes on Memcached' => [[]],
+            'codes and tokens' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::AuthorizationCode,
+                    ProtocolArtifactEnum::AccessToken,
+                ],
+            ]],
+            // The lock store turns a TTL above the 30 days Memcached takes as a relative one into a timestamp.
+            'code lifetime above 30 days' => [[ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P1M']],
+            // Verifiable Credential Issuance changes nothing here yet: its codes stay in the database.
+            'credential issuance on' => [[ModuleConfig::OPTION_VCI_ENABLED => true]],
+        ];
+    }
+
+
+    #[DataProvider('acceptedCacheOnlyProvider')]
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsCacheOnlyArtifacts(array $overrides): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides($overrides));
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
+        $this->assertNotNull($sut->getProtocolCacheOnlyLockStore());
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsALockStoreClientObject(): void
+    {
+        $client = new Memcached();
+        $client->addServer('10.255.255.1', 11211);
+
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => $client,
+        ]));
+
+        $this->assertSame($client, $sut->getProtocolCacheOnlyLockStore());
+    }
+
+
+    /**
+     * @return array<string,array{0: string}>
+     */
+    public static function acceptedRedisCacheOnlyProvider(): array
+    {
+        return [
+            'codes on Redis' => ['redis://10.255.255.1:6379'],
+            'lock store not lazy, unreachable' => ['redis://127.0.0.1:1?lazy=0'],
+        ];
+    }
+
+
+    #[DataProvider('acceptedRedisCacheOnlyProvider')]
+    #[RequiresPhpExtension('redis')]
+    public function testAcceptsCacheOnlyArtifactsOnRedisWithoutConnecting(string $lockStore): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => $lockStore,
+        ]));
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsSubclassesOfTheSupportedAdapters(): void
+    {
+        foreach ([MemcachedAdapter::class, RedisAdapter::class] as $adapterClass) {
+            $subclass = $this->createStub($adapterClass)::class;
+
+            $this->sut(overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => $subclass,
+            ]));
+        }
+
+        $this->addToAssertionCount(2);
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testCanGetCacheOnlyArtifactsAndLockTtl(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::AccessToken,
+            ],
+        ]));
+
+        $this->assertSame(
+            [ProtocolArtifactEnum::AuthorizationCode, ProtocolArtifactEnum::AccessToken],
+            $sut->getProtocolCacheOnlyArtifacts(),
+        );
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken));
+        $this->assertSame('memcached://10.255.255.1:11211', $sut->getProtocolCacheOnlyLockStore());
+        // Ten minutes and the cache-only margin: a lifetime of hours, minutes and seconds only takes no
+        // daylight-saving margin.
+        $this->assertSame(600 + 60, $sut->getProtocolCacheOnlyLockTtl());
+    }
+
+
+    /**
+     * @return array<string,array{0: array}>
+     */
+    public static function refusedCacheOnlyProvider(): array
+    {
+        return [
+            'not an array' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => ProtocolArtifactEnum::AuthorizationCode,
+            ]],
+            'a string' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => ['authorization_code']]],
+            'an unknown value' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [1]]],
+            'another enum' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    TrustMarkStatusEndpointUsagePolicyEnum::Required,
+                ],
+            ]],
+            'access tokens without codes' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::AccessToken],
+            ]],
+            'no adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => null]],
+            'array adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ArrayAdapter::class]],
+            'null adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => NullAdapter::class]],
+            'chain adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ChainAdapter::class]],
+            'proxy adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ProxyAdapter::class]],
+            'tag aware Redis adapter' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisTagAwareAdapter::class,
+            ]],
+            'filesystem adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => FilesystemAdapter::class]],
+            'APCu adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ApcuAdapter::class]],
+            'unknown adapter class' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => 'No\Such\Adapter']],
+            'no lock store' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => null]],
+            'unsupported lock store scheme' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'mysql://10.255.255.1',
+            ]],
+            'unsupported lock store class' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => new stdClass(),
+            ]],
+            'buffered Memcached lock store' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'memcached://10.255.255.1?buffer_writes=1',
+            ]],
+            // A Memcached store caps a claim's expiry at 2038-01-19.
+            'code lifetime past 2038 on Memcached' => [[ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y']],
+        ];
+    }
+
+
+    /**
+     * The refusals other than the lock store's own come before the lock store is looked at, but the test needs the
+     * memcached extension so that the lock store given would be accepted.
+     */
+    #[DataProvider('refusedCacheOnlyProvider')]
+    #[RequiresPhpExtension('memcached')]
+    public function testRefusesCacheOnlyArtifacts(array $overrides): void
+    {
+        $this->expectException(ConfigurationError::class);
+
+        $this->sut(overrides: $this->cacheOnlyOverrides($overrides));
+    }
+
+
+    /**
+     * Only a Memcached store is refused for a lock TTL past 2038-01-19; CacheFactory cuts a Redis store's TTL when it
+     * builds the store, so the lock TTL is left as the lifetime gives it.
+     */
+    #[RequiresPhpExtension('redis')]
+    public function testAcceptsACodeLifetimePast2038OnRedis(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y',
+        ]));
+
+        $this->assertGreaterThan(
+            ModuleConfig::MEMCACHED_MAX_EXPIRATION_TIMESTAMP - time(),
+            $sut->getProtocolCacheOnlyLockTtl(),
+        );
+    }
+
+
+    /**
+     * Only a Memcached lock store has the code lifetime read while the configuration is checked: a malformed lifetime
+     * fails the requests which use it, as it does with cache-only off, and not every page of a Redis set-up.
+     */
+    #[RequiresPhpExtension('redis')]
+    public function testLeavesAMalformedCodeLifetimeToItsUsersOnRedis(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'not-an-interval',
+        ]));
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
+
+        $this->expectException(DateMalformedIntervalStringException::class);
+        $sut->getProtocolCacheOnlyLockTtl();
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testReadsTheCodeLifetimeWhileCheckingAMemcachedLockStore(): void
+    {
+        $this->expectException(DateMalformedIntervalStringException::class);
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'not-an-interval',
+        ]));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testRefusesACodeLifetimePast2038OnMemcachedNamingTheLimit(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('past the latest expiry a Memcached lock store can keep (2038-01-19)');
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y',
+        ]));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testListsEachCacheOnlyArtifactOnce(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::AccessToken,
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::AccessToken,
+            ],
+        ]));
+
+        $this->assertSame(
+            [ProtocolArtifactEnum::AuthorizationCode, ProtocolArtifactEnum::AccessToken],
+            $sut->getProtocolCacheOnlyArtifacts(),
+        );
+    }
+
+
+    /**
+     * The lock store, a lock TTL in seconds, and whether the TTL is refused. Called directly, as the configuration
+     * overview calls it for a lock store which is not used yet; no extension is needed, since only the DSN's scheme
+     * is read.
+     *
+     * @return array<string,array{0: mixed, 1: int, 2: bool}>
+     */
+    public static function lockTtlOnLockStoreProvider(): array
+    {
+        $twentyYears = 20 * 366 * 86400;
+
+        return [
+            'Memcached, 30 days, taken as relative' => ['memcached://10.255.255.1', 30 * 86400, false],
+            'Memcached, 31 days, before 2038' => ['memcached://10.255.255.1', 31 * 86400, false],
+            'Memcached, 20 years, past 2038' => ['memcached://10.255.255.1', $twentyYears, true],
+            'Redis, 20 years' => ['redis://10.255.255.1', $twentyYears, false],
+            'a client object of another kind, 20 years' => [new stdClass(), $twentyYears, false],
+        ];
+    }
+
+
+    #[DataProvider('lockTtlOnLockStoreProvider')]
+    public function testValidatesALockTtlAgainstWhatTheLockStoreCanKeep(
+        mixed $lockStore,
+        int $lockTtl,
+        bool $isRefused,
+    ): void {
+        if ($isRefused) {
+            $this->expectException(ConfigurationError::class);
+            $this->expectExceptionMessage('past the latest expiry a Memcached lock store can keep (2038-01-19)');
+        }
+
+        $this->sut()->validateProtocolCacheOnlyLockTtl($lockStore, $lockTtl);
+
+        $this->addToAssertionCount(1);
+    }
+
+
+    public function testEmptyListNeedsNoLockStoreAndAnyAdapter(): void
+    {
+        $sut = $this->sut(overrides: [
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ArrayAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [],
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'mysql://unchecked',
+        ]);
+
+        $this->assertSame([], $sut->getProtocolCacheOnlyArtifacts());
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testMaxAccessTokenAcceptanceTakesTheAccessTokenTtlWhenItIsTheLonger(): void
+    {
+        // One hour against the VCI default of five minutes, plus the default leeway of one minute; none of them takes
+        // the daylight-saving margin, which only days, months and years do.
+        $this->assertSame(3600 + 60, $this->sut()->getMaxAccessTokenAcceptanceSeconds());
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testMaxAccessTokenAcceptanceTakesTheVciAccessTokenTtlWhenItIsTheLonger(): void
+    {
+        $sut = $this->sut(overrides: [ModuleConfig::OPTION_VCI_ACCESS_TOKEN_TTL => 'P1M']);
+
+        // A month, with the daylight-saving margin, and the leeway without it.
+        $this->assertSame(31 * 86400 + 3 * 3600 + 60, $sut->getMaxAccessTokenAcceptanceSeconds());
+    }
+
+
+    /**
+     * The bearer token check accepts a token until its expiry plus the leeway.
+     *
+     * @throws \Exception
+     */
+    public function testMaxAccessTokenAcceptanceIncludesTheTimestampValidationLeeway(): void
+    {
+        $sut = $this->sut(overrides: [ModuleConfig::OPTION_TIMESTAMP_VALIDATION_LEEWAY => 'PT4H']);
+
+        $this->assertSame(3600 + 4 * 3600, $sut->getMaxAccessTokenAcceptanceSeconds());
     }
 }

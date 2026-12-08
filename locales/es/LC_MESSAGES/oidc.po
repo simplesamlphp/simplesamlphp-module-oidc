@@ -863,6 +863,35 @@ msgstr ""
 msgid "Not used, since no cache adapter is configured."
 msgstr ""
 
+msgid "Cache-Only Protocol Artifacts"
+msgstr ""
+
+msgid ""
+"Protocol artifacts kept in the protocol cache only, without a database row. "
+"This requires a Memcached or Redis protocol cache adapter, and a lock "
+"store. When none is listed, every artifact is kept in the database."
+msgstr ""
+
+msgid "Cache-Only Lock Store"
+msgstr ""
+
+msgid ""
+"Not used, since no protocol artifact is kept in the cache only. A lock "
+"store is shown by its DSN scheme or its client class, since a DSN can carry "
+"credentials."
+msgstr ""
+
+msgid ""
+"Lets only one request consume each authorization code kept in the protocol "
+"cache only. Shown by its DSN scheme or its client class, since a DSN can "
+"carry credentials."
+msgstr ""
+
+msgid ""
+"This lock store would be refused as soon as a protocol artifact is kept in "
+"the cache only. The reason was written to the SimpleSAMLphp log."
+msgstr ""
+
 msgid ""
 "Not used, since OpenID Federation is disabled and the by-reference "
 "fetch for federation candidates therefore never runs."

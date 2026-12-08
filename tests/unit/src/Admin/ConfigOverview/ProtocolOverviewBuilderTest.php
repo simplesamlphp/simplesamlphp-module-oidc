@@ -4,15 +4,18 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Admin\ConfigOverview;
 
+use Memcached;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Module\oidc\Admin\ConfigOverview\ProtocolOverviewBuilder;
 use SimpleSAML\Module\oidc\Admin\ConfigOverview\Row;
 use SimpleSAML\Module\oidc\Admin\ConfigOverview\Section;
 use SimpleSAML\Module\oidc\Codebooks\ConfigOverviewValueTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\DcrRegistrationAuthEnum;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Factories\ClaimTranslatorExtractorFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ClaimSetEntityFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -22,8 +25,10 @@ use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
 use stdClass;
+use Stringable;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Adapter\FilesystemAdapter;
+use Symfony\Component\Cache\Adapter\MemcachedAdapter;
 
 #[CoversClass(ProtocolOverviewBuilder::class)]
 #[CoversClass(Row::class)]
@@ -620,6 +625,271 @@ class ProtocolOverviewBuilderTest extends TestCase
             'super-secret-password',
             $this->renderableContent($sections),
         );
+    }
+
+
+    /**
+     * @param \SimpleSAML\Module\oidc\Admin\ConfigOverview\Section[] $sections
+     * @return array{
+     *     0: \SimpleSAML\Module\oidc\Admin\ConfigOverview\Row,
+     *     1: \SimpleSAML\Module\oidc\Admin\ConfigOverview\Row,
+     * }
+     */
+    protected function findCacheOnlyRows(array $sections): array
+    {
+        $artifactsRow = $this->findRowForOption($sections, ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS);
+        $lockStoreRow = $this->findRowForOption($sections, ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE);
+        $this->assertNotNull($artifactsRow);
+        $this->assertNotNull($lockStoreRow);
+
+        return [$artifactsRow, $lockStoreRow];
+    }
+
+
+    public function testShowsNoCacheOnlyArtifactsAndNoLockStoreByDefault(): void
+    {
+        [$artifactsRow, $lockStoreRow] = $this->findCacheOnlyRows($this->buildProtocolOverviewBuilder()->build());
+
+        $this->assertSame('None', $artifactsRow->getValue());
+        $this->assertSame(ConfigOverviewValueTypeEnum::Text, $artifactsRow->getValueType());
+        $this->assertNull($artifactsRow->getWarning());
+
+        $this->assertSame('N/A', $lockStoreRow->getValue());
+        $this->assertSame(ConfigOverviewValueTypeEnum::Text, $lockStoreRow->getValueType());
+        $this->assertStringStartsWith('Not used, since no protocol artifact', (string)$lockStoreRow->getNote());
+        $this->assertNull($lockStoreRow->getWarning());
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testShowsCacheOnlyArtifactsByNameAndTheLockStoreByItsSchemeOnly(): void
+    {
+        $sections = $this->buildProtocolOverviewBuilder([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => MemcachedAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::AccessToken,
+            ],
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE =>
+                'memcached://user:super-secret-password@10.255.255.1:11211',
+        ])->build();
+        [$artifactsRow, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+
+        $this->assertSame(['AuthorizationCode', 'AccessToken'], $artifactsRow->getValue());
+        $this->assertSame(ConfigOverviewValueTypeEnum::StringList, $artifactsRow->getValueType());
+
+        $this->assertSame('memcached:', $lockStoreRow->getValue());
+        $this->assertSame(ConfigOverviewValueTypeEnum::RawText, $lockStoreRow->getValueType());
+        $this->assertStringStartsWith('Lets only one request consume', (string)$lockStoreRow->getNote());
+        $this->assertNull($lockStoreRow->getWarning());
+
+        $this->assertStringNotContainsString('super-secret-password', $this->renderableContent($sections));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testShowsALockStoreClientObjectByItsClass(): void
+    {
+        $client = new Memcached();
+        $client->addServer('10.255.255.1', 11211);
+
+        [, $lockStoreRow] = $this->findCacheOnlyRows($this->buildProtocolOverviewBuilder([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => MemcachedAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::AuthorizationCode],
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => $client,
+        ])->build());
+
+        $this->assertSame('Memcached', $lockStoreRow->getValue());
+        $this->assertSame(ConfigOverviewValueTypeEnum::RawText, $lockStoreRow->getValueType());
+    }
+
+
+    /**
+     * The sections built, with every warning the builder logged, its message and context as one string each.
+     *
+     * @return array{0: \SimpleSAML\Module\oidc\Admin\ConfigOverview\Section[], 1: string[]}
+     */
+    protected function buildLoggingWarnings(array $overrides): array
+    {
+        $warnings = [];
+        $logger = $this->createStub(LoggerService::class);
+        $logger->method('warning')->willReturnCallback(
+            function (string|Stringable $message, array $context = []) use (&$warnings): void {
+                $warnings[] = $message . ' ' . json_encode($context);
+            },
+        );
+
+        $sections = (new ProtocolOverviewBuilder(
+            $this->buildOverviewModuleConfig($overrides),
+            $this->createMock(Routes::class),
+            new DateIntervalFormatter(),
+            $logger,
+            $this->buildClaimTranslatorExtractorFactory(),
+        ))->build();
+
+        return [$sections, $warnings];
+    }
+
+
+    /**
+     * @return array<string,array{0: string, 1: string, 2: string}>
+     */
+    public static function acceptedUnusedLockStoreProvider(): array
+    {
+        return [
+            'Memcached' => ['memcached://user:super-secret-password@10.255.255.1:11211', 'memcached:', 'memcached'],
+            'Redis over TLS' => ['rediss://super-secret-password@10.255.255.1', 'rediss:', 'redis'],
+        ];
+    }
+
+
+    /**
+     * The lock store is checked only while an artifact is kept in the cache only, so until then it is checked
+     * here, the same way.
+     */
+    #[DataProvider('acceptedUnusedLockStoreProvider')]
+    public function testShowsAnUnusedLockStoreWhichWouldBeAcceptedWithoutAWarning(
+        string $lockStore,
+        string $expected,
+        string $extension,
+    ): void {
+        if (!extension_loaded($extension)) {
+            $this->markTestSkipped("The $extension extension is not installed.");
+        }
+
+        [$sections, $warnings] = $this->buildLoggingWarnings([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => $lockStore,
+        ]);
+        [, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+
+        $this->assertSame($expected, $lockStoreRow->getValue());
+        $this->assertStringStartsWith('Not used, since no protocol artifact', (string)$lockStoreRow->getNote());
+        $this->assertNull($lockStoreRow->getWarning());
+        $this->assertSame([], $warnings);
+        $this->assertStringNotContainsString('super-secret-password', $this->renderableContent($sections));
+    }
+
+
+    /**
+     * The value shown, the reason logged, and the extension the reason needs (without it, the store would be refused
+     * for the missing extension instead).
+     *
+     * @return array<string,array{0: mixed, 1: string, 2: string, 3: ?string}>
+     */
+    public static function refusedUnusedLockStoreProvider(): array
+    {
+        return [
+            'unsupported scheme' => [
+                'mysql://user:super-secret-password@10.255.255.1',
+                'N/A',
+                'Unsupported lock store DSN',
+                null,
+            ],
+            'a number' => [6379, 'N/A', 'A lock store is required', null],
+            'unsupported object' => [new stdClass(), 'stdClass', 'Unsupported lock store client class', null],
+            'Memcached answering before the server decides' => [
+                'memcached://user:super-secret-password@10.255.255.1?buffer_writes=1',
+                'memcached:',
+                '"buffer_writes" option',
+                'memcached',
+            ],
+            'Redis cluster with a misspelt failover' => [
+                'redis:?host[10.255.255.1:7000]&redis_cluster=1&auth=super-secret-password&failover=typo',
+                'redis:',
+                '"failover" option',
+                'redis',
+            ],
+        ];
+    }
+
+
+    #[DataProvider('refusedUnusedLockStoreProvider')]
+    public function testWarnsOfAnUnusedLockStoreWhichWouldBeRefused(
+        mixed $lockStore,
+        string $expected,
+        string $expectedReason,
+        ?string $extension,
+    ): void {
+        if ($extension !== null && !extension_loaded($extension)) {
+            $this->markTestSkipped("The $extension extension is not installed.");
+        }
+
+        [$sections, $warnings] = $this->buildLoggingWarnings([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => $lockStore,
+        ]);
+        [, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+
+        $this->assertSame($expected, $lockStoreRow->getValue());
+        $this->assertStringStartsWith('Not used, since no protocol artifact', (string)$lockStoreRow->getNote());
+        $this->assertStringStartsWith('This lock store would be refused', (string)$lockStoreRow->getWarning());
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString(ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE, $warnings[0]);
+        $this->assertStringContainsString($expectedReason, $warnings[0]);
+        $this->assertStringNotContainsString('super-secret-password', $warnings[0]);
+        $this->assertStringNotContainsString('super-secret-password', $this->renderableContent($sections));
+    }
+
+
+    /**
+     * Once used, a Memcached lock store is refused for a lock TTL reaching past 2038-01-19, the latest expiry it
+     * keeps, so an unused one is warned of the same way.
+     */
+    #[RequiresPhpExtension('memcached')]
+    public function testWarnsOfAnUnusedMemcachedLockStoreWhichCouldNotKeepTheLockTtl(): void
+    {
+        [$sections, $warnings] = $this->buildLoggingWarnings([
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y',
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE =>
+                'memcached://user:super-secret-password@10.255.255.1:11211',
+        ]);
+        [, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+
+        $this->assertSame('memcached:', $lockStoreRow->getValue());
+        $this->assertStringStartsWith('This lock store would be refused', (string)$lockStoreRow->getWarning());
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('past the latest expiry a Memcached lock store can keep', $warnings[0]);
+        $this->assertStringNotContainsString('super-secret-password', $warnings[0]);
+    }
+
+
+    #[RequiresPhpExtension('redis')]
+    public function testShowsAnUnusedRedisLockStoreWithALockTtlPast2038WithoutAWarning(): void
+    {
+        [$sections, $warnings] = $this->buildLoggingWarnings([
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y',
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1',
+        ]);
+        [, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+
+        $this->assertSame('redis:', $lockStoreRow->getValue());
+        $this->assertNull($lockStoreRow->getWarning());
+        $this->assertSame([], $warnings);
+    }
+
+
+    /**
+     * A broken authorization code lifetime is reported on its own row; the lock store's row shows the store, whose
+     * lock TTL can not be told then.
+     */
+    #[RequiresPhpExtension('memcached')]
+    public function testLeavesABrokenAuthorizationCodeLifetimeToItsOwnRow(): void
+    {
+        [$sections, $warnings] = $this->buildLoggingWarnings([
+            ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'not-an-interval',
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'memcached://10.255.255.1:11211',
+        ]);
+        [, $lockStoreRow] = $this->findCacheOnlyRows($sections);
+        $codeLifetimeRow = $this->findRowForOption($sections, ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL);
+
+        $this->assertSame('memcached:', $lockStoreRow->getValue());
+        $this->assertStringStartsWith('Not used, since no protocol artifact', (string)$lockStoreRow->getNote());
+        $this->assertNull($lockStoreRow->getWarning());
+        $this->assertNotNull($codeLifetimeRow);
+        $this->assertNotNull($codeLifetimeRow->getWarning());
+
+        foreach ($warnings as $warning) {
+            $this->assertStringNotContainsString('would be refused', $warning);
+        }
     }
 
 
