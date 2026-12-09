@@ -8,6 +8,7 @@ use ArrayObject;
 use Closure;
 use DateInterval;
 use DateTimeImmutable;
+use DateTimeZone;
 use Defuse\Crypto\Key;
 use League\OAuth2\Server\Entities\ScopeEntityInterface;
 use League\OAuth2\Server\Entities\UserEntityInterface;
@@ -31,6 +32,7 @@ use RuntimeException;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Codebooks\CredentialOfferRedemptionEnum;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
@@ -50,6 +52,7 @@ use SimpleSAML\Module\oidc\Repositories\Interfaces\AccessTokenRepositoryInterfac
 use SimpleSAML\Module\oidc\Repositories\Interfaces\RefreshTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Server\Grants\AuthCodeGrant;
 use SimpleSAML\Module\oidc\Server\RequestRules\RequestRulesManager;
 use SimpleSAML\Module\oidc\Server\RequestRules\Result;
@@ -89,6 +92,7 @@ use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Server\Validators\DpopProofVerifier;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
@@ -220,6 +224,18 @@ class AuthCodeGrantTest extends TestCase
     /** Whether the code is still there to consume, or another request consumed it first. */
     private bool $authCodeIsConsumable = true;
 
+    /** Whether authorization codes are kept in the protocol cache only. */
+    private bool $codesAreCacheOnly = false;
+
+    /** Whether the code looked up is one kept in the protocol cache only, while codes are kept there. */
+    private bool $codeIsKeptInCacheOnly = true;
+
+    /** Whether the evidence of a code kept in the cache only shows an earlier use. */
+    private bool $codeShowsUse = false;
+
+    /** The issuance nonce of the grant the test builds. */
+    private IssuanceContext $issuanceContext;
+
     /** @var mixed[]|null What AuthorizationDetailsRule answers for the token request. */
     private ?array $requestedAuthorizationDetails = null;
 
@@ -247,6 +263,11 @@ class AuthCodeGrantTest extends TestCase
         $this->authCodeRepositoryMock = $this->createMock(AuthCodeRepository::class);
         $this->authCodeRepositoryMock->method('consumeAuthCode')
             ->willReturnCallback(fn(): bool => $this->authCodeIsConsumable);
+        $this->authCodeRepositoryMock->method('isKeptInCacheOnly')
+            ->willReturnCallback(fn(): bool => $this->codeIsKeptInCacheOnly);
+        $this->authCodeRepositoryMock->method('isAuthCodeRevoked')
+            ->willReturnCallback(fn(): bool => $this->codeShowsUse);
+        $this->issuanceContext = new IssuanceContext();
         $this->accessTokenRepositoryMock = $this->createMock(AccessTokenRepositoryInterface::class);
         $this->refreshTokenRepositoryMock = $this->createMock(RefreshTokenRepositoryInterface::class);
         $this->requestRulesManagerMock = $this->createMock(RequestRulesManager::class);
@@ -263,6 +284,10 @@ class AuthCodeGrantTest extends TestCase
         $this->scopeRepositoryMock = $this->createMock(ScopeRepositoryInterface::class);
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
+        $this->moduleConfigMock->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool =>
+                $artifact === ProtocolArtifactEnum::AuthorizationCode && $this->codesAreCacheOnly,
+        );
         $this->moduleConfigMock->method('getVciAccessTokenDuration')
             ->willReturnCallback(fn(): DateInterval => new DateInterval($this->vciAccessTokenTtl));
         $this->moduleConfigMock->method('getVciRequireDpop')->willReturnCallback(fn(): bool => $this->vciRequireDpop);
@@ -1396,7 +1421,7 @@ class AuthCodeGrantTest extends TestCase
         // The code has to be spent, otherwise it stays redeemable and replay detection never triggers.
         $this->authCodeRepositoryMock->expects($this->once())
             ->method('consumeAuthCode')
-            ->with(self::AUTH_CODE_ID);
+            ->with(self::AUTH_CODE_ID, $this->greaterThan(time()));
         $this->accessTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
         $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
 
@@ -1435,7 +1460,7 @@ class AuthCodeGrantTest extends TestCase
             $this->storedAuthCode(flowType: FlowTypeEnum::VciAuthorizationCode);
             $this->expectAccessTokenToBeIssued();
             $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
-                ->with(self::AUTH_CODE_ID);
+                ->with(self::AUTH_CODE_ID, $this->greaterThan(time()));
 
             $this->sut()->respondToAccessTokenRequest(
                 $this->requestFor($this->payload(['scopes' => ['openid', 'pid']]), $otherParameters),
@@ -2855,7 +2880,8 @@ class AuthCodeGrantTest extends TestCase
     {
         $this->storedAuthCode(dpopJkt: 'thumbprint-of-the-proof-key');
         $this->expectAccessTokenToBeIssued();
-        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')->with(self::AUTH_CODE_ID);
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->with(self::AUTH_CODE_ID, $this->greaterThan(time()));
 
         $this->sut()->respondToAccessTokenRequest(
             $this->request(proofJkt: 'thumbprint-of-the-proof-key'),
@@ -2913,6 +2939,44 @@ class AuthCodeGrantTest extends TestCase
         $this->storedAuthCode(isRevoked: true, dpopJkt: 'thumbprint-of-the-proof-key');
         $this->accessTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
         $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
+
+        $this->assertRejects($expectedError, $this->request(proofJkt: $proofJkt));
+    }
+
+
+    /**
+     * Each unproven key, for a code whose entry was consumed (so that the stored code is revoked too), and for one
+     * whose entry is still issued while its guard records a replay.
+     *
+     * @return array<string,array{0: ?string, 1: string, 2: bool}>
+     */
+    public static function unprovenKeyOfAUsedCodeProvider(): array
+    {
+        $cases = [];
+        foreach (self::unprovenKeyProvider() as $label => [$proofJkt, $expectedError]) {
+            $cases["$label, the code consumed"] = [$proofJkt, $expectedError, true];
+            $cases["$label, a replay recorded"] = [$proofJkt, $expectedError, false];
+        }
+
+        return $cases;
+    }
+
+
+    /**
+     * The same for a code kept in the cache only whose evidence shows its use: the DPoP conditions come before the
+     * evidence is read, so neither the evidence nor the cleanup is reached.
+     */
+    #[DataProvider('unprovenKeyOfAUsedCodeProvider')]
+    public function testCacheOnlyUsedCodeBoundToAKeyWithoutAProofByThatKeyReadsNoEvidenceAndRevokesNothing(
+        ?string $proofJkt,
+        string $expectedError,
+        bool $isConsumed,
+    ): void {
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode(isRevoked: $isConsumed, dpopJkt: 'thumbprint-of-the-proof-key');
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->expectNoReplayCleanup();
 
         $this->assertRejects($expectedError, $this->request(proofJkt: $proofJkt));
     }
@@ -3163,7 +3227,8 @@ class AuthCodeGrantTest extends TestCase
         $this->vciRequireDpop = $vciRequireDpop;
         $this->storedAuthCode(flowType: $flowType, dpopBoundAccessTokens: $dpopBoundAccessTokens);
         $this->expectAccessTokenToBeIssued();
-        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')->with(self::AUTH_CODE_ID);
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->with(self::AUTH_CODE_ID, $this->greaterThan(time()));
 
         $this->sut()->respondToAccessTokenRequest(
             $this->request(proofJkt: $proofJkt),
@@ -3174,7 +3239,550 @@ class AuthCodeGrantTest extends TestCase
         $this->assertSame($proofJkt, $this->accessTokenFactoryArguments[15]);
     }
 
+    // Authorization codes kept in the protocol cache only.
+
+    /**
+     * Each failed proof, for a code whose entry was consumed (so that the stored code is revoked too), and for one
+     * whose entry is still issued while its guard records a replay.
+     *
+     * @return array<string,array{0: string, 1: bool}>
+     */
+    public static function failedProofOfHoldingTheCodeProvider(): array
+    {
+        $cases = [];
+        foreach (
+            [
+                'client' => 'another client in the code',
+                'authenticated_client' => 'another client authenticated',
+                'redirect_uri' => 'another redirect_uri',
+                'code_verifier' => 'a wrong code_verifier',
+            ] as $failure => $label
+        ) {
+            $cases["$label, the code consumed"] = [$failure, true];
+            $cases["$label, a replay recorded"] = [$failure, false];
+        }
+
+        return $cases;
+    }
+
+
+    /**
+     * A code kept in the cache only is refused before its evidence of an earlier use is read when the request does
+     * not prove it holds the code, so that such a request can not have the code's tokens revoked; nor does the
+     * revocation of a consumed code stored with it lead to the cleanup.
+     */
+    #[DataProvider('failedProofOfHoldingTheCodeProvider')]
+    public function testCacheOnlyCodeIsRefusedBeforeItsEvidenceWhenTheRequestDoesNotProveItHoldsTheCode(
+        string $failure,
+        bool $isConsumed,
+    ): void {
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode(isRevoked: $isConsumed);
+        $this->rulesReturn(
+            codeVerifier: $failure === 'code_verifier' ? strrev(self::CODE_VERIFIER) : self::CODE_VERIFIER,
+            authenticatedClientId: $failure === 'authenticated_client' ? 'another-client' : self::CLIENT_ID,
+        );
+        $payload = $this->payloadWithChallenge();
+        if ($failure === 'client') {
+            $payload['client_id'] = 'another-client';
+        }
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->expectNoReplayCleanup();
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+
+        $this->assertRejects(
+            'invalid_grant',
+            $this->requestFor(
+                $payload,
+                $failure === 'redirect_uri' ? ['redirect_uri' => 'https://other.example.org/callback'] : [],
+            ),
+        );
+    }
+
+
+    /**
+     * A code this request found consumed at its start shows the use by itself: its evidence is not read again (a
+     * read which missed now would refuse the code as not valid), and the checked cleanup runs.
+     */
+    public function testCacheOnlyCodeFoundConsumedAtTheStartRunsTheCheckedCleanupWithoutReadingItsEvidenceAgain(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(isRevoked: true);
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->expectCheckedReplayCleanup($deadline);
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+    }
+
+
+    /**
+     * The control for the test above: the same request, proving it holds the code, reads the evidence, finds the
+     * earlier use, and revokes the code's tokens through the checked revocations, issuing nothing.
+     */
+    public function testCacheOnlyCodeFoundUsedRunsTheCheckedCleanupOnceTheRequestProvedItHoldsTheCode(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode();
+        $this->rulesReturn(codeVerifier: self::CODE_VERIFIER);
+        $this->authCodeRepositoryMock->expects($this->once())->method('isAuthCodeRevoked')->with(self::AUTH_CODE_ID);
+        $this->expectCheckedReplayCleanup($deadline);
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+
+        $this->assertRejects(
+            'invalid_grant',
+            $this->requestFor([...$this->payloadWithChallenge(), 'expire_time' => $deadline]),
+        );
+        $this->assertLogged(
+            'warning',
+            'Token request rejected: authorization code has been revoked (likely reused). Revoking all related ' .
+            'access and refresh tokens.',
+            ['client_id' => self::CLIENT_ID, 'auth_code_id' => self::AUTH_CODE_ID],
+        );
+    }
+
+
+    /**
+     * For a code kept in the cache only, the evidence is read before the expiry: a replay after the code expired
+     * still revokes its tokens, and an expired code found unused is refused without any cleanup.
+     */
+    public function testCacheOnlyExpiredCodeFoundUsedStillRunsTheCleanup(): void
+    {
+        $deadline = time() - 10;
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode();
+        $this->expectCheckedReplayCleanup($deadline);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+    }
+
+
+    public function testCacheOnlyExpiredCodeFoundUnusedIsRefusedWithoutCleanup(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode();
+        $this->authCodeRepositoryMock->expects($this->once())->method('isAuthCodeRevoked');
+        $this->expectNoReplayCleanup();
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has expired',
+            $this->requestFor($this->payload(['expire_time' => time() - 10])),
+        );
+    }
+
+
+    /**
+     * For a code kept in the cache only, the scopes are validated after the evidence: a scope no longer supported
+     * does not keep a replay from its cleanup, and refuses a code found unused only once the evidence was read.
+     */
+    public function testCacheOnlyReplayOfACodeWithAScopeNoLongerSupportedStillRunsTheCleanup(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->unsupportedScopes = ['profile'];
+        $this->storedAuthCode();
+        $this->expectCheckedReplayCleanup($deadline);
+
+        $this->assertRejects(
+            'invalid_grant',
+            $this->requestFor($this->payload(['scopes' => ['openid', 'profile'], 'expire_time' => $deadline])),
+        );
+    }
+
+
+    public function testCacheOnlyUnusedCodeWithAScopeNoLongerSupportedIsRefusedAfterItsEvidence(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->unsupportedScopes = ['profile'];
+        $this->storedAuthCode();
+        $this->authCodeRepositoryMock->expects($this->once())->method('isAuthCodeRevoked');
+        $this->expectNoReplayCleanup();
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+
+        $this->assertRejects('invalid_scope', $this->requestFor($this->payload(['scopes' => ['openid', 'profile']])));
+    }
+
+
+    /**
+     * With the option empty, the scopes are validated before anything is spent, in the order from before, and the
+     * evidence of a code kept in the cache only is not read.
+     */
+    public function testDatabaseModeRefusesAScopeNoLongerSupportedWithoutReadingAnyEvidence(): void
+    {
+        $this->unsupportedScopes = ['profile'];
+        $this->storedAuthCode();
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->authCodeRepositoryMock->expects($this->never())->method('isKeptInCacheOnly');
+
+        $this->assertRejects('invalid_scope', $this->requestFor($this->payload(['scopes' => ['openid', 'profile']])));
+    }
+
+
+    /**
+     * A code with a database row, while codes are kept in the cache only (one issued before the switch), keeps the
+     * order from before: the expiry and the revocation the stored code carries, checked first, before PKCE (the
+     * request here sends a wrong code_verifier). A revoked one runs the checked cleanup rather than the revocation
+     * from before.
+     */
+    public function testCacheOnlyScopeChecksACodeWithARowInTheOrderFromBeforeWithTheCheckedCleanup(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(isRevoked: true);
+        $this->rulesReturn(codeVerifier: strrev(self::CODE_VERIFIER));
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->expectCheckedReplayCleanup($deadline);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor(array_merge($this->payloadWithChallenge(), ['expire_time' => $deadline])),
+        );
+    }
+
+
+    public function testCacheOnlyScopeRefusesAnExpiredCodeWithARowBeforeItsRevocation(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(isRevoked: true);
+        $this->expectNoReplayCleanup();
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has expired',
+            $this->requestFor($this->payload(['expire_time' => time() - 10])),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: ?string, 1: ?string}>
+     */
+    public static function anotherRegistrationOfTheClientProvider(): array
+    {
+        return [
+            'created again a second later' => ['2026-03-04 10:06:07', '2026-03-04 10:06:08'],
+            'created again, the first without a creation time' => [null, '2026-03-04 10:06:07'],
+            'created again without a creation time' => ['2026-03-04 10:06:07', null],
+        ];
+    }
+
+
+    /**
+     * A code kept in the cache only is refused when the client which authenticated is another registration under the
+     * code's client ID than the one the code was found for (deleted and created again between the two lookups):
+     * before its evidence is read, with no cleanup, consuming nothing. The code here was used, so that a check which
+     * came after the evidence would run the cleanup.
+     */
+    #[DataProvider('anotherRegistrationOfTheClientProvider')]
+    public function testCacheOnlyCodeIsRefusedForAnotherRegistrationOfItsClient(
+        ?string $codeClientCreatedAt,
+        ?string $authenticatedClientCreatedAt,
+    ): void {
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode(isRevoked: true, clientCreatedAt: self::utcOrNull($codeClientCreatedAt));
+        $this->rulesReturn(
+            codeVerifier: self::CODE_VERIFIER,
+            authenticatedClientCreatedAt: self::utcOrNull($authenticatedClientCreatedAt),
+        );
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->expectNoReplayCleanup();
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+
+        $this->assertRejects('invalid_grant', $this->requestFor($this->payloadWithChallenge()));
+    }
+
+
+    /**
+     * The control for the test above: the registration the code was found for, read in another time zone, is the
+     * same registration, and the code is redeemed.
+     */
+    public function testCacheOnlyCodeIsRedeemedByItsClientsRegistrationReadInAnotherTimeZone(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(clientCreatedAt: self::utcOrNull('2026-03-04 10:06:07'));
+        $this->rulesReturn(
+            authenticatedClientCreatedAt: new DateTimeImmutable(
+                '2026-03-04 05:06:07',
+                new DateTimeZone('America/New_York'),
+            ),
+        );
+        $this->expectAccessTokenToBeIssued();
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode');
+
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestFor($this->payload()),
+            $this->responseType(),
+            new DateInterval('PT5M'),
+        );
+    }
+
+
+    /**
+     * The code is consumed with the deadline its payload carries, while the request holds an issuance nonce of its
+     * own, which is gone once the request is answered.
+     */
+    public function testCacheOnlyRedemptionConsumesTheCodeWithItsDeadlineUnderAnIssuanceNonce(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode();
+        $this->expectAccessTokenToBeIssued();
+        $noncesAtConsumption = [];
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->with(self::AUTH_CODE_ID, $deadline)
+            ->willReturnCallback(function () use (&$noncesAtConsumption): bool {
+                $noncesAtConsumption[] = $this->issuanceContext->getNonce();
+                return true;
+            });
+
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+            $this->responseType(),
+            new DateInterval('PT5M'),
+        );
+
+        $this->assertCount(1, $noncesAtConsumption);
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{64}$/', (string)$noncesAtConsumption[0]);
+        $this->assertNull($this->issuanceContext->getNonce());
+    }
+
+
+    public function testEachRedemptionDrawsAnIssuanceNonceOfItsOwn(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode();
+        $this->accessTokenEntityFactoryMock->method('fromData')
+            ->willReturn($this->createMock(AccessTokenEntity::class));
+        $nonces = [];
+        $this->authCodeRepositoryMock->expects($this->exactly(2))->method('consumeAuthCode')
+            ->willReturnCallback(function () use (&$nonces): bool {
+                $nonces[] = $this->issuanceContext->getNonce();
+                return true;
+            });
+        $sut = $this->sut();
+
+        $sut->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
+        $sut->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
+
+        $this->assertCount(2, $nonces);
+        $this->assertIsString($nonces[0]);
+        $this->assertIsString($nonces[1]);
+        $this->assertNotSame($nonces[0], $nonces[1]);
+    }
+
+
+    public function testTheIssuanceNonceIsClearedWhenTheRequestFails(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode();
+        $this->expectAccessTokenToBeIssued();
+        $nonceAtConsumption = null;
+        $this->authCodeRepositoryMock->method('consumeAuthCode')
+            ->willReturnCallback(function () use (&$nonceAtConsumption): bool {
+                $nonceAtConsumption = $this->issuanceContext->getNonce();
+                throw OidcServerException::serverError('The lock store failed.');
+            });
+
+        $this->assertRejects('server_error', $this->request());
+
+        $this->assertIsString($nonceAtConsumption);
+        $this->assertNull($this->issuanceContext->getNonce());
+    }
+
+
+    /**
+     * A consumption which fails (a lock store or cache fault) is a server error: no cleanup runs, since no other
+     * request was seen consuming the code.
+     */
+    public function testCacheOnlyConsumptionFailureIsAServerErrorWithoutCleanup(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode();
+        $this->expectAccessTokenToBeIssued();
+        $this->authCodeRepositoryMock->method('consumeAuthCode')
+            ->willThrowException(OidcServerException::serverError('The lock store failed.'));
+        $this->expectNoReplayCleanup();
+
+        $this->assertRejects('server_error', $this->request());
+    }
+
+
+    /**
+     * A consumption lost to another request, while codes are kept in the cache only, revokes the code's tokens
+     * through the checked revocations and records the replay, then refuses the request.
+     */
+    public function testCacheOnlyLostConsumptionRunsTheCheckedCleanup(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->authCodeIsConsumable = false;
+        $this->storedAuthCode();
+        $this->expectAccessTokenToBeIssued();
+        $this->expectCheckedReplayCleanup($deadline);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+        $this->assertLogged(
+            'warning',
+            'Token request rejected: authorization code was redeemed by another request in the meantime ' .
+            '(likely reused). Revoking all related access and refresh tokens.',
+            ['client_id' => self::CLIENT_ID, 'auth_code_id' => self::AUTH_CODE_ID],
+        );
+    }
+
+
+    public function testDatabaseModeLostConsumptionRevokesTheTokensAsBefore(): void
+    {
+        $this->authCodeIsConsumable = false;
+        $this->storedAuthCode();
+        $this->expectAccessTokenToBeIssued();
+        $this->authCodeRepositoryMock->expects($this->never())->method('recordAuthCodeReplay');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('revokeAllByAuthCodeId');
+        $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeAllByAuthCodeId');
+        $this->accessTokenRepositoryMock->expects($this->once())->method('revokeByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+        $this->refreshTokenRepositoryMock->expects($this->once())->method('revokeByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+
+        $this->assertRejects('invalid_grant', $this->request());
+    }
+
+
+    /**
+     * Each step of the cleanup runs whatever the others do, each failure is logged, and the request is refused as
+     * a replay either way.
+     */
+    public function testCacheOnlyCleanupRunsEachStepWhateverTheOthersDo(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeShowsUse = true;
+        $this->storedAuthCode();
+        $this->authCodeRepositoryMock->expects($this->once())->method('recordAuthCodeReplay')
+            ->willThrowException(new RuntimeException('guard'));
+        $this->accessTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->willThrowException(new RuntimeException('access tokens'));
+        $this->refreshTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->willThrowException(new RuntimeException('refresh tokens'));
+
+        $this->assertRejects('invalid_grant', $this->request());
+
+        $this->assertLogged(
+            'error',
+            'Could not record an authorization code replay in the protocol cache.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: guard'],
+        );
+        $this->assertLogged(
+            'error',
+            'Could not revoke the access tokens of a replayed authorization code.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: access tokens'],
+        );
+        $this->assertLogged(
+            'error',
+            'Could not revoke the refresh tokens of a replayed authorization code.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: refresh tokens'],
+        );
+    }
+
+
+    /**
+     * While codes are kept in the cache only, the payload carries the expiry of the code as it was built, before it
+     * was persisted, which is what its cache entries take their TTLs from; with the option empty it is counted
+     * from after the persist, as before. The code here expires in an hour and the grant's lifetime is a minute, so
+     * the two can not be told apart by accident.
+     */
+    public function testCacheOnlyCodePayloadCarriesTheExpiryOfTheCodeAsItWasBuilt(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $authCode = $this->authCodeEntity();
+        $this->authCodeEntityFactoryMock->method('fromData')->willReturn($authCode);
+        $sut = $this->sut(authCodeTtl: new DateInterval('PT1M'));
+
+        $query = $this->redirectQueryOf($sut->completeOidcAuthorizationRequest($this->approvedAuthorizationRequest()));
+
+        $decrypt = Closure::bind(fn(string $data): string => $this->decrypt($data), $sut, AuthCodeGrant::class);
+        $payload = json_decode($decrypt($query['code']), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($payload);
+        $this->assertSame($authCode->getExpiryDateTime()->getTimestamp(), $payload['expire_time']);
+    }
+
+
+    /**
+     * With the option empty, the payload's expiry is counted from issuance, now plus the grant's lifetime, as before,
+     * not taken from the code (which expires in an hour here). Whether it is counted before or after the persist is
+     * not told apart: the two fall within the same second.
+     */
+    public function testDatabaseModeCodePayloadCountsTheExpiryFromIssuance(): void
+    {
+        $this->authCodeEntityFactoryMock->method('fromData')->willReturn($this->authCodeEntity());
+        $sut = $this->sut(authCodeTtl: new DateInterval('PT1M'));
+
+        $before = time();
+        $query = $this->redirectQueryOf($sut->completeOidcAuthorizationRequest($this->approvedAuthorizationRequest()));
+        $after = time();
+
+        $decrypt = Closure::bind(fn(string $data): string => $this->decrypt($data), $sut, AuthCodeGrant::class);
+        $payload = json_decode($decrypt($query['code']), true, 512, JSON_THROW_ON_ERROR);
+        $this->assertIsArray($payload);
+        $this->assertGreaterThanOrEqual($before + 60, $payload['expire_time']);
+        $this->assertLessThanOrEqual($after + 60, $payload['expire_time']);
+    }
+
     // Helpers.
+
+    /**
+     * No step of a replay's cleanup runs, neither the checked one nor the one from before.
+     */
+    private function expectNoReplayCleanup(): void
+    {
+        $this->authCodeRepositoryMock->expects($this->never())->method('recordAuthCodeReplay');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('revokeAllByAuthCodeId');
+        $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeAllByAuthCodeId');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
+        $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
+    }
+
+
+    /**
+     * A replay's cleanup while codes are kept in the cache only: the replay recorded with the code's deadline, and
+     * the checked revocations, each once; the revocation from before not at all.
+     */
+    private function expectCheckedReplayCleanup(int $deadline): void
+    {
+        $this->authCodeRepositoryMock->expects($this->once())->method('recordAuthCodeReplay')
+            ->with(self::AUTH_CODE_ID, $deadline);
+        $this->accessTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+        $this->refreshTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+        $this->accessTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
+        $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeByAuthCodeId');
+    }
+
 
     private function sut(
         ?OAuth2AuthCodeRepositoryInterface $authCodeRepository = null,
@@ -3203,6 +3811,7 @@ class AuthCodeGrantTest extends TestCase
                 $this->formPostResponseModeMock,
             ),
             $this->credentialOfferRepositoryMock,
+            $this->issuanceContext,
         );
 
         $grant->setEncryptionKey($this->encryptionKey);
@@ -3393,9 +4002,11 @@ class AuthCodeGrantTest extends TestCase
         ?string $dpopJkt = null,
         bool $dpopBoundAccessTokens = false,
         ?array $authorizationDetails = null,
+        ?DateTimeImmutable $clientCreatedAt = null,
     ): AuthCodeEntity {
         $client = $this->createMock(ClientEntity::class);
         $client->method('getIdentifier')->willReturn(self::CLIENT_ID);
+        $client->method('getCreatedAt')->willReturn($clientCreatedAt);
         $client->method('isGeneric')->willReturn($isGeneric);
         $client->method('getGrantTypes')->willReturn($grantTypes ?? ['authorization_code']);
         $client->method('getDpopBoundAccessTokens')->willReturn($dpopBoundAccessTokens);
@@ -3425,6 +4036,12 @@ class AuthCodeGrantTest extends TestCase
         $this->rulesReturn();
 
         return $authCode;
+    }
+
+
+    private static function utcOrNull(?string $dateTime): ?DateTimeImmutable
+    {
+        return $dateTime === null ? null : new DateTimeImmutable($dateTime, new DateTimeZone('UTC'));
     }
 
 
@@ -3496,9 +4113,11 @@ class AuthCodeGrantTest extends TestCase
         ClientAuthenticationMethodsEnum $authenticationMethod = ClientAuthenticationMethodsEnum::ClientSecretBasic,
         string $authenticatedClientId = self::CLIENT_ID,
         bool $isSignedWithAShortRsaKey = false,
+        ?DateTimeImmutable $authenticatedClientCreatedAt = null,
     ): void {
         $authenticatedClient = $this->createMock(ClientEntity::class);
         $authenticatedClient->method('getIdentifier')->willReturn($authenticatedClientId);
+        $authenticatedClient->method('getCreatedAt')->willReturn($authenticatedClientCreatedAt);
 
         $results = [
             CodeVerifierRule::class => new Result(CodeVerifierRule::class, $codeVerifier),

@@ -90,8 +90,11 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * Find Refresh Token by id.
      *
      * Read from the primary: the refresh token grant refuses a refresh token by its revocation (one already
-     * exchanged, say), which a database secondary that has not caught up yet may not have. A copy read here is
-     * cached for the token's remaining lifetime, so a stale one would outlast the lag.
+     * exchanged, say), which a database secondary that has not caught up yet may not have. A row read here is cached
+     * for the token's remaining lifetime, so a stale one would outlast the lag. A cache hit is never written back, and
+     * while authorization codes are kept in the protocol cache only, a row read here is not cached either: a replay's
+     * revoked copy (revokeAllByAuthCodeId()) must not be overwritten by a lookup which read the row before it was
+     * revoked.
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      * @throws \Exception
@@ -100,6 +103,7 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
     {
         /** @var ?array $data */
         $data = $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
+        $isCacheHit = is_array($data);
 
         if (!is_array($data)) {
             $stmt = $this->database->readPrimary(
@@ -131,13 +135,15 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
 
         $refreshTokenEntity = $this->refreshTokenEntityFactory->fromState($data);
 
-        $this->protocolCache?->set(
-            $refreshTokenEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey($refreshTokenEntity->getIdentifier()),
-        );
+        if (!$isCacheHit && !$this->areAuthCodesCacheOnly()) {
+            $this->protocolCache?->set(
+                $refreshTokenEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey($refreshTokenEntity->getIdentifier()),
+            );
+        }
 
         return $refreshTokenEntity;
     }
@@ -201,6 +207,24 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
                 $this->getCacheKey((string)$row['id']),
             );
         }
+    }
+
+
+    /**
+     * {@inheritdoc}
+     *
+     * The revoked cached copies are kept for an upper bound of the refresh token lifetime, and the margin.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    public function revokeAllByAuthCodeId(string $authCodeId): void
+    {
+        $this->revokeAllByAuthCodeIdOnPrimary(
+            $authCodeId,
+            $this->helpers->dateTime()->getMaxSecondsOf($this->moduleConfig->getRefreshTokenDuration()) +
+            ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+        );
     }
 
 

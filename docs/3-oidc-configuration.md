@@ -23,8 +23,9 @@ It complements the inline comments in `config/module_oidc.php`.
 
 The configured database is the primary storage for protocol artifacts:
 access tokens, authorization codes, refresh tokens, clients, and user
-records. In production, you should also configure a cache in front of the
-DB to improve performance during traffic spikes.
+records, unless authorization codes are kept in the cache only (below). In
+production, you should also configure a cache in front of the DB to improve
+performance during traffic spikes.
 
 Caching uses Symfony Cache, so any compatible adapter can be used. See the
 `module_oidc.php` configuration file for adapter selection and parameters.
@@ -75,6 +76,228 @@ evict entries.
 The federation cache (`federation_cache_adapter`) holds the reuse check of
 OpenID Federation Request Objects in the same way (see
 [Request Object flavors](#request-object-flavors)).
+
+### Keeping authorization codes in the cache only
+
+Each login with the authorization code flow writes its code to the database
+twice, when the code is issued and when it is redeemed, and reads it in
+between (from the protocol cache, or on a miss from the primary database).
+With `ProtocolArtifactEnum::AuthorizationCode`
+in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes of the
+OpenID Connect and OAuth 2.0 flows are kept in the protocol cache only, and
+the database does none of that for them, apart from a lookup of a code the
+cache does not have (as for one issued before the switch). The option is off
+by default, and it is not supported while `vci_enabled` is on (the
+configuration refuses the combination).
+
+Requirements, checked on every request (otherwise every page shows a
+configuration error):
+
+- the protocol cache adapter is `MemcachedAdapter` or `RedisAdapter`, or a
+  subclass of either which keeps their storage behaviour. Other adapters are
+  refused: some keep nothing, some keep entries on one node only, and wrappers
+  such as `ChainAdapter` could confirm a write which did not persist;
+- a lock store, in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE`,
+  through which a code is redeemed only once (it uses `symfony/lock`);
+- with a Memcached lock store, an authorization code lifetime
+  (`authCodeDuration`) of over 30 days, as an upper bound plus a minute, does
+  not reach past 2038-01-19: Memcached keeps a longer TTL as a date, and no
+  later one.
+
+Not checked, but required: every node uses the same cache servers with the
+same distribution, prefix and database settings, and the same lock store, so
+that a code's claim lands on the same server from every node (a lock store
+local to each node lets two nodes claim one code); Redis reads go to the primary
+(no replica reads); Redis Cluster runs on Predis 2 or the redis extension;
+Relay's client-side cache is off for the protocol cache. The Memcached options
+the lock store refuses (below) should not be set on the cache's client either.
+
+#### Choosing the lock store
+
+The module refuses, with the configuration, a lock store under which a code
+could be redeemed twice or the lock could not run:
+
+- a Memcached client with `buffer_writes`, `noreply` or `use_udp` on (it
+  answers before the server has decided), and a Memcached client object with
+  no servers;
+- a Redis lock store on a Predis 1 cluster (the lock script can not be loaded
+  there);
+- in a DSN, a `failover` option other than `none`, `error`, `distribute` or
+  `slaves` for a cluster of the redis extension, a Relay cluster context which
+  turns `throw-on-error` on, and options of a shape or range no client takes.
+
+Other faults show only when a code is redeemed, which then fails with
+`server_error`, logged: a Relay client which throws on errors or has phpredis
+compatibility off, a redis extension or Relay client left in a transaction or
+a pipeline, a shard of a `RedisArray` which can not be reached, and a value in
+a DSN which the client refuses when it connects. A Predis client object left
+inside `MULTI` by other code can not be seen at all: the lock would take a
+queued reply for a claim. A lock store given as a DSN gets a client of the
+module's own, which nothing else uses.
+
+Everything else is your choice, with these trade-offs:
+
+- **A DSN** (recommended): the module builds a client of its own, used for
+  nothing else. **A client object**: for TLS, SASL or other set-ups a DSN can
+  not express, or to share the cache's connection. Other code must not leave
+  it in a transaction or a pipeline.
+- **The cache's own servers** (simplest, no extra instance): a lock can then be
+  evicted. That matters only if it happens in the few milliseconds between a
+  code's claim and the recording of its use; an LRU makes that very unlikely on
+  a cache which is not starved of memory. Avoid Redis's `volatile-ttl` policy,
+  which evicts the keys closest to expiry first. **A dedicated instance which
+  never evicts** (`memcached -M`, Redis `maxmemory-policy noeviction`) closes
+  that window, but needs sizing and monitoring: when full, it refuses
+  redemptions (Memcached as a replay, answering `invalid_grant`; Redis with
+  `server_error`).
+- **Memcached's `auto_eject_hosts`, `remove_failed_servers` or replicas** keep
+  the token endpoint up when a server drops out, at the price of a short
+  window, while the pool changes, in which two nodes can place the same lock on
+  different servers. **Redis client-side sharding** (several hosts without a
+  cluster) does not move a claim to another server: one which drops out fails
+  the redemptions whose claims fall to it (`server_error`), and every
+  redemption when it is the one holding the lock store's check of the server's
+  clock (the key `symfony_check_support_time`), which runs before each claim.
+
+A code is redeemed once even when two requests race for it, except in the
+windows above, or when the backend itself loses a key (a Redis failover which
+drops recent writes, a Memcached server lost from the pool), the limit of any
+lock on these backends. A Memcached lock store which reports a failure as a
+conflict refuses redemptions as replays (`invalid_grant`); its other failures,
+and those of a Redis one, answer `server_error`. A Redis
+lock store keeps a claim for at most 2,147,483 seconds (just under 25 days);
+with a longer `authCodeDuration`, a code whose redemption failed after its
+claim can be claimed again once that claim expires.
+
+#### What changes
+
+- A code's cache entries live for up to the code lifetime plus the longest
+  time an access token is accepted (the longer of `accessTokenDuration` and
+  `vci_access_token_ttl`, plus `timestamp_validation_leeway`) and a margin. A
+  redeemed code's whole entry is kept that long, which adds to the memory the
+  cache needs. The record of a replay which comes after the code expired is
+  kept for the longest time an access token is accepted, and the margin, from
+  the replay. Other entries, the protocol cache's own included, can push them
+  out; only a protocol cache which never evicts prevents that (below), and a
+  lock store of its own does not.
+- A replay of a code revokes the access and refresh tokens issued for it, in
+  the database and in the cache, for as long as the code's entry lasts: up to
+  the longest time an access token is accepted (and a margin) after the code
+  expired. For a code kept in the cache only, only a replay which passes the
+  checks of a redemption up to the code's use does: client authentication, the
+  redirect URI and PKCE, and DPoP where it applies, so a replay whose DPoP
+  proof the DPoP replay check refuses revokes nothing. A code with a database
+  row (issued before the option was turned on) keeps the order from before:
+  its replay revokes the tokens once the client authenticated and DPoP passed,
+  before the redirect URI and PKCE are checked, and once it expired it is
+  refused without revoking anything.
+  Its steps (the replay's record in the cache, for a code kept there; the
+  access tokens; the refresh tokens) each run whatever the others do; a step
+  which fails is logged, and the tokens it did not reach stay usable until
+  they expire or a later replay reaches them. A replay after the entry is
+  gone (expired, evicted, or not readable while the cache fails) is still
+  refused, but without revoking the tokens: a refresh token issued for the
+  code then stays usable.
+- Access and refresh tokens are still stored in the database and cached when
+  issued, but a token found in the database on a cache miss is no longer cached
+  again, so that a lookup can not overwrite a revoked copy.
+- When the cache evicts a code's entries before they expire (Memcached does
+  when full, Redis does under an eviction policy), the code can no longer be
+  redeemed, and the user has to log in again. With `-M` or `noeviction` on the
+  cache, writes fail instead, and logins answer `server_error`.
+- Every write of a code's cache entries is read back. A login or redemption
+  which can not confirm its writes issues no credentials (`server_error`), and
+  the user may have to log in again. A replay whose record can not be
+  confirmed is logged, and refused with `invalid_grant` as any other. Logins
+  with the authorization code flow stop while the cache or the lock store is
+  down (see the runbook below); there is no automatic fallback to the
+  database.
+- Flushing the cache, or restarting it without keeping its data, cancels the
+  logins in progress.
+- A code is refused once its client is deleted, or deleted and created again
+  under the same client ID, unless the new client was created within the same
+  second as the old one. A code kept in the cache only has no row for the
+  database to delete with its client, so the refusal depends on the client
+  lookup. The deletion drops the client's cached copy, but a lookup racing the
+  deletion can cache it again, and while that copy lasts (up to
+  `protocol_client_entity_cache_duration`, 10 minutes by default, after it was
+  written), codes are still issued for the client and pass its checks at
+  redemption, as does a redemption which looked the client up before the
+  deletion. Storing the tokens then fails on MySQL and PostgreSQL
+  (`server_error`); on SQLite, whose foreign keys are off, the tokens are
+  issued.
+- Nothing in the module deletes users. A code kept in the cache only stays
+  there until it expires even if its user's row is deleted by hand.
+- Codes issued before the switch, with a database row, keep working; their
+  redemption is recorded in the database only.
+
+#### Switching it on or off, and changing lifetimes
+
+Switching, either way, is a coordinated change: drain traffic on every node,
+make sure every node runs a version which supports the option, change the
+configuration on every node, then resume traffic. A rolling switch would let a
+node on the old setting trust a cached copy which a node on the new one no
+longer keeps current.
+
+Adding `AuthorizationCode` to the list keeps the cache namespace. Removing it
+also needs a cache namespace which has never been used (a new namespace
+argument for the adapter), or a backend-wide flush you verify independently:
+copies cached before are stale. A fresh namespace forgets everything else the
+module keeps in the protocol cache, too:
+
+- the codes kept in the cache only, so the logins in progress are cancelled;
+- the DPoP proofs, Wallet Attestation PoPs and client assertions already used,
+  whose replay checks start over. Keep the traffic which presents them paused
+  until those seen before the switch can no longer be accepted: DPoP proofs and
+  Wallet Attestation PoPs 125 seconds after the last request in flight at the
+  token, PAR, introspection and resource endpoints completed; client
+  assertions (`private_key_jwt`) until the latest `exp` among those accepted
+  before the drain, plus `timestamp_validation_leeway`. The module sets no
+  upper bound on an assertion's `exp`: if you can not bound it, keep
+  `private_key_jwt` traffic at the token, PAR and introspection endpoints
+  paused on the fresh namespace;
+- the Transaction Code attempts of pre-authorized Credential Offers, which are
+  given when an offer is made: every outstanding offer with a Transaction Code
+  is refused from then on, so retire those offers, or let their codes run out,
+  first;
+- the state of the Status List rate limit.
+
+Change `authCodeDuration`, `accessTokenDuration`, `vci_access_token_ttl` or
+`timestamp_validation_leeway` the same way, drained and on every node: the
+cache entries take their TTLs from the values set when they are written.
+Raising `timestamp_validation_leeway` also lengthens the time the access
+tokens already issued are accepted, beyond what their codes' entries were
+written for: a replay of such a code after its entry is gone is refused
+without revoking them, until those tokens are no longer accepted. The records
+of the client assertions (`private_key_jwt`) already used were written for the
+old leeway too, so keep that traffic paused until those assertions have
+expired under the new one.
+
+#### Outage runbook
+
+Logins with the authorization code flow fail while the cache is down, since
+codes kept in the cache only can then neither be issued nor redeemed, and
+while the lock store is down, since they can not be redeemed.
+
+1. To run on the database alone: with traffic drained, clear
+   `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol
+   cache adapter together on every node (the configuration refuses the list
+   without the adapter), then resume. The checks which need a protocol cache
+   (listed above) are not in force while there is none: a DPoP proof, a Wallet
+   Attestation PoP or a client assertion can be presented again until the
+   cache is back.
+2. To come back: with traffic drained again, configure the adapter with a
+   never-used namespace on every node (and the list, if wanted), let one
+   request through so that the namespace is started, then resume, with the
+   waits a fresh namespace needs (above). Those waits hold from that first
+   request on: it must present no DPoP proof, Wallet Attestation PoP or
+   client assertion. A namespaced clear can not be
+   verified on Redis; an independently verified backend-wide flush is the
+   alternative. The same applies to a cache restored from a snapshot, or after
+   a Redis failover which may have dropped recent writes.
+
+Codes kept in the cache only before the outage are lost, and their users log in
+again.
 
 ## Relying Party (RP) administration
 

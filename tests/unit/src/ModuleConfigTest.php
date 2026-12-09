@@ -7320,8 +7320,7 @@ class ModuleConfigTest extends TestCase
             ]],
             // The lock store turns a TTL above the 30 days Memcached takes as a relative one into a timestamp.
             'code lifetime above 30 days' => [[ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P1M']],
-            // Verifiable Credential Issuance changes nothing here yet: its codes stay in the database.
-            'credential issuance on' => [[ModuleConfig::OPTION_VCI_ENABLED => true]],
+            'credential issuance off' => [[ModuleConfig::OPTION_VCI_ENABLED => false]],
         ];
     }
 
@@ -7456,6 +7455,33 @@ class ModuleConfigTest extends TestCase
             // A Memcached store caps a claim's expiry at 2038-01-19.
             'code lifetime past 2038 on Memcached' => [[ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y']],
         ];
+    }
+
+
+    /**
+     * The redemption of the codes of the Verifiable Credential Issuance flows is not adapted to authorization codes
+     * kept in the cache only, so the configuration refuses the combination.
+     */
+    public function testRefusesAuthorizationCodesInTheCacheOnlyWhileCredentialIssuanceIsOn(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'Config option protocol_cache_only_artifacts: AuthorizationCode is not supported while vci_enabled is on.',
+        );
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([ModuleConfig::OPTION_VCI_ENABLED => true]));
+    }
+
+
+    public function testAcceptsCredentialIssuanceWithNoArtifactKeptInTheCacheOnly(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_VCI_ENABLED => true,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [],
+        ]));
+
+        $this->assertTrue($sut->getVciEnabled());
+        $this->assertSame([], $sut->getProtocolCacheOnlyArtifacts());
     }
 
 

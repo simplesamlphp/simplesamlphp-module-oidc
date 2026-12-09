@@ -28,6 +28,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\TxCodeAttemptLimiter;
@@ -88,6 +89,8 @@ class PreAuthCodeGrantFactoryTest extends TestCase
 
     protected MockObject $credentialOfferRepositoryMock;
 
+    protected IssuanceContext $issuanceContext;
+
     protected DateInterval $authCodeDuration;
 
     protected DateInterval $refreshTokenDuration;
@@ -119,6 +122,7 @@ class PreAuthCodeGrantFactoryTest extends TestCase
         $this->responseModeResolverMock = $this->createMock(ResponseModeResolver::class);
         $this->txCodeAttemptLimiterMock = $this->createMock(TxCodeAttemptLimiter::class);
         $this->credentialOfferRepositoryMock = $this->createMock(CredentialOfferRepository::class);
+        $this->issuanceContext = new IssuanceContext();
     }
 
 
@@ -143,6 +147,7 @@ class PreAuthCodeGrantFactoryTest extends TestCase
             $this->responseModeResolverMock,
             $this->txCodeAttemptLimiterMock,
             $this->credentialOfferRepositoryMock,
+            $this->issuanceContext,
         );
     }
 
@@ -185,6 +190,7 @@ class PreAuthCodeGrantFactoryTest extends TestCase
         $this->assertSame($this->moduleConfigMock, $this->propertyOf($grant, 'moduleConfig'));
         $this->assertSame($this->issuerStateRepositoryMock, $this->propertyOf($grant, 'issuerStateRepository'));
         $this->assertSame($this->responseModeResolverMock, $this->propertyOf($grant, 'responseModeResolver'));
+        $this->assertSame($this->issuanceContext, $this->propertyOf($grant, 'issuanceContext'));
         $this->assertSame($this->txCodeAttemptLimiterMock, $this->propertyOf($grant, 'txCodeAttemptLimiter'));
     }
 

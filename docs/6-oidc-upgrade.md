@@ -823,6 +823,12 @@ used to expire with it, which left the leeway open to a replay. With an
 adapter which keeps nothing from one request to the next (`ArrayAdapter`,
 `NullAdapter`) the checks are not made at all, as without a cache, since they
 could not refuse a replay in a later request anyway.
+- With authorization codes kept in the protocol cache only
+(`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, from 6.6), the codes
+version 6 kept there are not redeemed by version 7, which binds each such code
+to its client's registration: their entries lack it, and they are refused as
+not found, without the replay cleanup. Upgrade with traffic drained, and expect
+the logins in progress to be cancelled.
 - The UserInfo endpoint now refuses an access token as RFC 6750 section 3 has
 it (OpenID Connect Core 1.0 section 5.3.3). A token which is expired, revoked,
 malformed or otherwise not accepted is answered with `invalid_token` instead of

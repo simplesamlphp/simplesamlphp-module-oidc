@@ -61,6 +61,7 @@ use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Server\Validators\DpopProofVerifier;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\PreAuthorizedCodeClient;
@@ -1816,6 +1817,7 @@ class PreAuthCodeGrantTest extends TestCase
             $this->createStub(IssuerStateRepository::class),
             $this->createStub(ResponseModeResolver::class),
             $this->credentialOfferRepositoryMock,
+            new IssuanceContext(),
             $this->txCodeAttemptLimiterMock,
         );
         $grant->setScopeRepository(

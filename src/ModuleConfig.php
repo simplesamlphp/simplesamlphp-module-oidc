@@ -784,6 +784,17 @@ class ModuleConfig
             ));
         }
 
+        // The codes of the Verifiable Credential Issuance flows keep their database rows, and their redemption is
+        // not adapted to authorization codes kept in the cache only.
+        if (in_array(ProtocolArtifactEnum::AuthorizationCode, $artifacts, true) && $this->getVciEnabled()) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s: %s is not supported while %s is on.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                ProtocolArtifactEnum::AuthorizationCode->name,
+                self::OPTION_VCI_ENABLED,
+            ));
+        }
+
         $adapterClass = $this->getProtocolCacheAdapterClass();
 
         // Stricter than isProtocolCacheKeptAcrossRequests(). Subclasses are accepted on trust that they keep their

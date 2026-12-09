@@ -764,6 +764,45 @@ $config = [
 //    ],
 
     /**
+     * (optional) Protocol artifacts kept in the protocol cache only, without
+     * a database row. Empty by default: the database stores every artifact,
+     * and the protocol cache (if set) sits in front of it. Authorization
+     * codes kept in the cache only get no database row.
+     *
+     * Requires the protocol cache adapter above to be MemcachedAdapter or
+     * RedisAdapter, and a lock store (next option). Not supported while
+     * OPTION_VCI_ENABLED is on. Read "Keeping authorization codes in the
+     * cache only" in the configuration documentation first: switching this
+     * on or off has to be coordinated across all nodes, and logins stop
+     * while the cache is down.
+     */
+    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
+    ],
+
+    /**
+     * Lock store which lets an authorization code kept in the cache only be
+     * redeemed once: a DSN, from which the module builds a client of its
+     * own (memcached:, redis:, rediss:, valkey: or valkeys:), or a client
+     * object (Memcached, Redis, RedisCluster, RedisArray, a Relay or a
+     * Predis client). Only used when the option above is not empty. The
+     * documentation explains the trade-offs of each choice.
+     */
+    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => null,
+    // The cache's own Memcached servers: the simplest set-up.
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'memcached://localhost:11211',
+    // A dedicated instance which never evicts (Redis with "maxmemory-policy noeviction", or memcached -M).
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://locks.example.org:6379',
+    // A client object, for a set-up a DSN can not express. It must not be left in a transaction or a pipeline.
+//    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => (static function (): \Memcached {
+//        $client = new \Memcached();
+//        $client->setOption(\Memcached::OPT_BINARY_PROTOCOL, true);
+//        $client->setSaslAuthData('user', 'password');
+//        $client->addServer('locks.example.org', 11211);
+//        return $client;
+//    })(),
+
+    /**
      * Protocol cache duration for user entities (authenticated users data).
      * If not set, cache duration will be the same as session duration.
      * This is only relevant if a protocol cache adapter is set up. For duration

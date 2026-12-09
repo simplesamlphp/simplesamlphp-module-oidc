@@ -30,6 +30,7 @@ use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 
 #[CoversClass(AuthCodeRepository::class)]
@@ -114,6 +115,8 @@ class AuthCodeRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->authCodeEntityFactoryMock,
             $this->helpersMock,
+            new IssuanceContext(),
+            null,
         );
     }
 
@@ -546,8 +549,8 @@ class AuthCodeRepositoryTest extends TestCase
 
         $this->repository->persistNewAuthCode($authCode);
 
-        $this->assertTrue($this->repository->consumeAuthCode($codeId));
-        $this->assertFalse($this->repository->consumeAuthCode($codeId));
+        $this->assertTrue($this->repository->consumeAuthCode($codeId, time() + 60));
+        $this->assertFalse($this->repository->consumeAuthCode($codeId, time() + 60));
         $this->assertTrue((bool)$this->rowsWithId('phpunit_oidc_auth_code', $codeId)[0]['is_revoked']);
     }
 
@@ -578,7 +581,7 @@ class AuthCodeRepositoryTest extends TestCase
 
         $this->repository->persistNewAuthCode($authCode);
 
-        $this->assertTrue($this->repository->consumeAuthCode($codeId));
+        $this->assertTrue($this->repository->consumeAuthCode($codeId, time() + 60));
     }
 
 
@@ -587,7 +590,7 @@ class AuthCodeRepositoryTest extends TestCase
      */
     public function testDoesNotConsumeAnAuthorizationCodeWhichIsNotStored(): void
     {
-        $this->assertFalse($this->repository->consumeAuthCode('never_stored_auth_code_id'));
+        $this->assertFalse($this->repository->consumeAuthCode('never_stored_auth_code_id', time() + 60));
     }
 
 
@@ -636,6 +639,8 @@ class AuthCodeRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->authCodeEntityFactoryMock,
             $this->helpersMock,
+            new IssuanceContext(),
+            null,
         );
     }
 }

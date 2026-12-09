@@ -40,6 +40,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\TxCodeAttemptLimiter;
@@ -78,6 +79,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
         IssuerStateRepository $issuerStateRepository,
         ResponseModeResolver $responseModeResolver,
         CredentialOfferRepository $credentialOfferRepository,
+        IssuanceContext $issuanceContext,
         protected readonly TxCodeAttemptLimiter $txCodeAttemptLimiter,
     ) {
         parent::__construct(
@@ -99,6 +101,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
             $issuerStateRepository,
             $responseModeResolver,
             $credentialOfferRepository,
+            $issuanceContext,
         );
     }
 

@@ -20,6 +20,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 
@@ -43,6 +44,7 @@ class AuthCodeGrantFactory
         private readonly IssuerStateRepository $issuerStateRepository,
         private readonly ResponseModeResolver $responseModeResolver,
         private readonly CredentialOfferRepository $credentialOfferRepository,
+        private readonly IssuanceContext $issuanceContext,
     ) {
     }
 
@@ -71,6 +73,7 @@ class AuthCodeGrantFactory
             $this->issuerStateRepository,
             $this->responseModeResolver,
             $this->credentialOfferRepository,
+            $this->issuanceContext,
         );
         $authCodeGrant->setRefreshTokenTTL($this->moduleConfig->getRefreshTokenDuration());
 
