@@ -89,8 +89,8 @@ Verifiable Credential Issuance, and pre-authorized codes) are kept in the
 protocol cache only, and the database does none of that for them, apart from
 a lookup of a code the cache does not have (as for one issued before the
 switch). With `ProtocolArtifactEnum::AccessToken` in the list as well, new
-access tokens of the OpenID Connect and OAuth 2.0 flows are kept in the cache
-only too, except those for which a refresh token is issued (see
+access tokens of every flow are kept in the cache only too, except those for
+which a refresh token is issued (see
 [Access tokens in the cache only](#access-tokens-in-the-cache-only)).
 `AccessToken` requires `AuthorizationCode`, since such a token depends on its
 code's cache entries. The option is off by default.
@@ -276,9 +276,8 @@ claim can be claimed again once that claim expires.
 #### Access tokens in the cache only
 
 With `ProtocolArtifactEnum::AccessToken` in the list as well, a new access
-token of the OpenID Connect and OAuth 2.0 flows is written to the cache only,
-and the write is read back. Such a token is valid only while all of these
-hold:
+token of any flow is written to the cache only, and the write is read back.
+Such a token is valid only while all of these hold:
 
 - its cache entry is there and not revoked;
 - for a token issued for an authorization code, the code's cache entries show
@@ -295,8 +294,18 @@ issued for no code (by the implicit grant) depends on its own entry and its
 client only; the refresh grant issues a refresh token with each access token,
 so its tokens go to the database too (below). A token issued for a code with a
 database row (one issued before codes were kept in the cache only) is stored
-in the database, as before, and so are the access tokens of Verifiable
-Credential Issuance, of both of its flows.
+in the database, as before.
+
+The access tokens of Verifiable Credential Issuance follow the same rule, in
+both of its flows. They get no refresh token, so they are never written to the
+database. A token for a pre-authorized code depends on that code's use by the
+request which issued the token; a pre-authorized code presented again is
+refused, as before, and invalidates nothing. The credential endpoint applies
+the rule when it looks the token up, and still refuses a token whose
+Credential Offer was withdrawn. A wallet whose token is lost (below) needs a
+new Credential Offer for a pre-authorized code, which its redemption spent,
+or starts a new authorization in the authorization code flow, while the offer
+allows it.
 
 What else changes:
 
@@ -314,9 +323,10 @@ What else changes:
 - Checking a bearer token kept in the cache only and issued for a code takes
   one cache round trip more than before: its code's entries are read after its
   own entry (and before the client, as always).
-- The UserInfo endpoint looks the token up again after checking it. A token
-  which is no longer valid by then (its code replayed in between, for one), or
-  is revoked, is refused as the check refuses it: HTTP 401, `invalid_token`.
+- The UserInfo and credential endpoints look the token up again after
+  checking it. A token which is no longer valid by then (its code replayed in
+  between, for one), or is revoked, is refused as the check refuses it: HTTP
+  401, `invalid_token`.
 - Each token kept in the cache only adds a cache entry for its lifetime and a
   minute. A revoked one keeps it for the longest time an access token is
   accepted, and a minute. So does a token written to the database for its
@@ -416,7 +426,8 @@ kept in the cache only are refused (HTTP 401) while the cache is down.
    a Redis failover which may have dropped recent writes.
 
 Codes and access tokens kept in the cache only before the outage are lost:
-their users log in again, and their clients need new access tokens.
+their users log in again, and their clients need new access tokens (a wallet,
+a new Credential Offer or a new authorization, as above).
 
 ## Relying Party (RP) administration
 

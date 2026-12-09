@@ -33,9 +33,10 @@ use Throwable;
  * which issued it. Such a token is valid only while its entry is there and not revoked, its client is the
  * registration it was issued to and, for a token issued for a code, while the code's entry records its consumption
  * by that same request and the code's guard is clean: a replay of the code invalidates it, and so do the tokens of a
- * request which did not consume the code. A token follows its code's storage: one issued for a code with a database
- * row is stored in the database. A token for which a refresh token is issued is promoted to the database first
- * (ensureStoredInDatabase()). The tokens of Verifiable Credential Issuance are stored in the database.
+ * request which did not consume the code. A token follows its code's storage, whatever its flow: one issued for a
+ * code with a database row is stored in the database. A token for which a refresh token is issued is promoted to the
+ * database first (ensureStoredInDatabase()); the tokens of Verifiable Credential Issuance get no refresh token, and
+ * are never promoted.
  */
 class AccessTokenRepository extends AbstractDatabaseRepository implements AccessTokenRepositoryInterface
 {
@@ -109,8 +110,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
     /**
      * {@inheritdoc}
      *
-     * While access tokens are kept in the cache only, a token of the OpenID Connect and OAuth 2.0 flows issued for no
-     * authorization code, or for a code kept in the cache only, gets a checked store of its marked entry and no row.
+     * While access tokens are kept in the cache only, a token issued for no authorization code, or for a code kept in
+     * the cache only, gets a checked store of its marked entry and no row, whatever its flow.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -433,15 +434,15 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
 
     /**
-     * Whether a new token is to be kept in the cache only: while access tokens are, for a token of the OpenID Connect
-     * and OAuth 2.0 flows issued for no authorization code, or for a code kept in the cache only. The tokens of
-     * Verifiable Credential Issuance are stored in the database.
+     * Whether a new token is to be kept in the cache only: while access tokens are, for a token issued for no
+     * authorization code, or for a code kept in the cache only, whatever its flow (those of Verifiable Credential
+     * Issuance included, a pre-authorized code's too).
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     protected function isToBeKeptInCacheOnly(AccessTokenEntity $accessTokenEntity): bool
     {
-        if (!$this->areAccessTokensCacheOnly() || $accessTokenEntity->getFlowTypeEnum()?->isVciFlow() === true) {
+        if (!$this->areAccessTokensCacheOnly()) {
             return false;
         }
 

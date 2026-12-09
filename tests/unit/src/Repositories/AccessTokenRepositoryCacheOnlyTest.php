@@ -976,55 +976,248 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
                 FlowTypeEnum::VciAuthorizationCode,
                 true,
             ],
-            'VCI authorization code flow, no code' => [FlowTypeEnum::VciAuthorizationCode, false],
+            'VCI authorization code flow, its code with a row' => [FlowTypeEnum::VciAuthorizationCode, false],
             'VCI pre-authorized code flow, its code kept in the cache only' => [
                 FlowTypeEnum::VciPreAuthorizedCode,
                 true,
             ],
-            'VCI pre-authorized code flow, no code' => [FlowTypeEnum::VciPreAuthorizedCode, false],
+            'VCI pre-authorized code flow, its code with a row' => [FlowTypeEnum::VciPreAuthorizedCode, false],
         ];
     }
 
 
     /**
-     * The tokens of Verifiable Credential Issuance are stored in the database while tokens are kept in the cache
-     * only, even for a code which is: a row, no cache entry, and no issuance nonce needed.
+     * The tokens of Verifiable Credential Issuance follow their code's storage like any other: one for a code kept in
+     * the cache only is a marked entry with no row, valid once its request consumed the code; one for a code with a
+     * row is stored in the database, not cached.
      */
     #[DataProvider('vciFlowProvider')]
-    public function testTokenOfAVciFlowIsStoredInTheDatabaseWhileTokensAreKeptInTheCacheOnly(
+    public function testTokenOfAVciFlowFollowsItsCodesStorageWhileTokensAreKeptInTheCacheOnly(
         FlowTypeEnum $flowType,
         bool $hasCodeKeptInTheCacheOnly,
     ): void {
-        [$sut, $authCodeRepository] = $this->cacheOnlyRequest();
-        $codeId = null;
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest();
 
         if ($hasCodeKeptInTheCacheOnly) {
-            [$codeId] = $this->issueCode($authCodeRepository, $flowType);
+            [$codeId, $deadline] = $this->issueCode($authCodeRepository, $flowType);
             $this->assertTrue($authCodeRepository->isKeptInCacheOnly($codeId));
+        } else {
+            $codeId = $this->issueCodeWithARow();
         }
 
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
         $accessToken = $this->newAccessToken($codeId, flowType: $flowType);
         $tokenId = $accessToken->getIdentifier();
-        $savedKeys = $this->cacheAdapter->savedKeys;
 
         $sut->persistNewAccessToken($accessToken);
 
-        $row = $this->rowOf($tokenId);
-        $this->assertNotNull($row);
-        $this->assertSame($flowType->value, $row['flow_type']);
-        $this->assertSame($codeId, $row['auth_code_id']);
-        $this->assertNull($this->entryOf($sut, $tokenId));
-        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        if (!$hasCodeKeptInTheCacheOnly) {
+            $row = $this->rowOf($tokenId);
+            $this->assertNotNull($row);
+            $this->assertSame($flowType->value, $row['flow_type']);
+            $this->assertSame($codeId, $row['auth_code_id']);
+            $this->assertNull($this->entryOf($sut, $tokenId));
 
-        // From then on it is read from, and revoked in, the database, with nothing written to the cache.
+            // From then on it is read from, and revoked in, the database, with nothing written to the cache.
+            $savedKeys = $this->cacheAdapter->savedKeys;
+            $found = $sut->findById($tokenId);
+            $this->assertInstanceOf(AccessTokenEntity::class, $found);
+            $this->assertSame($flowType, $found->getFlowTypeEnum());
+            $this->assertFalse($sut->isAccessTokenRevoked($tokenId));
+            $sut->revokeAccessToken($tokenId);
+            $this->assertTrue((bool)($this->rowOf($tokenId)['is_revoked'] ?? false));
+            $this->assertTrue($sut->isAccessTokenRevoked($tokenId));
+            $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+
+            return;
+        }
+
+        $entry = $this->entryOf($sut, $tokenId);
+        $this->assertIsArray($entry);
+        $this->assertTrue($entry[AbstractDatabaseRepository::KEY_CACHE_ONLY]);
+        $this->assertNull($this->rowOf($tokenId));
+        // The code is issued, not consumed yet.
+        $this->assertTokenIsNotFound($sut, $tokenId);
+
+        $this->consumeCode($authCodeRepository, $accessToken, $codeId, $deadline);
+
         $found = $sut->findById($tokenId);
         $this->assertInstanceOf(AccessTokenEntity::class, $found);
         $this->assertSame($flowType, $found->getFlowTypeEnum());
         $this->assertFalse($sut->isAccessTokenRevoked($tokenId));
-        $sut->revokeAccessToken($tokenId);
-        $this->assertTrue((bool)($this->rowOf($tokenId)['is_revoked'] ?? false));
-        $this->assertTrue($sut->isAccessTokenRevoked($tokenId));
-        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertNull($this->rowOf($tokenId));
+    }
+
+
+    /**
+     * A marked token of a pre-authorized code is valid once its request consumed the code, not if it was persisted by
+     * a request whose nonce did not consume it, and stays valid when the code is presented again: that is refused,
+     * and invalidates nothing.
+     */
+    public function testMarkedTokenOfAPreAuthorizedCodeIsValidOnlyForTheRequestWhichConsumedIt(): void
+    {
+        $flowType = FlowTypeEnum::VciPreAuthorizedCode;
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest();
+        [$codeId] = $this->issueCode($authCodeRepository, $flowType);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $accessToken = $this->newAccessToken($codeId, flowType: $flowType);
+        $tokenId = $accessToken->getIdentifier();
+        // The grant consumes a pre-authorized code with the expiry of the token it issues.
+        $accessTokenExpiresAt = $accessToken->getExpiryDateTime()->getTimestamp();
+        $sut->persistNewAccessToken($accessToken);
+        $this->assertTokenIsNotFound($sut, $tokenId);
+
+        // A request which did not consume the code, whose token is never valid.
+        [$otherSut, $otherCodes, $otherContext] = $this->cacheOnlyRequest();
+        $this->beginRedemption($otherCodes, $otherContext, $codeId);
+        $otherToken = $this->newAccessToken($codeId, flowType: $flowType);
+        $otherSut->persistNewAccessToken($otherToken);
+
+        $this->assertTrue($authCodeRepository->consumePreAuthorizedCode($codeId, $accessTokenExpiresAt));
+
+        $this->assertFalse($sut->isAccessTokenRevoked($tokenId));
+        $this->assertTokenIsNotFound($sut, $otherToken->getIdentifier());
+
+        // The code presented again by another request: refused, and the token stays valid.
+        $this->assertFalse($otherCodes->consumePreAuthorizedCode($codeId, $accessTokenExpiresAt));
+
+        $this->assertFalse($sut->isAccessTokenRevoked($tokenId));
+        $this->assertInstanceOf(AccessTokenEntity::class, $sut->findById($tokenId));
+        $this->assertTokenIsNotFound($otherSut, $otherToken->getIdentifier());
+        [$laterSut] = $this->cacheOnlyRequest();
+        $this->assertFalse($laterSut->isAccessTokenRevoked($tokenId));
+    }
+
+
+    /**
+     * Redeems a new code of the VCI authorization code flow in one request, and answers the token, the request's
+     * repositories and the code's id and deadline.
+     *
+     * @return array{
+     *     0: \SimpleSAML\Module\oidc\Entities\AccessTokenEntity,
+     *     1: \SimpleSAML\Module\oidc\Repositories\AccessTokenRepository,
+     *     2: \SimpleSAML\Module\oidc\Repositories\AuthCodeRepository,
+     *     3: string,
+     *     4: int,
+     * }
+     */
+    protected function redeemNewVciAuthorizationCode(): array
+    {
+        $flowType = FlowTypeEnum::VciAuthorizationCode;
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest();
+        [$codeId, $deadline] = $this->issueCode($authCodeRepository, $flowType);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $accessToken = $this->newAccessToken($codeId, flowType: $flowType);
+        $sut->persistNewAccessToken($accessToken);
+        // Kept in the cache only: a marked entry, and no row.
+        $entry = $this->entryOf($sut, $accessToken->getIdentifier());
+        $this->assertIsArray($entry);
+        $this->assertTrue($entry[AbstractDatabaseRepository::KEY_CACHE_ONLY]);
+        $this->assertNull($this->rowOf($accessToken->getIdentifier()));
+        $this->assertTrue($authCodeRepository->consumeAuthCode($codeId, $deadline));
+        $context->end();
+        $this->assertFalse($sut->isAccessTokenRevoked($accessToken->getIdentifier()));
+
+        return [$accessToken, $sut, $authCodeRepository, $codeId, $deadline];
+    }
+
+
+    /**
+     * A replay recorded for the code of a marked token of the VCI authorization code flow, alone (after the grant
+     * sealed the code of an offer which can no longer be redeemed, say), invalidates the token.
+     */
+    public function testReplayAloneInvalidatesAMarkedTokenOfTheVciAuthorizationCodeFlow(): void
+    {
+        [$accessToken, $sut, $authCodeRepository, $codeId, $deadline] = $this->redeemNewVciAuthorizationCode();
+
+        $authCodeRepository->recordAuthCodeReplay($codeId, $deadline);
+
+        $this->assertTokenIsNotFound($sut, $accessToken->getIdentifier());
+        [$laterSut] = $this->cacheOnlyRequest();
+        $this->assertTokenIsNotFound($laterSut, $accessToken->getIdentifier());
+    }
+
+
+    /**
+     * A replay whose guard write the cache refuses is reported, and leaves the token valid: nothing was recorded.
+     */
+    public function testRefusedReplayWriteLeavesAMarkedTokenOfTheVciAuthorizationCodeFlowValid(): void
+    {
+        [$accessToken, $sut, $authCodeRepository, $codeId, $deadline] = $this->redeemNewVciAuthorizationCode();
+        $this->cacheAdapter->refuseWrites = true;
+
+        $this->assertServerError(
+            fn() => $authCodeRepository->recordAuthCodeReplay($codeId, $deadline),
+            'A replay whose guard write was refused reported success.',
+        );
+        $this->cacheAdapter->refuseWrites = false;
+
+        $this->assertFalse($sut->isAccessTokenRevoked($accessToken->getIdentifier()));
+        [$laterSut] = $this->cacheOnlyRequest();
+        $this->assertFalse($laterSut->isAccessTokenRevoked($accessToken->getIdentifier()));
+    }
+
+
+    /**
+     * A replay whose guard write landed but whose read-back was lost is reported, and invalidates the token, in the
+     * same request and in a later one: the guard is replayed.
+     */
+    public function testReplayWhoseReadBackWasLostInvalidatesAMarkedTokenOfTheVciAuthorizationCodeFlow(): void
+    {
+        [$accessToken, $sut, $authCodeRepository, $codeId, $deadline] = $this->redeemNewVciAuthorizationCode();
+        $this->cacheAdapter->afterSave = function (): void {
+            $this->cacheAdapter->afterSave = null;
+            $this->cacheAdapter->missReads = true;
+        };
+
+        $this->assertServerError(
+            fn() => $authCodeRepository->recordAuthCodeReplay($codeId, $deadline),
+            'A replay whose read-back was lost reported success.',
+        );
+        $this->cacheAdapter->missReads = false;
+
+        $this->assertTokenIsNotFound($sut, $accessToken->getIdentifier());
+        [$laterSut] = $this->cacheOnlyRequest();
+        $this->assertTokenIsNotFound($laterSut, $accessToken->getIdentifier());
+    }
+
+
+    /**
+     * Every Credential Offer rebuilds the generic VCI client, keeping its creation time
+     * (ClientRepository::getGenericForVci()): the live marked tokens bound to it stay valid across a later offer.
+     */
+    public function testMarkedTokenBoundToTheGenericVciClientStaysValidAcrossALaterOffer(): void
+    {
+        [$accessToken, $sut] = $this->redeemNewVciAuthorizationCode();
+        $tokenId = $accessToken->getIdentifier();
+        // The client as a later offer leaves it: another object, with the same creation time.
+        $this->foundClient = $this->clientMock(self::clientCreatedAt());
+
+        $found = $sut->findById($tokenId);
+
+        $this->assertInstanceOf(AccessTokenEntity::class, $found);
+        $this->assertFalse($sut->isAccessTokenRevoked($tokenId));
+    }
+
+
+    /**
+     * Consumes the code as the grant of its flow does: a pre-authorized code with the expiry of the token issued for
+     * it (PreAuthCodeGrant), any other with its own deadline.
+     */
+    protected function consumeCode(
+        AuthCodeRepository $authCodeRepository,
+        AccessTokenEntity $accessToken,
+        string $codeId,
+        int $deadline,
+    ): void {
+        $this->assertTrue(
+            $accessToken->getFlowTypeEnum() === FlowTypeEnum::VciPreAuthorizedCode
+                ? $authCodeRepository->consumePreAuthorizedCode(
+                    $codeId,
+                    $accessToken->getExpiryDateTime()->getTimestamp(),
+                )
+                : $authCodeRepository->consumeAuthCode($codeId, $deadline),
+        );
     }
 
 
