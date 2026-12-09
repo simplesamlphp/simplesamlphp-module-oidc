@@ -30,6 +30,7 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 use RuntimeException;
 use SimpleSAML\Error\ConfigurationError;
+use SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum;
 use SimpleSAML\Module\oidc\Codebooks\CredentialOfferRedemptionEnum;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
@@ -95,6 +96,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
 use SimpleSAML\OpenID\Codebooks\ClientAuthenticationMethodsEnum;
@@ -4099,6 +4101,304 @@ class AuthCodeGrantTest extends TestCase
         );
     }
 
+    // Codes of the VCI authorization code flow kept in the cache only.
+
+    /**
+     * Record, among the calls above, each seal of an authorization code, answering with the given result.
+     */
+    private function recordSeals(ArrayObject $calls, AuthCodeSeal $seal): void
+    {
+        $this->authCodeRepositoryMock->method('sealAuthCode')->willReturnCallback(
+            function (string $authCodeId) use ($calls, $seal): AuthCodeSeal {
+                $calls->append(['seal', $authCodeId]);
+
+                return $seal;
+            },
+        );
+    }
+
+
+    /**
+     * Each outcome of the seal, with the level and message it is logged with.
+     *
+     * @return array<string,array{0: \SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal, 1: string, 2: string}>
+     */
+    public static function sealOutcomeProvider(): array
+    {
+        $spent = 'The authorization code of a Credential Offer which can no longer be redeemed is spent.';
+        $lost = 'The claim on the authorization code of a Credential Offer which can no longer be redeemed was ' .
+        'refused as held by another request.';
+        $failed = 'Could not seal the authorization code of a Credential Offer which can no longer be redeemed.';
+        $fault = new RuntimeException('The lock store failed.');
+
+        return [
+            'sealed' => [new AuthCodeSeal(AuthCodeSealOutcomeEnum::Sealed), 'notice', $spent],
+            'consumed already' => [new AuthCodeSeal(AuthCodeSealOutcomeEnum::AlreadyConsumed), 'notice', $spent],
+            'claimed, found consumed' => [
+                new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedFoundConsumed),
+                'notice',
+                $spent,
+            ],
+            'claim lost' => [new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimLost), 'warning', $lost],
+            'entry missing' => [new AuthCodeSeal(AuthCodeSealOutcomeEnum::EntryMissing), 'error', $failed],
+            'claim failed' => [new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimFailed, $fault), 'error', $failed],
+            'claimed, entry missing' => [
+                new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedEntryMissing),
+                'error',
+                $failed,
+            ],
+            'claimed, unconfirmed' => [
+                new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedUnconfirmed, $fault),
+                'error',
+                $failed,
+            ],
+        ];
+    }
+
+
+    /**
+     * A code kept in the cache only, whose Credential Offer can no longer be redeemed, is sealed rather than
+     * consumed: claimed and recorded consumed without an issuance nonce, which this request has not redeemed it
+     * with. The seal's outcome is logged, and whatever it was, the replay is recorded and the tokens revoked as
+     * for a replay, and the request is refused.
+     */
+    #[DataProvider('sealOutcomeProvider')]
+    public function testCacheOnlyScopeSealsAMarkedCodeOfAnOfferNoLongerRedeemable(
+        AuthCodeSeal $seal,
+        string $level,
+        string $message,
+    ): void {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->recordSeals($calls, $seal);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'The Credential Offer this code was issued for was already redeemed or has expired.',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+
+        $this->assertSame(
+            [
+                ['seal', self::AUTH_CODE_ID],
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+            ],
+            $calls->getArrayCopy(),
+        );
+        $context = ['auth_code_id' => self::AUTH_CODE_ID, 'outcome' => $seal->outcome->name];
+        if ($seal->fault !== null) {
+            $context['exception'] = RuntimeException::class . ': The lock store failed.';
+        }
+        $this->assertLogged($level, $message, $context);
+    }
+
+
+    /**
+     * A seal which throws (its code's state could not be read) is logged, and the steps after it still run.
+     */
+    public function testCacheOnlyScopeSettlementOfAMarkedCodeRunsEachStepWhateverTheSealDoes(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $this->authCodeRepositoryMock->expects($this->once())->method('sealAuthCode')
+            ->willThrowException(new RuntimeException('seal'));
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'The Credential Offer this code was issued for was already redeemed or has expired.',
+            $this->request(),
+        );
+
+        $this->assertLogged(
+            'error',
+            'Could not seal the authorization code of a Credential Offer which can no longer be redeemed.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: seal'],
+        );
+        $this->assertSame(
+            ['guard', 'checked access', 'checked refresh'],
+            array_map(fn(array $call): string => $call[0], $calls->getArrayCopy()),
+        );
+    }
+
+
+    /**
+     * A request which fails before it calls the consumption of a code kept in the cache only, once it spent the
+     * offer, leaves the code as it is (issued, its guard clean): it revokes what it stored and gives the offer
+     * back, so the wallet can present the code again.
+     */
+    public function testCacheOnlyScopeRecoveryOfAMarkedCodeBeforeTheConsumptionLeavesItsGuardAlone(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $failure = new RuntimeException('The access token could not be built.');
+        $this->accessTokenEntityFactoryMock->method('fromData')->willThrowException($failure);
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            [
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * A request which loses the consumption of a code kept in the cache only runs the replay's cleanup, then the
+     * recovery's own steps: the replay recorded again, now as a step which has to be confirmed, and both checked
+     * revocations; the offer is given back once all three are.
+     */
+    public function testCacheOnlyScopeRecoveryOfAMarkedCodeAfterALostConsumptionRecordsTheReplayToo(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->authCodeIsConsumable = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->recordConsumedAuthCodes($calls);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+
+        $this->assertSame(
+            [
+                ['consume', self::AUTH_CODE_ID],
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * A consumption of a code kept in the cache only which fails may have consumed the code, with this request's
+     * issuance nonce: the recovery records the replay, which spends the code, and revokes the tokens, and gives the
+     * offer back once all three are confirmed. The failure goes on to the client as it was.
+     */
+    public function testCacheOnlyScopeRecoveryOfAMarkedCodeAfterAFailedConsumptionRecordsTheReplay(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $failure = OidcServerException::serverError('The lock store failed.');
+        $this->authCodeRepositoryMock->method('consumeAuthCode')->willThrowException($failure);
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure, $this->requestFor($this->payload(['expire_time' => $deadline])));
+
+        $this->assertSame(
+            [
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * Should the replay not be recorded, the revocations still run, and the offer stays spent: given back, the
+     * offer would let a code which may still be redeemable buy a second set of tokens.
+     */
+    public function testCacheOnlyScopeRecoveryOfAMarkedCodeKeepsTheOfferSpentWhenTheReplayIsNotRecorded(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $failure = OidcServerException::serverError('The lock store failed.');
+        $this->authCodeRepositoryMock->method('consumeAuthCode')->willThrowException($failure);
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->authCodeRepositoryMock->method('recordAuthCodeReplay')
+            ->willThrowException(new LogicException('The guard could not be confirmed.'));
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            ['guard', 'checked access', 'checked refresh'],
+            array_map(fn(array $call): string => $call[0], $calls->getArrayCopy()),
+        );
+        $this->assertLogged(
+            'error',
+            'Token request failed, and the replay of its code could not be recorded, so the Credential Offer it ' .
+            'spent stays spent.',
+            [
+                'client_id' => self::CLIENT_ID,
+                'auth_code_id' => self::AUTH_CODE_ID,
+                'exception' => $failure::class . ': ' . $failure->getMessage(),
+                'recovery_exception' => LogicException::class . ': The guard could not be confirmed.',
+            ],
+        );
+    }
+
+
+    /**
+     * Should the recovery not be able to tell whether the code is kept in the cache only, it takes it to be, and
+     * records the replay: a step a code with a row does not need costs nothing, one skipped for a code kept in the
+     * cache only would give the offer back too early.
+     */
+    public function testCacheOnlyScopeRecoveryTakesACodeItCanNotPlaceAsKeptInTheCacheOnly(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $failure = OidcServerException::serverError('The cache failed.');
+        $isResidencyUnknown = false;
+        $this->authCodeRepositoryMock->method('consumeAuthCode')->willReturnCallback(
+            function () use ($failure, &$isResidencyUnknown): bool {
+                $isResidencyUnknown = true;
+                throw $failure;
+            },
+        );
+        $this->authCodeRepositoryMock->method('isKeptInCacheOnly')->willReturnCallback(
+            function () use (&$isResidencyUnknown): bool {
+                return $isResidencyUnknown ? throw new RuntimeException('The cache failed.') : false;
+            },
+        );
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            ['guard', 'checked access', 'checked refresh', 'release'],
+            array_map(fn(array $call): string => $call[0], $calls->getArrayCopy()),
+        );
+    }
+
+
     // Helpers.
 
     /**
@@ -4916,11 +5216,11 @@ class AuthCodeGrantTest extends TestCase
     /**
      * The token request ends in exactly this throwable, not in one raised while recovering from it.
      */
-    private function assertTheCallerGets(Throwable $failure): void
+    private function assertTheCallerGets(Throwable $failure, ?ServerRequestInterface $request = null): void
     {
         try {
             $this->sut()->respondToAccessTokenRequest(
-                $this->request(),
+                $request ?? $this->request(),
                 $this->responseType(),
                 new DateInterval('PT5M'),
             );

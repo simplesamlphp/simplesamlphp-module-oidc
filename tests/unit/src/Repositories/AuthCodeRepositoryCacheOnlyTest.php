@@ -15,6 +15,7 @@ use ReflectionProperty;
 use RuntimeException;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
+use SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
@@ -35,6 +36,7 @@ use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Psr16Cache;
+use Symfony\Component\Lock\Exception\LockConflictedException;
 use Symfony\Component\Lock\Exception\LockStorageException;
 use Symfony\Component\Lock\Key;
 use Symfony\Component\Lock\PersistingStoreInterface;
@@ -368,6 +370,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
             'OpenID Connect authorization code flow' => [FlowTypeEnum::OidcAuthorizationCode],
             'OAuth 2.0 authorization code flow' => [FlowTypeEnum::OAuth2AuthorizationCode],
             'VCI pre-authorized code' => [FlowTypeEnum::VciPreAuthorizedCode],
+            'VCI authorization code' => [FlowTypeEnum::VciAuthorizationCode],
             'no flow recorded' => [null],
         ];
     }
@@ -493,49 +496,22 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * A code of the Verifiable Credential Issuance authorization code flow keeps its row, and no copy of it is
-     * cached, which no lookup would trust while codes are kept in the cache only.
+     * A code of the Verifiable Credential Issuance authorization code flow issued before the switch, with a row and
+     * a cached copy, is redeemed from its row once codes are kept in the cache only: the lookup reads the row, the
+     * consumption is the conditional update, a second one loses, and the cache is never written, nor a claim taken
+     * through the gate. The cached copy is left as it is, trusted by no lookup.
      */
-    public function testCacheOnlyPersistKeepsARowAndCachesNoCopyOfACodeOfTheVciAuthorizationCodeFlow(): void
-    {
-        $flowTypeEnum = FlowTypeEnum::VciAuthorizationCode;
-        $helpers = new Helpers();
-        $authCode = (new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()))->fromData(
-            bin2hex(random_bytes(20)),
-            $this->clientEntityMock,
-            $this->scopes,
-            new DateTimeImmutable('+10 minutes'),
-            self::USER_ID,
-            self::REDIRECT_URI,
-            flowTypeEnum: $flowTypeEnum,
-        );
-        $codeId = $authCode->getIdentifier();
-        $sut = $this->sut();
-        $savedKeys = $this->cacheAdapter->savedKeys;
-
-        $sut->persistNewAuthCode($authCode);
-
-        $this->assertNotNull($this->rowOf($codeId));
-        $this->assertNull($this->entry($sut, $codeId));
-        $this->assertNull($this->guard($sut, $codeId));
-        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
-        $this->assertFalse($sut->isKeptInCacheOnly($codeId));
-    }
-
-
-    /**
-     * The Verifiable Credential Issuance authorization code flow redeems its codes from the database while codes are
-     * kept in the cache only: the lookup reads the row, the consumption is the conditional update, a second one
-     * loses, and the cache is never written, nor a claim taken through the gate.
-     */
-    public function testCacheOnlyScopeRedeemsACodeOfTheVciAuthorizationCodeFlowFromItsRowWithoutWritingTheCache(): void
+    public function testCacheOnlyScopeRedeemsACodeOfTheVciAuthorizationCodeFlowIssuedBeforeTheSwitchFromItsRow(): void
     {
         $flowTypeEnum = FlowTypeEnum::VciAuthorizationCode;
         $authCode = $this->newAuthCode(flowType: $flowTypeEnum);
         $codeId = $authCode->getIdentifier();
-        $this->sut()->persistNewAuthCode($authCode);
+        $this->sut(false)->persistNewAuthCode($authCode);
+        $cachedCopy = $this->entry($this->sut(), $codeId);
+        $this->assertIsArray($cachedCopy);
         $savedKeys = $this->cacheAdapter->savedKeys;
         $sut = $this->sut();
+        $this->assertFalse($sut->isKeptInCacheOnly($codeId));
 
         $found = $sut->findById($codeId);
         $this->assertInstanceOf(AuthCodeEntity::class, $found);
@@ -550,7 +526,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         $this->assertSame(1, (int)($this->rowOf($codeId)['is_revoked'] ?? 0));
         $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
         $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
-        $this->assertNull($this->entry($sut, $codeId));
+        $this->assertSame($cachedCopy, $this->entry($sut, $codeId));
         $this->assertTrue($this->claimThroughTheGate($codeId));
     }
 
@@ -887,24 +863,29 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * A pre-authorized code is issued to the generic VCI client; once that client is gone, or was created again under
-     * its client ID, the code is not found.
+     * A pre-authorized code is issued to the generic VCI client, a code of the VCI authorization code flow to the
+     * wallet's registered client or to the generic one; once that client is gone, or was created again under its
+     * client ID, the code is not found.
      *
-     * @return array<string,array{bool}>
+     * @return array<string,array{0: \SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum, 1: bool}>
      */
-    public static function clientOfAPreAuthorizedCodeProvider(): array
+    public static function clientOfAVciCodeProvider(): array
     {
         return [
-            'the client gone' => [false],
-            'the client created again' => [true],
+            'pre-authorized, the client gone' => [FlowTypeEnum::VciPreAuthorizedCode, false],
+            'pre-authorized, the client created again' => [FlowTypeEnum::VciPreAuthorizedCode, true],
+            'authorization code flow, the client gone' => [FlowTypeEnum::VciAuthorizationCode, false],
+            'authorization code flow, the client created again' => [FlowTypeEnum::VciAuthorizationCode, true],
         ];
     }
 
 
-    #[DataProvider('clientOfAPreAuthorizedCodeProvider')]
-    public function testCacheOnlyPreAuthorizedCodeWhoseClientChangedIsNotFound(bool $isCreatedAgain): void
+    #[DataProvider('clientOfAVciCodeProvider')]
+    public function testCacheOnlyVciCodeWhoseClientChangedIsNotFound(FlowTypeEnum $flowType, bool $isCreatedAgain): void
     {
-        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $authCode = $this->newAuthCode(flowType: $flowType);
+        $this->sut()->persistNewAuthCode($authCode);
+        $this->assertInstanceOf(AuthCodeEntity::class, $this->sut()->findById($authCode->getIdentifier()));
         $this->foundClient = $isCreatedAgain ? $this->clientMock(new DateTimeImmutable('+1 day')) : null;
 
         $this->assertNull($this->sut()->findById($authCode->getIdentifier()));
@@ -1644,6 +1625,335 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
         $this->issuanceContext->begin();
         $this->assertFalse($this->sut()->consumeAuthCode($codeId, time() + 600));
+    }
+
+
+    // The seal of a code which can no longer be redeemed (the code of a Credential Offer spent by another).
+
+
+    /**
+     * Persists a code of the Verifiable Credential Issuance authorization code flow in the cache only, and begins a
+     * request's issuance context.
+     */
+    protected function issueVciCodeCacheOnly(string $expiry = '+10 minutes'): AuthCodeEntity
+    {
+        $authCode = $this->newAuthCode(expiry: $expiry, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->sut()->persistNewAuthCode($authCode);
+        $this->issuanceContext->begin();
+
+        return $authCode;
+    }
+
+
+    public function testCacheOnlySealClaimsAndRecordsTheCodeConsumedWithoutANonce(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut();
+
+        $seal = $sut->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::Sealed, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $entry = (array)$this->entry($sut, $codeId);
+        $this->assertSame(AuthCodeRepository::STATUS_CONSUMED, $entry[AuthCodeRepository::KEY_CACHE_ONLY_STATUS]);
+        $this->assertTrue($entry['is_revoked']);
+        $this->assertArrayNotHasKey(AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE, $entry);
+        $this->assertSame(AuthCodeRepository::GUARD_CLEAN, $this->guard($sut, $codeId));
+        // The claim until the entry's own deadline; the consumed entry as long as the clean guard.
+        $this->assertCount(1, $this->claimTtls);
+        $this->assertEqualsWithDelta(600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS, $this->claimTtls[0], 2);
+        $this->assertEqualsWithDelta(self::outlivingTtl(600), $this->ttlOf($sut->getEntryCacheKeyElements($codeId)), 2);
+        // No request redeems it afterwards.
+        $this->assertFalse($this->sut()->consumeAuthCode($codeId, time() + 600));
+        $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
+    }
+
+
+    /**
+     * A seal may run after the code's deadline: the claim is kept for the margin, and the consumed entry still as
+     * long as the clean guard, counted from now.
+     */
+    public function testCacheOnlySealAfterTheDeadlineKeepsTheConsumedEntryAsLongAsTheGuard(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly('-30 seconds');
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut();
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::Sealed, $sut->sealAuthCode($codeId)->outcome);
+
+        $this->assertCount(1, $this->claimTtls);
+        $this->assertEqualsWithDelta(ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS, $this->claimTtls[0], 2);
+        $this->assertEqualsWithDelta(self::outlivingTtl(0), $this->ttlOf($sut->getEntryCacheKeyElements($codeId)), 2);
+    }
+
+
+    public function testCacheOnlySealOfACodeConsumedAlreadyClaimsAndWritesNothing(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $this->assertTrue($this->sut()->consumeAuthCode($codeId, time() + 600));
+        $consumedEntry = $this->entry($this->sut(), $codeId);
+        $claimTtls = $this->claimTtls;
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $seal = $this->sut()->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::AlreadyConsumed, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $this->assertSame($claimTtls, $this->claimTtls);
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertSame($consumedEntry, $this->entry($this->sut(), $codeId));
+    }
+
+
+    /**
+     * @return array<string,array{string}>
+     */
+    public static function noReadableEntryProvider(): array
+    {
+        return [
+            'a code not known' => ['unknown'],
+            'its entry gone' => ['gone'],
+            'an expiry which can not be read' => ['unreadable expiry'],
+        ];
+    }
+
+
+    #[DataProvider('noReadableEntryProvider')]
+    public function testCacheOnlySealOfACodeWithoutAReadableEntryClaimsAndWritesNothing(string $state): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $state === 'unknown' ? bin2hex(random_bytes(20)) : $authCode->getIdentifier();
+        $sut = $this->sut();
+
+        if ($state === 'gone') {
+            $this->protocolCache->delete(...$sut->getEntryCacheKeyElements($codeId));
+        } elseif ($state === 'unreadable expiry') {
+            $entry = (array)$this->entry($sut, $codeId);
+            $entry['expires_at'] = '';
+            $this->protocolCache->set($entry, 600, ...$sut->getEntryCacheKeyElements($codeId));
+        }
+
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $seal = $this->sut()->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::EntryMissing, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $this->assertSame([], $this->claimTtls);
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+    }
+
+
+    /**
+     * A request which redeems the code claimed it first: the seal changes nothing, writes nothing, and leaves the
+     * entry issued.
+     */
+    public function testCacheOnlySealOfACodeAnotherRequestClaimedWritesNothing(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+        $issuedEntry = $this->entry($this->sut(), $codeId);
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $seal = $this->sut()->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimLost, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertSame($issuedEntry, $this->entry($this->sut(), $codeId));
+    }
+
+
+    /**
+     * A lock store which reports a conflict proves no other claimant (a Memcached one reports a claim it refused
+     * for another reason so): the seal answers a lost claim all the same, and writes nothing, while nobody holds
+     * the code's claim.
+     */
+    public function testCacheOnlySealOfAClaimReportedAsAConflictWithNoClaimantIsALostClaim(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->createStub(PersistingStoreInterface::class);
+        $lockStore->method('save')->willThrowException(new LockConflictedException());
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $seal = $this->sut(true, $lockStore)->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimLost, $seal->outcome);
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+    }
+
+
+    public function testCacheOnlySealWhoseClaimFailsWritesNothingAndKeepsTheFault(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->createStub(PersistingStoreInterface::class);
+        $lockStore->method('save')->willThrowException(new LockStorageException('backend failure'));
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $seal = $this->sut(true, $lockStore)->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimFailed, $seal->outcome);
+        $this->assertInstanceOf(OAuthServerException::class, $seal->fault);
+        $this->assertSame('server_error', $seal->fault->getErrorType());
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertOAuthError('server_error', fn() => $this->sut(true, $lockStore)->revokeAuthCode($codeId));
+    }
+
+
+    public function testCacheOnlySealFindingTheEntryGoneAfterItsClaimWritesNothing(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($codeId): void {
+            $this->protocolCache->delete(...$this->sut()->getEntryCacheKeyElements($codeId));
+        });
+
+        $seal = $this->sut(true, $lockStore)->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimedEntryMissing, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $this->assertNull($this->entry($this->sut(), $codeId));
+        // The claim was taken: no other request consumes the code meanwhile.
+        $this->assertFalse($this->claimThroughTheGate($codeId));
+    }
+
+
+    public function testCacheOnlySealFindingAConsumptionAfterItsClaimLeavesIt(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($codeId): void {
+            $entry = (array)$this->entry($this->sut(), $codeId);
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_STATUS] = AuthCodeRepository::STATUS_CONSUMED;
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE] = 'the other request';
+            $this->protocolCache->set($entry, 600, ...$this->sut()->getEntryCacheKeyElements($codeId));
+        });
+
+        $seal = $this->sut(true, $lockStore)->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimedFoundConsumed, $seal->outcome);
+        $this->assertNull($seal->fault);
+        $entry = (array)$this->entry($this->sut(), $codeId);
+        $this->assertSame('the other request', $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE]);
+    }
+
+
+    /**
+     * The seal claimed the code first, and its write is not confirmed: the claim alone keeps a request which redeems
+     * the same code from consuming it, and that request returns no token.
+     */
+    public function testCacheOnlySealWhoseWriteFailsStillKeepsAnotherRequestFromConsumingTheCode(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->lockStoreRunningAfterClaim(function (): void {
+            $this->cacheAdapter->dropWrites = true;
+        });
+
+        $seal = $this->sut(true, $lockStore)->sealAuthCode($codeId);
+
+        $this->assertSame(AuthCodeSealOutcomeEnum::ClaimedUnconfirmed, $seal->outcome);
+        $this->assertInstanceOf(OAuthServerException::class, $seal->fault);
+        $this->assertSame('server_error', $seal->fault->getErrorType());
+        $this->cacheAdapter->dropWrites = false;
+        $this->assertSame(
+            AuthCodeRepository::STATUS_ISSUED,
+            ((array)$this->entry($this->sut(), $codeId))[AuthCodeRepository::KEY_CACHE_ONLY_STATUS],
+        );
+        $otherContext = new IssuanceContext();
+        $otherContext->begin();
+        $this->assertFalse($this->sut(true, null, $otherContext)->consumeAuthCode($codeId, time() + 600));
+    }
+
+
+    /**
+     * The settlement of another request, whose offer was spent: the seal, then the replay recorded in the guard.
+     *
+     * @param list<\SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum> $outcomes The seal's outcome is
+     * added to it.
+     */
+    protected function settleAsAnotherRequest(string $codeId, array &$outcomes): void
+    {
+        $other = $this->sut();
+        $outcomes[] = $other->sealAuthCode($codeId)->outcome;
+        $other->recordAuthCodeReplay($codeId, time() + 600);
+    }
+
+
+    /**
+     * A request redeeming the code claimed it first, and another request's settlement runs before it reads the code
+     * again: the seal's claim is lost, and the replay its guard records stops the redemption, which consumes
+     * nothing.
+     */
+    public function testCacheOnlySettlementBetweenARedemptionsClaimAndItsReadStopsIt(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $outcomes = [];
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($codeId, &$outcomes): void {
+            $this->settleAsAnotherRequest($codeId, $outcomes);
+        });
+
+        $this->assertFalse($this->sut(true, $lockStore)->consumeAuthCode($codeId, time() + 600));
+
+        $this->assertSame([AuthCodeSealOutcomeEnum::ClaimLost], $outcomes);
+        $this->assertSame(
+            AuthCodeRepository::STATUS_ISSUED,
+            ((array)$this->entry($this->sut(), $codeId))[AuthCodeRepository::KEY_CACHE_ONLY_STATUS],
+        );
+        $this->assertSame(AuthCodeRepository::GUARD_REPLAYED, $this->guard($this->sut(), $codeId));
+    }
+
+
+    /**
+     * Another request's settlement runs once the redemption wrote the code consumed, before its final read: the seal
+     * finds the code consumed, and the replay its guard records still stops the redemption.
+     */
+    public function testCacheOnlySettlementBeforeARedemptionsFinalReadStopsIt(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut();
+        $outcomes = [];
+        $this->afterTheConsumedEntryIsWritten($sut, $codeId, function () use ($codeId, &$outcomes): void {
+            $this->settleAsAnotherRequest($codeId, $outcomes);
+        });
+
+        $this->assertFalse($sut->consumeAuthCode($codeId, time() + 600));
+
+        $this->assertSame([AuthCodeSealOutcomeEnum::AlreadyConsumed], $outcomes);
+    }
+
+
+    /**
+     * Another request's settlement runs after the redemption's final read: the redemption stands, the seal finds the
+     * code consumed and leaves this request's consumption as it is, and the replay is recorded; the tokens issued
+     * are kept in the database, so only their revocation invalidates them (the grant's part).
+     */
+    public function testCacheOnlySettlementAfterARedemptionsFinalReadLeavesItToTheRevocations(): void
+    {
+        $authCode = $this->issueVciCodeCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $this->assertTrue($this->sut()->consumeAuthCode($codeId, time() + 600));
+        $outcomes = [];
+
+        $this->settleAsAnotherRequest($codeId, $outcomes);
+
+        $this->assertSame([AuthCodeSealOutcomeEnum::AlreadyConsumed], $outcomes);
+        $entry = (array)$this->entry($this->sut(), $codeId);
+        $this->assertSame(
+            $this->issuanceContext->getNonce(),
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE],
+        );
+        $this->assertSame(AuthCodeRepository::GUARD_REPLAYED, $this->guard($this->sut(), $codeId));
+        $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
     }
 
 

@@ -22,6 +22,7 @@ use League\OAuth2\Server\ResponseTypes\AbstractResponseType;
 use League\OAuth2\Server\ResponseTypes\ResponseTypeInterface;
 use LogicException;
 use Psr\Http\Message\ServerRequestInterface;
+use SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum;
 use SimpleSAML\Module\oidc\Codebooks\CredentialOfferRedemptionEnum;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
@@ -92,6 +93,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
@@ -968,9 +970,10 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                 // that revocation is confirmed); should that one have come first, the revocation here finds its
                 // tokens. Only this code's tokens are revoked, never those of another code which redeemed the
                 // offer. This code is to be spent either way, its offer being redeemed or expired. While codes are
-                // kept in the cache only, a failure of the consumption or of a revocation here is logged rather
-                // than thrown, so the refusal below confirms neither: a code whose consumption failed may be
-                // redeemed later, should the offer be given back.
+                // kept in the cache only, a code kept there is sealed rather than consumed, and a failure of the
+                // consumption, the seal or a revocation here is logged rather than thrown, so the refusal below
+                // confirms none of them: a code whose consumption or seal failed may be redeemed later, should the
+                // offer be given back.
                 $this->settleCodeOfAnOfferNoLongerRedeemable(
                     $authCodePayload->auth_code_id,
                     (int)$authCodePayload->expire_time,
@@ -985,10 +988,14 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
         // Should anything below fail once the offer above was spent, whatever this request issued for the code
         // never reached the wallet. It is revoked and the offer given back, so the wallet can retry the code it
-        // still holds rather than hold an offer used up for no token. Revoked first: a failure there leaves the
-        // offer spent, rather than two sets of tokens from it. Not covered is a failure after this method
-        // returns, while the authorization server renders the token response: the offer then stays spent, and
-        // the wallet needs a new one.
+        // still holds rather than hold an offer used up for no token (or, should a code kept in the cache only
+        // fail at its consumption, start again from the offer, the code being spent). Revoked first: a failure
+        // there leaves the offer spent, rather than two sets of tokens from it. Not covered is a failure after
+        // this method returns, while the authorization server renders the token response: the offer then stays
+        // spent, and the wallet needs a new one.
+        // Whether the request reached the code's consumption: set immediately before the call, so that a failure
+        // inside it counts as reached, and the recovery takes the code as consumed, maybe by this request.
+        $isConsumptionReached = false;
         try {
             // Issue and persist new access token, bound to the key of the request's DPoP proof, if any.
             $accessToken = $this->issueAccessToken(
@@ -1094,6 +1101,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             // A code kept in the cache only is consumed through the consumption gate instead
             // (AuthCodeRepository::consumeAuthCode()), where a claim lost to a lock store failure which the store
             // reports as a conflict (a Memcached one does) counts as a replay too.
+            $isConsumptionReached = true;
             if (
                 !$this->authCodeRepository->consumeAuthCode(
                     $authCodePayload->auth_code_id,
@@ -1122,6 +1130,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                         $authCodePayload->auth_code_id,
                         $client->getIdentifier(),
                         $exception,
+                        $isConsumptionReached,
+                        (int)$authCodePayload->expire_time,
                     );
 
                     throw $exception;
@@ -1596,10 +1606,15 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
     /**
      * The code of a Credential Offer which can no longer be redeemed is consumed, and the access and refresh tokens
-     * issued for it are revoked. While codes are kept in the protocol cache only, each step runs whatever the other
-     * does, the tokens are revoked as for a replay (revokeTokensOfReplayedCode(), each revocation confirmed), and a
-     * failure is logged: the request is refused with invalid_grant either way. Otherwise as before, where a failure
-     * stops the steps after it and reaches the client.
+     * issued for it are revoked. While codes are kept in the protocol cache only, each step runs whatever the others
+     * do: a code kept there is sealed (AuthCodeRepository::sealAuthCode(), its outcome logged), a code with a row
+     * consumed; then the replay is recorded in the code's guard and the tokens are revoked, as for a replay
+     * (revokeTokensOfReplayedCode(), each revocation confirmed). A failure is logged: the request is refused with
+     * invalid_grant either way. Otherwise as before, where a failure stops the steps after it and reaches the client.
+     *
+     * Only the seal's claim stops a request which redeems the same code at the same time, and only if this request
+     * claimed first; a guard confirmed before that request's final read of the code's evidence stops it too. Its
+     * tokens, kept in the database, are invalidated by the revocations alone.
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      * @throws \Exception
@@ -1616,13 +1631,23 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             return;
         }
 
+        $repository = $this->authCodeRepository;
+        $isSeal = false;
+
         try {
-            if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
-                throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+            if ($repository instanceof AuthCodeRepository && $this->isCacheOnlyCode($authCodeId)) {
+                $isSeal = true;
+                $this->logSealOfCodeOfAnOfferNoLongerRedeemable($authCodeId, $repository->sealAuthCode($authCodeId));
+            } else {
+                if (! is_a($repository, AuthCodeRepositoryInterface::class)) {
+                    throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+                }
+                $repository->consumeAuthCode($authCodeId, $deadline);
             }
-            $this->authCodeRepository->consumeAuthCode($authCodeId, $deadline);
         } catch (Throwable $exception) {
             $this->loggerService->error(
+                $isSeal ?
+                'Could not seal the authorization code of a Credential Offer which can no longer be redeemed.' :
                 'Could not consume the authorization code of a Credential Offer which can no longer be redeemed.',
                 ['auth_code_id' => $authCodeId, 'exception' => $exception::class . ': ' . $exception->getMessage()],
             );
@@ -1633,26 +1658,95 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
 
     /**
+     * Logs what the seal of a Credential Offer's code confirmed: the code spent, by this seal or a consumption before
+     * it, as a notice; a claim refused as held by another request (which a lock store may report without one) as a
+     * warning; anything less, with the fault if there is one, as an error. The revocations which follow run
+     * whatever it was.
+     */
+    protected function logSealOfCodeOfAnOfferNoLongerRedeemable(string $authCodeId, AuthCodeSeal $seal): void
+    {
+        $context = ['auth_code_id' => $authCodeId, 'outcome' => $seal->outcome->name];
+
+        if ($seal->fault !== null) {
+            $context['exception'] = $seal->fault::class . ': ' . $seal->fault->getMessage();
+        }
+
+        if (
+            in_array(
+                $seal->outcome,
+                [
+                    AuthCodeSealOutcomeEnum::Sealed,
+                    AuthCodeSealOutcomeEnum::AlreadyConsumed,
+                    AuthCodeSealOutcomeEnum::ClaimedFoundConsumed,
+                ],
+                true,
+            )
+        ) {
+            $this->loggerService->notice(
+                'The authorization code of a Credential Offer which can no longer be redeemed is spent.',
+                $context,
+            );
+        } elseif ($seal->outcome === AuthCodeSealOutcomeEnum::ClaimLost) {
+            $this->loggerService->warning(
+                'The claim on the authorization code of a Credential Offer which can no longer be redeemed was ' .
+                'refused as held by another request.',
+                $context,
+            );
+        } else {
+            $this->loggerService->error(
+                'Could not seal the authorization code of a Credential Offer which can no longer be redeemed.',
+                $context,
+            );
+        }
+    }
+
+
+    /**
      * The recovery after a token request failed once it spent the issuer state of the code's Credential Offer, while
      * codes are kept in the protocol cache only: the access and refresh tokens issued for the code are revoked, each
-     * revocation confirmed and run whatever the other does, and the offer is given back only when both are
-     * confirmed. Otherwise the offer stays spent, rather than two valid sets of tokens coming from it. The same
-     * whether the request failed before it consumed the code or at its consumption, since the code has a database
-     * row: its consumption, should it have happened, is all there is to know of it. A failure here is logged, and
-     * does not take the place of the failure recovered from.
+     * revocation confirmed and run whatever the other does, and the offer is given back only when every step is
+     * confirmed. Otherwise the offer stays spent, rather than two valid sets of tokens coming from it. A failure here
+     * is logged, and does not take the place of the failure recovered from.
+     *
+     * How far the request got decides the steps. Before it called the code's consumption, the code is as it was, and
+     * the wallet may present it again once the offer is back. At or after that call, a code kept in the cache only
+     * may have been consumed, by this request or another one, so its replay is recorded in its guard first, which
+     * spends the code: the offer given back then lets the wallet start a new authorization from it, while the offer
+     * and its state allow. A code with a database row has no guard: its consumption, should it have happened, is all
+     * there is to know of it.
      */
     protected function giveBackTheOfferOnceTheTokensAreRevoked(
         string $spentIssuerState,
         string $authCodeId,
         string $clientId,
         Throwable $failure,
+        bool $isConsumptionReached,
+        int $deadline,
     ): void {
         $context = [
             'client_id' => $clientId,
             'auth_code_id' => $authCodeId,
             'exception' => $failure::class . ': ' . $failure->getMessage(),
         ];
-        $areTokensRevoked = true;
+        $isCleanupConfirmed = true;
+
+        if ($isConsumptionReached && $this->isCacheOnlyCodeOrUnknown($authCodeId)) {
+            try {
+                if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
+                    throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+                }
+                $this->authCodeRepository->recordAuthCodeReplay($authCodeId, $deadline);
+            } catch (Throwable $recoveryException) {
+                $isCleanupConfirmed = false;
+                $this->loggerService->error(
+                    'Token request failed, and the replay of its code could not be recorded, so the Credential ' .
+                    'Offer it spent stays spent.',
+                    $context + [
+                        'recovery_exception' => $recoveryException::class . ': ' . $recoveryException->getMessage(),
+                    ],
+                );
+            }
+        }
 
         try {
             if (! is_a($this->accessTokenRepository, AccessTokenRepositoryInterface::class)) {
@@ -1660,7 +1754,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             }
             $this->accessTokenRepository->revokeAllByAuthCodeId($authCodeId);
         } catch (Throwable $recoveryException) {
-            $areTokensRevoked = false;
+            $isCleanupConfirmed = false;
             $this->loggerService->error(
                 'Token request failed, and the revocation of the access tokens issued for its code could not be ' .
                 'confirmed, so the Credential Offer it spent stays spent.',
@@ -1676,7 +1770,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             }
             $this->refreshTokenRepository->revokeAllByAuthCodeId($authCodeId);
         } catch (Throwable $recoveryException) {
-            $areTokensRevoked = false;
+            $isCleanupConfirmed = false;
             $this->loggerService->error(
                 'Token request failed, and the revocation of the refresh tokens issued for its code could not be ' .
                 'confirmed, so the Credential Offer it spent stays spent.',
@@ -1686,7 +1780,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             );
         }
 
-        if (!$areTokensRevoked) {
+        if (!$isCleanupConfirmed) {
             return;
         }
 
@@ -1853,6 +1947,20 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
     protected function isAuthCodeCacheOnly(): bool
     {
         return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode);
+    }
+
+
+    /**
+     * Whether the code is kept in the protocol cache only, as isCacheOnlyCode() tells; a code it can not tell about
+     * is taken to be one, so that a recovery does not skip a step the code may need.
+     */
+    protected function isCacheOnlyCodeOrUnknown(string $authCodeId): bool
+    {
+        try {
+            return $this->isCacheOnlyCode($authCodeId);
+        } catch (Throwable) {
+            return true;
+        }
     }
 
 

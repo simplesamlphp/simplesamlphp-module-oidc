@@ -83,13 +83,12 @@ Each login with the authorization code flow writes its code to the database
 twice, when the code is issued and when it is redeemed, and reads it in
 between (from the protocol cache, or on a miss from the primary database).
 With `ProtocolArtifactEnum::AuthorizationCode`
-in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes of the
-OpenID Connect and OAuth 2.0 flows, and new pre-authorized codes of
-Verifiable Credential Issuance, are kept in the protocol cache only, and the
-database does none of that for them, apart from a lookup of a code the cache
-does not have (as for one issued before the switch). The option is off by
-default. The codes of the Verifiable Credential Issuance authorization code
-flow keep their database rows (see [What changes](#what-changes)).
+in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes of every
+flow (the authorization code flows of OpenID Connect, OAuth 2.0 and
+Verifiable Credential Issuance, and pre-authorized codes) are kept in the
+protocol cache only, and the database does none of that for them, apart from
+a lookup of a code the cache does not have (as for one issued before the
+switch). The option is off by default.
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -188,8 +187,7 @@ claim can be claimed again once that claim expires.
   checks of a redemption up to the code's use does: client authentication, the
   redirect URI and PKCE, and DPoP where it applies, so a replay whose DPoP
   proof the DPoP replay check refuses revokes nothing. A code with a database
-  row (issued before the option was turned on, or a code of the Verifiable
-  Credential Issuance authorization code flow, below) keeps the order from
+  row (issued before the option was turned on) keeps the order from
   before: its replay revokes the tokens once the client authenticated (a
   public client, where it may, by its client ID alone), a code verifier it
   sent (a public client must) was well-formed, and DPoP passed, before the
@@ -210,7 +208,9 @@ claim can be claimed again once that claim expires.
 - When the cache evicts a code's entries before they expire (Memcached does
   when full, Redis does under an eviction policy), the code can no longer be
   redeemed, and the user has to log in again (for a pre-authorized code, the
-  Credential Offer has to be made again). With `-M` or `noeviction` on the
+  Credential Offer has to be made again; for a code of the Verifiable
+  Credential Issuance authorization code flow, the wallet starts the
+  authorization again). With `-M` or `noeviction` on the
   cache, writes fail instead, and logins answer `server_error`.
 - Every write of a code's cache entries is read back. A login or redemption
   which can not confirm its writes issues no credentials (`server_error`), and
@@ -247,17 +247,25 @@ claim can be claimed again once that claim expires.
   refused, and revokes nothing, as with the option empty. Pre-authorized codes
   issued before the switch keep their database rows and are redeemed there.
 - The codes of the Verifiable Credential Issuance authorization code flow,
-  whether a Credential Offer or the wallet started it, keep their database
-  rows. They are read from the primary database and redeemed there; no new
-  copy of them is cached, and a copy cached before the switch is not used. A
-  code which carries a Credential Offer's issuer state
-  spends the state when it is redeemed. If the offer can no longer be redeemed,
-  the code's tokens are revoked as for a replay (above). If the redemption
-  fails after it spent the state, the state is given back only once the
-  revocation of the code's tokens, in the database and in the cache, is
-  confirmed; otherwise the offer stays spent, and the wallet needs a new one.
-  A failure while the token response itself is generated, which signs the
-  access token, also leaves the offer spent.
+  whether a Credential Offer or the wallet started it, are kept in the cache
+  only too. Those issued before the switch keep their database rows and are
+  redeemed there; a copy of them cached before the switch is not used. A code
+  which carries a Credential Offer's issuer state spends the state when it is
+  redeemed. If the offer can no longer be redeemed (another request spent it,
+  or it expired), a code kept in the cache only is sealed: claimed through
+  the lock store and recorded as used, without being redeemed, so that a
+  request presenting the same code at the same time gets no token if the seal
+  claimed the code first. Then the replay is recorded and the code's tokens
+  are revoked, as for a replay (above). If the redemption fails after it spent
+  the state, the state is given back only once the revocation of the code's
+  tokens, in the database and in the cache, is confirmed. When the failure
+  came at the consumption of a code kept in the cache only (a fault of the
+  cache or the lock store, or another request's use of the code), the replay
+  has to be recorded too: the code is then spent, and the wallet starts a new
+  authorization from the offer, while the offer and its issuer state allow it.
+  Otherwise the offer stays spent, and the wallet needs a new one. A failure
+  while the token response itself is generated, which signs the access token,
+  also leaves the offer spent.
 
 #### Switching it on or off, and changing lifetimes
 
@@ -304,14 +312,13 @@ expired under the new one.
 
 #### Outage runbook
 
-Logins with the authorization code flow of OpenID Connect and OAuth 2.0, and
-pre-authorized Credential Offers, fail while the cache is down, since codes
-kept in the cache only can then neither be issued nor redeemed, and while the
-lock store is down, since they can not be redeemed. The codes of the
-Verifiable Credential Issuance authorization code flow, kept in the database,
-need neither, but the checks which need a protocol cache (listed above) do,
-and so does a configuration which connects to the cache or the lock store when
-it is read (step 1).
+Logins with the authorization code flow, of OpenID Connect, OAuth 2.0 and
+Verifiable Credential Issuance alike, and pre-authorized Credential Offers,
+fail while the cache is down, since codes kept in the cache only can then
+neither be issued nor redeemed, and while the lock store is down, since they
+can not be redeemed. So do the checks which need a protocol cache (listed
+above), and a configuration which connects to the cache or the lock store
+when it is read (step 1).
 
 1. To run on the database alone: with traffic drained, clear
    `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol

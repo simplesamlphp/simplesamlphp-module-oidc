@@ -10,6 +10,7 @@ use PDO;
 use RuntimeException;
 use SimpleSAML\Database;
 use SimpleSAML\Error\Error;
+use SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum;
 use SimpleSAML\Module\oidc\Codebooks\DateFormatsEnum;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
@@ -23,12 +24,13 @@ use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use Throwable;
 
 /**
  * Authorization codes, in the database (the default) or, with ProtocolArtifactEnum::AuthorizationCode in
- * ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS, in the protocol cache only. Codes of the Verifiable Credential
- * Issuance flows keep a database row either way.
+ * ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS, in the protocol cache only, whatever their flow. Codes issued
+ * before the option was turned on keep their database rows.
  *
  * A code kept in the cache only has two cache keys, each written by one party only:
  * - its entry, the code's state with the cache-only marker, the registration of its client and a status: written
@@ -115,9 +117,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
     /**
      * {@inheritdoc}
      *
-     * While codes are kept in the cache only, the codes of the Verifiable Credential Issuance authorization code
-     * flow still get a database row, and no cached copy, which no lookup would trust. Pre-authorized codes are kept
-     * in the cache only, as the codes of the OpenID Connect and OAuth 2.0 flows are.
+     * While codes are kept in the cache only, every new code, whatever its flow, is kept there with no database
+     * row.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -130,9 +131,7 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw new Error('Invalid AuthCodeEntity');
         }
 
-        $isCacheOnly = $this->isCacheOnly();
-
-        if ($isCacheOnly && $authCodeEntity->getFlowTypeEnum() !== FlowTypeEnum::VciAuthorizationCode) {
+        if ($this->isCacheOnly()) {
             $this->persistCacheOnly($authCodeEntity);
             return;
         }
@@ -186,10 +185,6 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
         );
 
         $this->cacheOnlyResidency[$authCodeEntity->getIdentifier()] = false;
-
-        if ($isCacheOnly) {
-            return;
-        }
 
         $this->protocolCache?->set(
             $authCodeEntity->getState(),
@@ -259,8 +254,9 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
     /**
      * {@inheritdoc}
      *
-     * For a code kept in the cache only: claims the code and records it consumed with no issuance nonce. A code
-     * another request claimed first, or one found consumed already, is left as it is.
+     * For a code kept in the cache only: the seal (sealAuthCode()), which claims the code and records it consumed
+     * with no issuance nonce. A code another request claimed first, or one found consumed already, is left as it
+     * is; a failed claim or write is passed on as it was thrown, and an entry found missing is server_error.
      *
      * @throws \Exception
      * @throws \JsonException
@@ -290,46 +286,95 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             return;
         }
 
+        $seal = $this->sealAuthCode($codeId);
+
+        if ($seal->fault !== null) {
+            throw $seal->fault;
+        }
+
+        if (
+            $seal->outcome === AuthCodeSealOutcomeEnum::EntryMissing ||
+            $seal->outcome === AuthCodeSealOutcomeEnum::ClaimedEntryMissing
+        ) {
+            throw OidcServerException::serverError('The authorization code\'s cache entry was lost.');
+        }
+    }
+
+
+    /**
+     * Seals a code kept in the cache only which a request spends without redeeming it (the code of a Credential
+     * Offer which can no longer be redeemed): claims it through the consumption gate, then records it consumed with
+     * no issuance nonce. Only the claim stops another request from consuming the code, and only if this request
+     * claimed first and the lock store keeps the claim; a code consumed already, or one another request claimed
+     * first, is left as it is (the entry read again after the claim is not overwritten, as consumeCacheOnly()'s step
+     * 3 does not). The claim and the consumed entry are kept from the deadline in the code's own entry: the claim
+     * until it, the consumed entry as long as the clean guard (ttlOutlivingAccessTokens()), so that a replay can
+     * find it for its cleanup; a seal may run after the deadline.
+     *
+     * The result names what was confirmed (AuthCodeSealOutcomeEnum), with the fault of a claim which failed, an
+     * entry which could not be read again, or a write which could not be confirmed, so that the caller can tell
+     * them apart and log them.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException when the code's state can not be read
+     * before the claim.
+     * @throws \Exception
+     */
+    public function sealAuthCode(string $codeId): AuthCodeSeal
+    {
         [$entry] = $this->readCacheOnlyState($codeId);
 
         if ($entry === null) {
-            throw OidcServerException::serverError('The authorization code\'s cache entry was lost.');
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::EntryMissing);
         }
 
         // A use is final: a code no longer issued has nothing left to claim.
         if (($entry[self::KEY_CACHE_ONLY_STATUS] ?? null) !== self::STATUS_ISSUED) {
-            return;
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::AlreadyConsumed);
         }
 
         // The claim is kept for as long as the code lives, which only its entry tells here.
         $deadline = $this->deadlineOf($entry);
 
         if ($deadline === null) {
-            throw OidcServerException::serverError('The authorization code\'s cache entry was lost.');
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::EntryMissing);
         }
 
-        if (!$this->requireConsumptionGate()->claim($codeId, $deadline)) {
-            return;
+        try {
+            if (!$this->requireConsumptionGate()->claim($codeId, $deadline)) {
+                return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimLost);
+            }
+        } catch (Throwable $exception) {
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimFailed, $exception);
         }
 
-        [$entry] = $this->readCacheOnlyState($codeId);
+        try {
+            [$entry] = $this->readCacheOnlyState($codeId);
+        } catch (Throwable $exception) {
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedEntryMissing, $exception);
+        }
 
         if ($entry === null) {
-            throw OidcServerException::serverError('The authorization code\'s cache entry was lost.');
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedEntryMissing);
         }
 
         if (($entry[self::KEY_CACHE_ONLY_STATUS] ?? null) !== self::STATUS_ISSUED) {
-            return;
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedFoundConsumed);
         }
 
         $consumedEntry = $this->consumedEntryFrom($entry);
         unset($consumedEntry[self::KEY_CACHE_ONLY_ISSUANCE_NONCE]);
 
-        $this->requireProtocolCache()->setChecked(
-            $consumedEntry,
-            $this->ttlOutlivingAccessTokens($deadline),
-            ...$this->getEntryCacheKeyElements($codeId),
-        );
+        try {
+            $this->requireProtocolCache()->setChecked(
+                $consumedEntry,
+                $this->ttlOutlivingAccessTokens($deadline),
+                ...$this->getEntryCacheKeyElements($codeId),
+            );
+        } catch (Throwable $exception) {
+            return new AuthCodeSeal(AuthCodeSealOutcomeEnum::ClaimedUnconfirmed, $exception);
+        }
+
+        return new AuthCodeSeal(AuthCodeSealOutcomeEnum::Sealed);
     }
 
 
