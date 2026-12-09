@@ -770,11 +770,12 @@ $config = [
      * codes kept in the cache only get no database row.
      *
      * Requires the protocol cache adapter above to be MemcachedAdapter or
-     * RedisAdapter, and a lock store (next option). Not supported while
-     * OPTION_VCI_ENABLED is on. Read "Keeping authorization codes in the
-     * cache only" in the configuration documentation first: switching this
-     * on or off has to be coordinated across all nodes, and logins stop
-     * while the cache is down.
+     * RedisAdapter, and a lock store (next option). The codes of the
+     * Verifiable Credential Issuance flows keep their database rows. Read
+     * "Keeping authorization codes in the cache only" in the configuration
+     * documentation first: switching this on or off has to be coordinated
+     * across all nodes, and logins with the authorization code flow of
+     * OpenID Connect and OAuth 2.0 stop while the cache is down.
      */
     ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,

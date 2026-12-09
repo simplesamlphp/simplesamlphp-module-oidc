@@ -3698,12 +3698,12 @@ class AuthCodeGrantTest extends TestCase
         );
         $this->assertLogged(
             'error',
-            'Could not revoke the access tokens of a replayed authorization code.',
+            'Could not revoke the access tokens issued for a refused authorization code.',
             ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: access tokens'],
         );
         $this->assertLogged(
             'error',
-            'Could not revoke the refresh tokens of a replayed authorization code.',
+            'Could not revoke the refresh tokens issued for a refused authorization code.',
             ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: refresh tokens'],
         );
     }
@@ -3750,6 +3750,353 @@ class AuthCodeGrantTest extends TestCase
         $this->assertIsArray($payload);
         $this->assertGreaterThanOrEqual($before + 60, $payload['expire_time']);
         $this->assertLessThanOrEqual($after + 60, $payload['expire_time']);
+    }
+
+
+    // Codes of the Verifiable Credential Issuance flows while codes are kept in the cache only.
+
+    /**
+     * The code of a Credential Offer's authorization code flow keeps its database row while the other codes are kept
+     * in the cache only. Its redemption spends the offer's issuer state and consumes the code, with its deadline, as
+     * before; nothing is revoked and nothing given back.
+     */
+    public function testCacheOnlyScopeRedeemsTheDatabaseBackedCodeOfACredentialOffer(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->expectAccessTokenToBeIssued();
+        $this->issuerStateRepositoryMock->expects($this->once())->method('consume')->with(self::ISSUER_STATE)
+            ->willReturn(true);
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->with(self::AUTH_CODE_ID, $deadline);
+        $this->issuerStateRepositoryMock->expects($this->never())->method('release');
+        $this->expectNoReplayCleanup();
+
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+            $this->responseType(),
+            new DateInterval('PT5M'),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{bool}>
+     */
+    public static function settlementConsumptionProvider(): array
+    {
+        return [
+            'this request consumes the code' => [true],
+            'another request consumed the code first' => [false],
+        ];
+    }
+
+
+    /**
+     * A code whose Credential Offer can no longer be redeemed is consumed, and its tokens are revoked as for a
+     * replay: the checked revocations, not the ones from before, after the consumption. They run whether this
+     * request consumes the code or another one, which redeemed the offer with the same code and stored its tokens,
+     * consumed it first.
+     */
+    #[DataProvider('settlementConsumptionProvider')]
+    public function testCacheOnlyScopeSettlesTheCodeOfAnOfferNoLongerRedeemableWithTheCheckedRevocations(
+        bool $isCodeConsumable,
+    ): void {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->authCodeIsConsumable = $isCodeConsumable;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->recordConsumedAuthCodes($calls);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'The Credential Offer this code was issued for was already redeemed or has expired.',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+
+        $this->assertSame(
+            [
+                ['consume', self::AUTH_CODE_ID],
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * Each step of that settlement runs whatever the others do, each failure is logged, and the request is refused
+     * with invalid_grant, as the offer can not be redeemed either way.
+     */
+    public function testCacheOnlyScopeSettlementRunsEachStepWhateverTheOthersDo(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->willThrowException(new RuntimeException('code'));
+        $this->authCodeRepositoryMock->expects($this->once())->method('recordAuthCodeReplay')
+            ->willThrowException(new RuntimeException('guard'));
+        $this->accessTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->willThrowException(new RuntimeException('access tokens'));
+        $this->refreshTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->willThrowException(new RuntimeException('refresh tokens'));
+        // The state was spent by another request, or has expired: this one has nothing to give back.
+        $this->issuerStateRepositoryMock->expects($this->never())->method('release');
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'The Credential Offer this code was issued for was already redeemed or has expired.',
+            $this->request(),
+        );
+
+        $this->assertLogged(
+            'error',
+            'Could not consume the authorization code of a Credential Offer which can no longer be redeemed.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: code'],
+        );
+        $this->assertLogged(
+            'error',
+            'Could not record an authorization code replay in the protocol cache.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: guard'],
+        );
+        $this->assertLogged(
+            'error',
+            'Could not revoke the access tokens issued for a refused authorization code.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: access tokens'],
+        );
+        $this->assertLogged(
+            'error',
+            'Could not revoke the refresh tokens issued for a refused authorization code.',
+            ['auth_code_id' => self::AUTH_CODE_ID, 'exception' => 'RuntimeException: refresh tokens'],
+        );
+    }
+
+
+    /**
+     * With the option empty, a consumption which fails at that settlement reaches the client as before, and
+     * nothing after it runs.
+     */
+    public function testDatabaseModeSettlementPassesAConsumptionFailureOnAsBefore(): void
+    {
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $failure = OidcServerException::serverError('The database failed.');
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->with(self::AUTH_CODE_ID, $this->anything())
+            ->willThrowException($failure);
+        $this->expectNoReplayCleanup();
+
+        $this->assertTheCallerGets($failure);
+    }
+
+
+    /**
+     * A request which fails before it consumes the code, once it spent the offer, revokes the code's tokens through
+     * the checked revocations, then gives the offer back, and the failure goes on to the client as it was. The code
+     * has a database row and no guard, so no replay is recorded.
+     */
+    public function testCacheOnlyScopeRecoveryBeforeTheConsumptionGivesTheOfferBackOnceTheTokensAreRevoked(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $failure = new RuntimeException('The access token could not be built.');
+        $this->accessTokenEntityFactoryMock->method('fromData')->willThrowException($failure);
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            [
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * A request which loses the code's consumption to another one, once it spent the offer, runs the replay's
+     * checked cleanup, then the recovery's own checked revocations, and gives the offer back once they are
+     * confirmed.
+     */
+    public function testCacheOnlyScopeRecoveryAfterALostConsumptionGivesTheOfferBackOnceTheTokensAreRevoked(): void
+    {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->authCodeIsConsumable = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->recordConsumedAuthCodes($calls);
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'Authorization code has been revoked',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+
+        $this->assertSame(
+            [
+                ['consume', self::AUTH_CODE_ID],
+                ['guard', self::AUTH_CODE_ID, $deadline],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * A consumption which fails, once the offer was spent, may or may not have consumed the code: the recovery runs
+     * the checked revocations all the same, gives the offer back once they are confirmed, and the failure goes on
+     * to the client as it was.
+     */
+    public function testCacheOnlyScopeRecoveryAfterAFailedConsumptionGivesTheOfferBackOnceTheTokensAreRevoked(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $this->expectAccessTokenToBeIssued();
+        $failure = OidcServerException::serverError('The database failed.');
+        $this->authCodeRepositoryMock->method('consumeAuthCode')->willThrowException($failure);
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            [
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+                ['release', self::ISSUER_STATE],
+            ],
+            $calls->getArrayCopy(),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: string, 1: bool, 2: string}>
+     */
+    public static function unconfirmedRevocationProvider(): array
+    {
+        $access = 'Token request failed, and the revocation of the access tokens issued for its code could not be ' .
+        'confirmed, so the Credential Offer it spent stays spent.';
+        $refresh = 'Token request failed, and the revocation of the refresh tokens issued for its code could not be ' .
+        'confirmed, so the Credential Offer it spent stays spent.';
+
+        return [
+            'access tokens, before a token was stored' => ['access', false, $access],
+            'refresh tokens, before a token was stored' => ['refresh', false, $refresh],
+            'access tokens, once the token was stored' => ['access', true, $access],
+            'refresh tokens, once the token was stored' => ['refresh', true, $refresh],
+        ];
+    }
+
+
+    /**
+     * Should either revocation not be confirmed, the other still runs, and the offer stays spent: given back with a
+     * token still valid, a retry of the code would take a second set of tokens from one offer. So whether the
+     * request failed before it stored a token or after, here at the code's consumption. The failure is logged rather
+     * than thrown, so the caller still gets the failure recovered from.
+     */
+    #[DataProvider('unconfirmedRevocationProvider')]
+    public function testCacheOnlyScopeRecoveryKeepsTheOfferSpentWhenARevocationIsNotConfirmed(
+        string $failingRevocation,
+        bool $isTokenStored,
+        string $expectedMessage,
+    ): void {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+
+        if ($isTokenStored) {
+            $this->expectAccessTokenToBeIssued();
+            $failure = OidcServerException::serverError('The database failed.');
+            $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+                ->willThrowException($failure);
+        } else {
+            $failure = new RuntimeException('The access token could not be built.');
+            $this->accessTokenEntityFactoryMock->method('fromData')->willThrowException($failure);
+        }
+
+        $repository = $failingRevocation === 'access' ?
+        $this->accessTokenRepositoryMock :
+        $this->refreshTokenRepositoryMock;
+        $repository->method('revokeAllByAuthCodeId')
+            ->willThrowException(new LogicException('The revocation could not be confirmed.'));
+        $calls = $this->recordCheckedRecoveryCalls();
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertSame(
+            [
+                ['checked access', self::AUTH_CODE_ID],
+                ['checked refresh', self::AUTH_CODE_ID],
+            ],
+            $calls->getArrayCopy(),
+        );
+        $this->assertLogged(
+            'error',
+            $expectedMessage,
+            [
+                'client_id' => self::CLIENT_ID,
+                'auth_code_id' => self::AUTH_CODE_ID,
+                'exception' => $failure::class . ': ' . $failure->getMessage(),
+                'recovery_exception' => LogicException::class . ': The revocation could not be confirmed.',
+            ],
+        );
+        $this->assertSecretsWereNotLogged(self::ISSUER_STATE);
+    }
+
+
+    /**
+     * Should giving the offer back fail once the tokens are revoked, the offer may stay spent; the caller still
+     * gets the failure recovered from.
+     */
+    public function testCacheOnlyScopeRecoveryKeepsTheFailureRecoveredFromWhenTheOfferCanNotBeGivenBack(): void
+    {
+        $this->codesAreCacheOnly = true;
+        $this->codeIsKeptInCacheOnly = false;
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
+        $failure = new RuntimeException('The access token could not be built.');
+        $this->accessTokenEntityFactoryMock->method('fromData')->willThrowException($failure);
+        $this->accessTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+        $this->refreshTokenRepositoryMock->expects($this->once())->method('revokeAllByAuthCodeId')
+            ->with(self::AUTH_CODE_ID);
+        $this->issuerStateRepositoryMock->expects($this->once())->method('release')->with(self::ISSUER_STATE)
+            ->willThrowException(new LogicException('The offer could not be given back.'));
+
+        $this->assertTheCallerGets($failure);
+
+        $this->assertRecoveryFailureWasLogged(
+            RuntimeException::class . ': The access token could not be built.',
+            LogicException::class . ': The offer could not be given back.',
+        );
     }
 
     // Helpers.
@@ -4496,6 +4843,34 @@ class AuthCodeGrantTest extends TestCase
         $this->issuerStateRepositoryMock->method('release')->willReturnCallback(
             function (string $value) use ($calls): void {
                 $calls->append(['release', $value]);
+            },
+        );
+
+        return $calls;
+    }
+
+
+    /**
+     * Record, in order, each step the cleanups and recoveries of the cache-only scope take: the replay recorded in
+     * the code's guard, the checked revocations, and the offer given back. The revocations from before are recorded
+     * too, under their own names, so that a test which expects none of them sees one.
+     */
+    private function recordCheckedRecoveryCalls(): ArrayObject
+    {
+        $calls = $this->recordRecoveryCalls();
+        $this->authCodeRepositoryMock->method('recordAuthCodeReplay')->willReturnCallback(
+            function (string $authCodeId, int $deadline) use ($calls): void {
+                $calls->append(['guard', $authCodeId, $deadline]);
+            },
+        );
+        $this->accessTokenRepositoryMock->method('revokeAllByAuthCodeId')->willReturnCallback(
+            function (string $authCodeId) use ($calls): void {
+                $calls->append(['checked access', $authCodeId]);
+            },
+        );
+        $this->refreshTokenRepositoryMock->method('revokeAllByAuthCodeId')->willReturnCallback(
+            function (string $authCodeId) use ($calls): void {
+                $calls->append(['checked refresh', $authCodeId]);
             },
         );
 

@@ -503,8 +503,12 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
     }
 
 
+    /**
+     * A code of a Verifiable Credential Issuance flow keeps its row, and no copy of it is cached, which no lookup
+     * would trust while codes are kept in the cache only.
+     */
     #[DataProvider('vciFlowTypeProvider')]
-    public function testCacheOnlyPersistKeepsARowForACodeOfAVciFlow(FlowTypeEnum $flowTypeEnum): void
+    public function testCacheOnlyPersistKeepsARowAndCachesNoCopyOfACodeOfAVciFlow(FlowTypeEnum $flowTypeEnum): void
     {
         $helpers = new Helpers();
         $authCode = (new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()))->fromData(
@@ -518,15 +522,88 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         );
         $codeId = $authCode->getIdentifier();
         $sut = $this->sut();
+        $savedKeys = $this->cacheAdapter->savedKeys;
 
         $sut->persistNewAuthCode($authCode);
 
         $this->assertNotNull($this->rowOf($codeId));
-        $entry = $this->entry($sut, $codeId);
-        $this->assertIsArray($entry);
-        $this->assertArrayNotHasKey(AuthCodeRepository::KEY_CACHE_ONLY, $entry);
+        $this->assertNull($this->entry($sut, $codeId));
         $this->assertNull($this->guard($sut, $codeId));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
         $this->assertFalse($sut->isKeptInCacheOnly($codeId));
+    }
+
+
+    /**
+     * Both flows of Verifiable Credential Issuance redeem their codes from the database while codes are kept in the
+     * cache only: the lookup reads the row, the consumption is the conditional update, a second one loses, and the
+     * cache is never written, nor a claim taken through the gate.
+     */
+    #[DataProvider('vciFlowTypeProvider')]
+    public function testCacheOnlyScopeRedeemsACodeOfAVciFlowFromItsRowWithoutWritingTheCache(
+        FlowTypeEnum $flowTypeEnum,
+    ): void {
+        $authCode = $this->newAuthCode(flowType: $flowTypeEnum);
+        $codeId = $authCode->getIdentifier();
+        $this->sut()->persistNewAuthCode($authCode);
+        $savedKeys = $this->cacheAdapter->savedKeys;
+        $sut = $this->sut();
+
+        $found = $sut->findById($codeId);
+        $this->assertInstanceOf(AuthCodeEntity::class, $found);
+        $this->assertSame($flowTypeEnum, $found->getFlowTypeEnum());
+        $this->assertFalse($found->isRevoked());
+
+        $consume = $flowTypeEnum === FlowTypeEnum::VciPreAuthorizedCode ?
+        fn(AuthCodeRepository $repository): bool => $repository->consumePreAuthorizedCode($codeId) :
+        fn(AuthCodeRepository $repository): bool => $repository->consumeAuthCode($codeId, time() + 600);
+
+        // The lookup's repository consumes the code, as the grant does; another request's loses.
+        $this->assertTrue($consume($sut));
+        $this->assertFalse($consume($this->sut()));
+        $this->assertSame(1, (int)($this->rowOf($codeId)['is_revoked'] ?? 0));
+        $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertNull($this->entry($sut, $codeId));
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+    }
+
+
+    /**
+     * While codes are kept in the cache only, consuming a pre-authorized code leaves a copy cached before the
+     * switch as it is: no lookup trusts it, and the row is the gate.
+     */
+    public function testCacheOnlyPreAuthorizedConsumptionLeavesACachedCopyAlone(): void
+    {
+        $authCode = $this->newAuthCode(flowType: FlowTypeEnum::VciPreAuthorizedCode);
+        $codeId = $authCode->getIdentifier();
+        $this->sut(false)->persistNewAuthCode($authCode);
+        $cachedCopy = $this->entry($this->sut(), $codeId);
+        $this->assertIsArray($cachedCopy);
+
+        $this->assertTrue($this->sut()->consumePreAuthorizedCode($codeId));
+        $this->assertFalse($this->sut()->consumePreAuthorizedCode($codeId));
+
+        $this->assertSame($cachedCopy, $this->entry($this->sut(), $codeId));
+        $this->assertSame(1, (int)($this->rowOf($codeId)['is_revoked'] ?? 0));
+        $found = $this->sut()->findById($codeId);
+        $this->assertInstanceOf(AuthCodeEntity::class, $found);
+        $this->assertTrue($found->isRevoked());
+    }
+
+
+    public function testDatabaseModePreAuthorizedConsumptionDropsTheCachedCopyAsBefore(): void
+    {
+        $authCode = $this->newAuthCode(flowType: FlowTypeEnum::VciPreAuthorizedCode);
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut(false);
+        $sut->persistNewAuthCode($authCode);
+        $this->assertIsArray($this->entry($sut, $codeId));
+
+        $this->assertTrue($sut->consumePreAuthorizedCode($codeId));
+
+        $this->assertNull($this->entry($sut, $codeId));
+        $this->assertFalse($sut->consumePreAuthorizedCode($codeId));
     }
 
 

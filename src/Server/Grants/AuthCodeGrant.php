@@ -964,15 +964,17 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                 // The offer may have been redeemed with this very code, by a request presenting it at the same
                 // time, which stores its tokens and then consumes the code below. Consuming the code here too
                 // settles it: should this request come first, that one is refused when it consumes the code,
-                // revokes what it issued and gives the offer back; should that one have come first, the
-                // revocation here finds its tokens. Only this code's tokens are revoked, never those of another
-                // code which redeemed the offer. This code is spent either way, its offer being redeemed or
-                // expired.
-                $this->authCodeRepository->consumeAuthCode(
+                // revokes what it issued and gives the offer back (while codes are kept in the cache only, once
+                // that revocation is confirmed); should that one have come first, the revocation here finds its
+                // tokens. Only this code's tokens are revoked, never those of another code which redeemed the
+                // offer. This code is to be spent either way, its offer being redeemed or expired. While codes are
+                // kept in the cache only, a failure of the consumption or of a revocation here is logged rather
+                // than thrown, so the refusal below confirms neither: a code whose consumption failed may be
+                // redeemed later, should the offer be given back.
+                $this->settleCodeOfAnOfferNoLongerRedeemable(
                     $authCodePayload->auth_code_id,
                     (int)$authCodePayload->expire_time,
                 );
-                $this->revokeTokensIssuedForAuthCode($authCodePayload->auth_code_id);
                 throw OAuthServerException::invalidGrant(
                     'The Credential Offer this code was issued for was already redeemed or has expired.',
                 );
@@ -1114,6 +1116,17 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                 $this->accessTokenRepository instanceof AccessTokenRepositoryInterface &&
                 $this->refreshTokenRepository instanceof RefreshTokenRepositoryInterface
             ) {
+                if ($this->isAuthCodeCacheOnly()) {
+                    $this->giveBackTheOfferOnceTheTokensAreRevoked(
+                        $spentIssuerState,
+                        $authCodePayload->auth_code_id,
+                        $client->getIdentifier(),
+                        $exception,
+                    );
+
+                    throw $exception;
+                }
+
                 // A failure of the recovery is logged and does not take the place of the failure recovered from,
                 // which is the one the client is answered for and the log has to show.
                 try {
@@ -1582,6 +1595,116 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
 
     /**
+     * The code of a Credential Offer which can no longer be redeemed is consumed, and the access and refresh tokens
+     * issued for it are revoked. While codes are kept in the protocol cache only, each step runs whatever the other
+     * does, the tokens are revoked as for a replay (revokeTokensOfReplayedCode(), each revocation confirmed), and a
+     * failure is logged: the request is refused with invalid_grant either way. Otherwise as before, where a failure
+     * stops the steps after it and reaches the client.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    protected function settleCodeOfAnOfferNoLongerRedeemable(string $authCodeId, int $deadline): void
+    {
+        if (!$this->isAuthCodeCacheOnly()) {
+            if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+            }
+
+            $this->authCodeRepository->consumeAuthCode($authCodeId, $deadline);
+            $this->revokeTokensIssuedForAuthCode($authCodeId);
+            return;
+        }
+
+        try {
+            if (! is_a($this->authCodeRepository, AuthCodeRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected auth code repository entity type.');
+            }
+            $this->authCodeRepository->consumeAuthCode($authCodeId, $deadline);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'Could not consume the authorization code of a Credential Offer which can no longer be redeemed.',
+                ['auth_code_id' => $authCodeId, 'exception' => $exception::class . ': ' . $exception->getMessage()],
+            );
+        }
+
+        $this->revokeTokensOfReplayedCode($authCodeId, $deadline);
+    }
+
+
+    /**
+     * The recovery after a token request failed once it spent the issuer state of the code's Credential Offer, while
+     * codes are kept in the protocol cache only: the access and refresh tokens issued for the code are revoked, each
+     * revocation confirmed and run whatever the other does, and the offer is given back only when both are
+     * confirmed. Otherwise the offer stays spent, rather than two valid sets of tokens coming from it. The same
+     * whether the request failed before it consumed the code or at its consumption, since the code has a database
+     * row: its consumption, should it have happened, is all there is to know of it. A failure here is logged, and
+     * does not take the place of the failure recovered from.
+     */
+    protected function giveBackTheOfferOnceTheTokensAreRevoked(
+        string $spentIssuerState,
+        string $authCodeId,
+        string $clientId,
+        Throwable $failure,
+    ): void {
+        $context = [
+            'client_id' => $clientId,
+            'auth_code_id' => $authCodeId,
+            'exception' => $failure::class . ': ' . $failure->getMessage(),
+        ];
+        $areTokensRevoked = true;
+
+        try {
+            if (! is_a($this->accessTokenRepository, AccessTokenRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected access token repository entity type.');
+            }
+            $this->accessTokenRepository->revokeAllByAuthCodeId($authCodeId);
+        } catch (Throwable $recoveryException) {
+            $areTokensRevoked = false;
+            $this->loggerService->error(
+                'Token request failed, and the revocation of the access tokens issued for its code could not be ' .
+                'confirmed, so the Credential Offer it spent stays spent.',
+                $context + [
+                    'recovery_exception' => $recoveryException::class . ': ' . $recoveryException->getMessage(),
+                ],
+            );
+        }
+
+        try {
+            if (! is_a($this->refreshTokenRepository, RefreshTokenRepositoryInterface::class)) {
+                throw OidcServerException::serverError('Unexpected refresh token repository entity type.');
+            }
+            $this->refreshTokenRepository->revokeAllByAuthCodeId($authCodeId);
+        } catch (Throwable $recoveryException) {
+            $areTokensRevoked = false;
+            $this->loggerService->error(
+                'Token request failed, and the revocation of the refresh tokens issued for its code could not be ' .
+                'confirmed, so the Credential Offer it spent stays spent.',
+                $context + [
+                    'recovery_exception' => $recoveryException::class . ': ' . $recoveryException->getMessage(),
+                ],
+            );
+        }
+
+        if (!$areTokensRevoked) {
+            return;
+        }
+
+        try {
+            $this->issuerStateRepository->release($spentIssuerState);
+        } catch (Throwable $recoveryException) {
+            $this->loggerService->error(
+                'Token request failed, and giving back the Credential Offer it spent failed too, so the offer may ' .
+                'stay spent.',
+                $context + [
+                    'recovery_exception' => $recoveryException::class . ': ' . $recoveryException->getMessage(),
+                ],
+            );
+        }
+    }
+
+
+    /**
      * For a code kept in the protocol cache only: the evidence of an earlier use, then the code's expiry, once the
      * request proved it holds the code. The code as this request found it at its start, consumed, shows the use by
      * itself, so that a read of the evidence which misses now does not keep the replay from its cleanup.
@@ -1650,8 +1773,9 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
 
     /**
-     * While codes are kept in the protocol cache only. Each step runs whatever the others do: the replay is recorded
-     * in the code's guard (for a code kept in the cache only), and the access and refresh tokens issued for the code
+     * While codes are kept in the protocol cache only, for a code found reused, and for the code of a Credential Offer
+     * which can no longer be redeemed. Each step runs whatever the others do: the replay is recorded in the code's
+     * guard (for a code kept in the cache only), and the access and refresh tokens issued for the code
      * are revoked in the database, with their cached copies, each confirmed; only these revocations invalidate the
      * tokens. A failure is logged; the request is refused either way, and a later replay runs the steps again for as
      * long as the entry of a code kept in the cache only lasts, or, for a code with a row, until its deadline (its
@@ -1678,7 +1802,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             $this->accessTokenRepository->revokeAllByAuthCodeId($authCodeId);
         } catch (Throwable $exception) {
             $this->loggerService->error(
-                'Could not revoke the access tokens of a replayed authorization code.',
+                'Could not revoke the access tokens issued for a refused authorization code.',
                 ['auth_code_id' => $authCodeId, 'exception' => $exception::class . ': ' . $exception->getMessage()],
             );
         }
@@ -1690,7 +1814,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             $this->refreshTokenRepository->revokeAllByAuthCodeId($authCodeId);
         } catch (Throwable $exception) {
             $this->loggerService->error(
-                'Could not revoke the refresh tokens of a replayed authorization code.',
+                'Could not revoke the refresh tokens issued for a refused authorization code.',
                 ['auth_code_id' => $authCodeId, 'exception' => $exception::class . ': ' . $exception->getMessage()],
             );
         }

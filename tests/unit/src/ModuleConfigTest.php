@@ -7459,17 +7459,16 @@ class ModuleConfigTest extends TestCase
 
 
     /**
-     * The redemption of the codes of the Verifiable Credential Issuance flows is not adapted to authorization codes
-     * kept in the cache only, so the configuration refuses the combination.
+     * The codes of the Verifiable Credential Issuance flows keep their database rows while the other codes are kept
+     * in the cache only, so credential issuance is accepted beside them.
      */
-    public function testRefusesAuthorizationCodesInTheCacheOnlyWhileCredentialIssuanceIsOn(): void
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsAuthorizationCodesInTheCacheOnlyWhileCredentialIssuanceIsOn(): void
     {
-        $this->expectException(ConfigurationError::class);
-        $this->expectExceptionMessage(
-            'Config option protocol_cache_only_artifacts: AuthorizationCode is not supported while vci_enabled is on.',
-        );
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([ModuleConfig::OPTION_VCI_ENABLED => true]));
 
-        $this->sut(overrides: $this->cacheOnlyOverrides([ModuleConfig::OPTION_VCI_ENABLED => true]));
+        $this->assertTrue($sut->getVciEnabled());
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
     }
 
 

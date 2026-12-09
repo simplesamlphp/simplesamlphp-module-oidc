@@ -114,6 +114,10 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
 
     /**
      * {@inheritdoc}
+     *
+     * While codes are kept in the cache only, the codes of the Verifiable Credential Issuance flows still get a
+     * database row, and no cached copy, which no lookup would trust.
+     *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -125,7 +129,9 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw new Error('Invalid AuthCodeEntity');
         }
 
-        if ($this->isCacheOnly() && $authCodeEntity->getFlowTypeEnum()?->isVciFlow() !== true) {
+        $isCacheOnly = $this->isCacheOnly();
+
+        if ($isCacheOnly && $authCodeEntity->getFlowTypeEnum()?->isVciFlow() !== true) {
             $this->persistCacheOnly($authCodeEntity);
             return;
         }
@@ -179,6 +185,10 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
         );
 
         $this->cacheOnlyResidency[$authCodeEntity->getIdentifier()] = false;
+
+        if ($isCacheOnly) {
+            return;
+        }
 
         $this->protocolCache?->set(
             $authCodeEntity->getState(),
@@ -411,6 +421,9 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
      * The database is the source of truth for this replay guard. A conditional
      * update ensures that only one request can change an unrevoked code to the
      * revoked state, even when concurrent requests read the same cached entity.
+     * With codes in the database (the default), the cached copy is dropped
+     * either way; while codes are kept in the cache only, no lookup trusts such
+     * a copy, and the cache is not written.
      */
     public function consumePreAuthorizedCode(string $codeId): bool
     {
@@ -429,7 +442,9 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
         );
 
         // Never allow a stale cached entity to bypass the database replay guard.
-        $this->protocolCache?->delete($this->getCacheKey($codeId));
+        if (!$this->isCacheOnly()) {
+            $this->protocolCache?->delete($this->getCacheKey($codeId));
+        }
 
         return $affected === 1;
     }

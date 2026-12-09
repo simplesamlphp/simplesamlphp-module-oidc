@@ -87,8 +87,8 @@ in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes of the
 OpenID Connect and OAuth 2.0 flows are kept in the protocol cache only, and
 the database does none of that for them, apart from a lookup of a code the
 cache does not have (as for one issued before the switch). The option is off
-by default, and it is not supported while `vci_enabled` is on (the
-configuration refuses the combination).
+by default. The codes of the Verifiable Credential Issuance flows keep their
+database rows (see [What changes](#what-changes)).
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -187,17 +187,22 @@ claim can be claimed again once that claim expires.
   checks of a redemption up to the code's use does: client authentication, the
   redirect URI and PKCE, and DPoP where it applies, so a replay whose DPoP
   proof the DPoP replay check refuses revokes nothing. A code with a database
-  row (issued before the option was turned on) keeps the order from before:
-  its replay revokes the tokens once the client authenticated and DPoP passed,
-  before the redirect URI and PKCE are checked, and once it expired it is
+  row (issued before the option was turned on, or a code of the Verifiable
+  Credential Issuance authorization code flow, below) keeps the order from
+  before: its replay revokes the tokens once the client authenticated (a
+  public client, where it may, by its client ID alone), a code verifier it
+  sent (a public client must) was well-formed, and DPoP passed, before the
+  redirect URI is checked and the verifier is compared with the code's
+  challenge (a wallet which is not registered presents the client ID and
+  redirect URI the code was bound to before that), and once it expired it is
   refused without revoking anything.
   Its steps (the replay's record in the cache, for a code kept there; the
   access tokens; the refresh tokens) each run whatever the others do; a step
   which fails is logged, and the tokens it did not reach stay usable until
-  they expire or a later replay reaches them. A replay after the entry is
-  gone (expired, evicted, or not readable while the cache fails) is still
-  refused, but without revoking the tokens: a refresh token issued for the
-  code then stays usable.
+  they expire or a later replay reaches them. A replay of a code kept in the
+  cache only after its entry is gone (expired, evicted, or not readable while
+  the cache fails) is still refused, but without revoking the tokens: a
+  refresh token issued for the code then stays usable.
 - Access and refresh tokens are still stored in the database and cached when
   issued, but a token found in the database on a cache miss is no longer cached
   again, so that a lookup can not overwrite a revoked copy.
@@ -230,6 +235,20 @@ claim can be claimed again once that claim expires.
   there until it expires even if its user's row is deleted by hand.
 - Codes issued before the switch, with a database row, keep working; their
   redemption is recorded in the database only.
+- The codes of the Verifiable Credential Issuance flows keep their database
+  rows: those of the authorization code flow, whether a Credential Offer or
+  the wallet started it, and pre-authorized codes. They are read from the
+  primary database and redeemed there; no new copy of them is cached, and a
+  copy cached before the switch is not used. A pre-authorized code presented
+  again is refused, and revokes nothing, as with the option empty. A code of
+  the authorization code flow which carries a Credential Offer's issuer state
+  spends the state when it is redeemed. If the offer can no longer be redeemed,
+  the code's tokens are revoked as for a replay (above). If the redemption
+  fails after it spent the state, the state is given back only once the
+  revocation of the code's tokens, in the database and in the cache, is
+  confirmed; otherwise the offer stays spent, and the wallet needs a new one.
+  A failure while the token response itself is generated, which signs the
+  access token, also leaves the offer spent.
 
 #### Switching it on or off, and changing lifetimes
 
@@ -275,17 +294,28 @@ expired under the new one.
 
 #### Outage runbook
 
-Logins with the authorization code flow fail while the cache is down, since
-codes kept in the cache only can then neither be issued nor redeemed, and
-while the lock store is down, since they can not be redeemed.
+Logins with the authorization code flow of OpenID Connect and OAuth 2.0 fail
+while the cache is down, since codes kept in the cache only can then neither be
+issued nor redeemed, and while the lock store is down, since they can not be
+redeemed. The codes of the Verifiable Credential Issuance flows, kept in the
+database, need neither, but the checks which need a protocol cache (listed
+above) do, and so does a configuration which connects to the cache or the
+lock store when it is read (step 1).
 
 1. To run on the database alone: with traffic drained, clear
    `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol
-   cache adapter together on every node (the configuration refuses the list
-   without the adapter), then resume. The checks which need a protocol cache
-   (listed above) are not in force while there is none: a DPoP proof, a Wallet
-   Attestation PoP or a client assertion can be presented again until the
-   cache is back.
+   cache adapter, with its arguments, together on every node, and a lock store
+   client object which connects when the configuration is read (the
+   configuration refuses the list without the adapter, and a client which
+   connects when the configuration is read fails it while its backend is
+   down, as `RedisAdapter::createConnection()` does with the redis extension
+   or Relay unless `lazy` is set), then resume. The checks which need a
+   protocol cache (listed above) are not in force while there is none: a DPoP
+   proof, a Wallet Attestation PoP or a client assertion can be presented
+   again until the cache is back, attempts at a Transaction Code are not
+   limited, and neither are Status List requests. With `vci_haip` on,
+   credential issuance stops until the cache is back, since HAIP needs one
+   (see [What a HAIP configuration needs](#what-a-haip-configuration-needs)).
 2. To come back: with traffic drained again, configure the adapter with a
    never-used namespace on every node (and the list, if wanted), let one
    request through so that the namespace is started, then resume, with the
