@@ -823,12 +823,36 @@ used to expire with it, which left the leeway open to a replay. With an
 adapter which keeps nothing from one request to the next (`ArrayAdapter`,
 `NullAdapter`) the checks are not made at all, as without a cache, since they
 could not refuse a replay in a later request anyway.
-- With authorization codes kept in the protocol cache only
-(`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, from 6.6), the codes
-version 6 kept there are not redeemed by version 7, which binds each such code
-to its client's registration: their entries lack it, and they are refused as
-not found, without the replay cleanup. Upgrade with traffic drained, and expect
-the logins in progress to be cancelled.
+- With protocol artifacts kept in the protocol cache only
+(`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, from 6.6), upgrade as
+you would switch the option: with traffic drained, on every node, keeping the
+cache namespace (see
+[Switching it on or off, and changing lifetimes](3-oidc-configuration.md#switching-it-on-or-off-and-changing-lifetimes)).
+Version 7 binds each code and access token kept in the cache only to its
+client's registration, and the entries version 6 wrote lack that binding:
+their codes are refused as not found, without the replay cleanup, and their
+access tokens as not found too (at the UserInfo endpoint with HTTP 401,
+`invalid_token`). So the logins in progress are cancelled, and the clients
+holding such access tokens need new ones. From then on, a code or access token
+kept in the cache only is refused once its client is deleted, or deleted and
+created again under the same client ID, within the limits the
+[configuration guide](3-oidc-configuration.md#what-changes) describes: a
+client created again within the same second as the old one, and a cached copy
+of the deleted client, which can let them through for up to
+`ModuleConfig::OPTION_PROTOCOL_CLIENT_ENTITY_CACHE_DURATION` (10 minutes by
+default) after the copy was written. Nothing in the module deletes users: such
+a code or access token stays in the cache until it expires even if its user's
+row is deleted by hand. The
+[outage runbook](3-oidc-configuration.md#outage-runbook) has two cutovers, to
+the database alone and back, each with traffic drained.
+- Clients and their allowed origins, authorization codes, access and refresh
+tokens, and users are now looked up on the primary database (`database.dsn`),
+never on a secondary (`database.secondaries`), so that a lookup right after a
+write, or a revocation, finds it. With secondaries configured, these reads now
+add to the primary's load. A login's read of the user's row, which tells
+whether the user's claims have changed (from 6.6), goes to the primary too, so
+the case 6.6 describes, a secondary which has not caught up leaving a change
+in the row while the cache holds the earlier claims, no longer arises.
 - The UserInfo endpoint now refuses an access token as RFC 6750 section 3 has
 it (OpenID Connect Core 1.0 section 5.3.3). A token which is expired, revoked,
 malformed or otherwise not accepted is answered with `invalid_token` instead of
@@ -945,6 +969,52 @@ have been removed in favor of `simplesamlphp/openid`.
 favor of `nyholm/psr7` which is already required by SimpleSAMLphp.
 - The requirement on package `laminas/laminas-httphandlerrunner` has been
 removed (a remnant of older SimpleSAMLphp v1 SAPI emitter architecture)
+
+## Version 6.5 to 6.6
+
+New options, disabled by default:
+
+- `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`: protocol artifacts kept
+in the protocol cache only, without a database row. With
+`ProtocolArtifactEnum::AuthorizationCode` in it, authorization codes are no
+longer written to the database, which takes two database writes off every
+login. With `ProtocolArtifactEnum::AccessToken` as well, access tokens are not
+either, unless a refresh token is issued for them: one more write off every
+login without a refresh token. It requires a Memcached or Redis protocol cache
+and a lock store, and switching it on or off has to be coordinated across all
+nodes: read "Keeping authorization codes and access tokens in the cache only"
+in the configuration documentation. Set it only once every node runs this
+version.
+- `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE`: the lock store for
+the option above, given as a DSN or as a client object.
+
+New dependency: `symfony/lock`.
+
+Changes a client can see, with the new options off too:
+
+- A token request with an unexpired authorization code the OP does not know
+gets `invalid_grant`, HTTP 400. It ended on the SimpleSAMLphp error page, with
+HTTP 500.
+- A UserInfo request with an access token the OP does not know gets
+`access_denied`, HTTP 401, as a request with a revoked token does. It ended on
+the SimpleSAMLphp error page, with HTTP 500.
+
+A change in the database, with the new options off too: a login reads the
+user's row (table `oidc_user`), and writes nothing when both the row and the
+user's protocol cache entry hold the user's claims already, encoded as JSON
+and compared as strings (without a protocol cache, the row alone decides). In
+any other case, a row that can not be read included, it writes the row and
+the cache entry, as every login did before. So `updated_at`, the time the row
+was last written, no longer moves on a login with unchanged claims, and no
+longer tracks the last login; nothing else in the module records the last
+login. Such a login does not renew the user's cache entry either, so the entry
+is read again from the database when it expires. The row is read as other
+lookups are, so with database secondaries it may come from one that has not
+caught up yet: a login that brings back a user's earlier claims moments after
+another login stored a change can leave the changed claims in the row, and the
+earlier ones in the cache entry until it expires, if the protocol cache does
+not show the change either (there is no cache, the caches are local to each
+node, writing to it failed, or the entry was refilled from a secondary).
 
 ## Version 6.4 to 6.5
 

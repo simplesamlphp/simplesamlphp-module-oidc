@@ -79,7 +79,10 @@ OpenID Federation Request Objects in the same way (see
 
 ### Keeping authorization codes and access tokens in the cache only
 
-Each login with the authorization code flow writes its code to the database
+A login reads the user's row from the primary database, to tell whether the
+user's claims have changed, and writes it only then, on the user's first
+login, or when the protocol cache's copy of the user disagrees. But each login
+with the authorization code flow writes its code to the database
 twice, when the code is issued and when it is redeemed, and reads it in
 between (from the protocol cache, or on a miss from the primary database).
 With `ProtocolArtifactEnum::AuthorizationCode`
