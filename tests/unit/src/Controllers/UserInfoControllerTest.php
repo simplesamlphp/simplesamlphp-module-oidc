@@ -344,8 +344,13 @@ class UserInfoControllerTest extends TestCase
             ->method('findById')
             ->willReturn(null);
 
-        $this->expectException(UserNotFound::class);
-        $this->mock()->__invoke($this->serverRequestMock);
+        try {
+            $this->mock()->__invoke($this->serverRequestMock);
+            $this->fail('A token which was not found was answered.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('invalid_token', $exception->getErrorType());
+            $this->assertSame(401, $exception->getHttpStatusCode());
+        }
     }
 
 
@@ -608,9 +613,14 @@ class UserInfoControllerTest extends TestCase
      * scheme, through the real error responder and bridge.
      *
      * @param string[]|null $scopes Null for a token which carries no scopes claim.
+     * @param bool $isTokenFound Whether the repository's second lookup finds the token.
      */
-    protected function userInfoResponseFor(?array $scopes, ?FlowTypeEnum $flowType, string $scheme): Response
-    {
+    protected function userInfoResponseFor(
+        ?array $scopes,
+        ?FlowTypeEnum $flowType,
+        string $scheme,
+        bool $isTokenFound = true,
+    ): Response {
         $attributes = [
             'oauth_access_token_id' => 'tokenid',
             'oauth_scopes' => $scopes,
@@ -625,7 +635,8 @@ class UserInfoControllerTest extends TestCase
         $this->accessTokenEntityMock->method('getFlowTypeEnum')->willReturn($flowType);
         $this->accessTokenEntityMock->method('getUserIdentifier')->willReturn('userid');
         $this->accessTokenEntityMock->method('getRequestedClaims')->willReturn([]);
-        $this->accessTokenRepositoryMock->method('findById')->willReturn($this->accessTokenEntityMock);
+        $this->accessTokenRepositoryMock->method('findById')
+            ->willReturn($isTokenFound ? $this->accessTokenEntityMock : null);
         $this->userEntityMock->method('getClaims')->willReturn(['uid' => ['userid']]);
         $this->userRepositoryMock->method('getUserEntityByIdentifier')->willReturn($this->userEntityMock);
         $this->claimTranslatorExtractorMock->method('extract')
@@ -634,6 +645,52 @@ class UserInfoControllerTest extends TestCase
 
         return $this->userInfoControllerWithRealResponses()
             ->userInfo(Request::create('https://op.example.org/oidc/userinfo'));
+    }
+
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: bool}>
+     */
+    public static function tokenNoLongerValidProvider(): array
+    {
+        return [
+            'not found, under Bearer' => ['Bearer', 'Bearer error="invalid_token", DPoP algs="ES256"', false],
+            'not found, under DPoP' => ['DPoP', 'DPoP error="invalid_token", algs="ES256"', false],
+            'found revoked, under Bearer' => ['Bearer', 'Bearer error="invalid_token", DPoP algs="ES256"', true],
+            'found revoked, under DPoP' => ['DPoP', 'DPoP error="invalid_token", algs="ES256"', true],
+        ];
+    }
+
+
+    /**
+     * A token which the second lookup does not find (gone, or kept in the protocol cache only and no longer valid,
+     * its code replayed since the bearer check, for one), or finds revoked, is refused as the bearer check refuses
+     * it: 401 invalid_token, with the challenge of the scheme it was presented under, before the user is looked up.
+     */
+    #[DataProvider('tokenNoLongerValidProvider')]
+    public function testRefusesATokenNoLongerValidAtTheSecondLookup(
+        string $scheme,
+        string $challenge,
+        bool $isFoundRevoked,
+    ): void {
+        $this->accessTokenEntityMock->method('isRevoked')->willReturn($isFoundRevoked);
+        $this->userRepositoryMock->expects($this->never())->method('getUserEntityByIdentifier');
+
+        $response = $this->userInfoResponseFor(
+            ['openid', 'email'],
+            FlowTypeEnum::OidcAuthorizationCode,
+            $scheme,
+            isTokenFound: $isFoundRevoked,
+        );
+
+        $this->assertSame(401, $response->getStatusCode());
+        $this->assertSame($challenge, $response->headers->get('WWW-Authenticate'));
+        $this->assertSame('WWW-Authenticate', $response->headers->get('Access-Control-Expose-Headers'));
+
+        $body = json_decode((string)$response->getContent(), true, 512, JSON_THROW_ON_ERROR);
+
+        $this->assertIsArray($body);
+        $this->assertSame('invalid_token', $body['error']);
     }
 
 

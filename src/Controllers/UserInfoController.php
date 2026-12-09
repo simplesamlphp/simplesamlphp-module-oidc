@@ -67,9 +67,24 @@ class UserInfoController
         /** @var string[] $scopes */
         $scopes = $authorization->getAttribute('oauth_scopes') ?? [];
 
+        /** @psalm-suppress MixedAssignment */
+        $scheme = $authorization->getAttribute(BearerTokenValidator::ATTRIBUTE_ACCESS_TOKEN_SCHEME);
+        $scheme = AccessTokenTypesEnum::tryFrom(is_string($scheme) ? $scheme : '');
+
+        // Looked up again after the validator: a token which is gone, kept in the protocol cache only and no longer
+        // valid (its code replayed in the meantime, for one), or revoked since, is refused as the validator refuses
+        // it, under the scheme it was presented under.
         $accessToken = $this->accessTokenRepository->findById($tokenId);
-        if (!$accessToken instanceof AccessTokenEntity) {
-            throw new UserNotFound('Access token not found');
+        if (!$accessToken instanceof AccessTokenEntity || $accessToken->isRevoked()) {
+            throw OidcServerException::invalidToken(
+                'Access token not found, or no longer valid.',
+                null,
+                OidcServerException::buildResourceChallenges(
+                    $scheme,
+                    'invalid_token',
+                    $this->moduleConfig->getDpopSigningAlgorithms(),
+                ),
+            );
         }
 
         // The endpoint answers for an access token obtained by an OpenID Connect request (OpenID Connect Core 1.0
@@ -92,13 +107,10 @@ class UserInfoController
         }
 
         if ($refusal !== null) {
-            /** @psalm-suppress MixedAssignment */
-            $scheme = $authorization->getAttribute(BearerTokenValidator::ATTRIBUTE_ACCESS_TOKEN_SCHEME);
-
             throw OidcServerException::insufficientScope(
                 $refusal,
                 OidcServerException::buildResourceChallenges(
-                    AccessTokenTypesEnum::tryFrom(is_string($scheme) ? $scheme : ''),
+                    $scheme,
                     'insufficient_scope',
                     $this->moduleConfig->getDpopSigningAlgorithms(),
                 ),

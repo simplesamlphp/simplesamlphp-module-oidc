@@ -767,19 +767,23 @@ $config = [
      * (optional) Protocol artifacts kept in the protocol cache only, without
      * a database row. Empty by default: the database stores every artifact,
      * and the protocol cache (if set) sits in front of it. Authorization
-     * codes kept in the cache only get no database row.
+     * codes kept in the cache only get no database row. Access tokens kept in
+     * the cache only as well get none either, unless a refresh token is
+     * issued for them; AccessToken requires AuthorizationCode in the list.
      *
      * Requires the protocol cache adapter above to be MemcachedAdapter or
      * RedisAdapter, and a lock store (next option). The codes of every flow
      * are kept in the cache only, those of Verifiable Credential Issuance
-     * included. Read "Keeping authorization codes in the cache only" in the
-     * configuration documentation first: switching this on or off has to be
-     * coordinated across all nodes, and logins with the authorization code
-     * flow, and pre-authorized Credential Offers, stop while the cache is
-     * down.
+     * included; the access tokens of Verifiable Credential Issuance are
+     * stored in the database. Read "Keeping authorization codes and access
+     * tokens in the cache only" in the configuration documentation first:
+     * switching this on or off has to be coordinated across all nodes, and
+     * logins with the authorization code flow, and pre-authorized Credential
+     * Offers, stop while the cache is down.
      */
     ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AccessToken,
     ],
 
     /**

@@ -57,13 +57,21 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
 
     /**
      * {@inheritdoc}
+     *
+     * While access tokens are kept in the protocol cache only, the refresh token's access token is given its database
+     * row first (AccessTokenRepository::ensureStoredInDatabase()), and the refresh token is not cached.
+     *
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
      */
     public function persistNewRefreshToken(OAuth2RefreshTokenEntityInterface $refreshTokenEntity): void
     {
         if (!$refreshTokenEntity instanceof RefreshTokenEntity) {
             throw OAuthServerException::invalidRefreshToken();
         }
+
+        $this->accessTokenRepository->ensureStoredInDatabase($refreshTokenEntity->getAccessToken());
 
         $stmt = sprintf(
             "INSERT INTO %s (id, expires_at, access_token_id, is_revoked, auth_code_id) "
@@ -76,13 +84,16 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
             $this->preparePdoState($refreshTokenEntity->getState()),
         );
 
-        $this->protocolCache?->set(
-            $refreshTokenEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey($refreshTokenEntity->getIdentifier()),
-        );
+        // While access tokens are kept in the cache only, refresh tokens are not cached.
+        if (!$this->areAccessTokensCacheOnly()) {
+            $this->protocolCache?->set(
+                $refreshTokenEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey($refreshTokenEntity->getIdentifier()),
+            );
+        }
     }
 
 
@@ -96,13 +107,18 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * revoked copy (revokeAllByAuthCodeId()) must not be overwritten by a lookup which read the row before it was
      * revoked.
      *
+     * While access tokens are kept in the protocol cache only, refresh tokens are read from the database, and so is
+     * their access token (which always has a row): cached copies are no longer kept current, and nothing is deleted.
+     *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      * @throws \Exception
      */
     public function findById(string $tokenId): ?RefreshTokenEntityInterface
     {
+        $areAccessTokensCacheOnly = $this->areAccessTokensCacheOnly();
+
         /** @var ?array $data */
-        $data = $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
+        $data = $areAccessTokensCacheOnly ? null : $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
         $isCacheHit = is_array($data);
 
         if (!is_array($data)) {
@@ -121,13 +137,19 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
             $data = current($rows);
         }
 
-        $accessToken = $this->accessTokenRepository->findById((string)$data['access_token_id']);
+        $accessToken = $areAccessTokensCacheOnly ?
+        $this->accessTokenRepository->findByIdInDatabase((string)$data['access_token_id']) :
+        $this->accessTokenRepository->findById((string)$data['access_token_id']);
 
         if (!$accessToken instanceof AccessTokenEntity) {
             // The token's access token is gone (with its user or its client, whose deletion the database cascades),
             // and the refresh token's row went with it: what answered here is a copy of the row in the protocol
-            // cache, dropped with the access token.
-            $this->protocolCache?->delete($this->getCacheKey($tokenId));
+            // cache, dropped with the access token. While access tokens are kept in the cache only, no copy is read,
+            // and none is deleted.
+            if (!$areAccessTokensCacheOnly) {
+                $this->protocolCache?->delete($this->getCacheKey($tokenId));
+            }
+
             return null;
         }
 
@@ -135,7 +157,7 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
 
         $refreshTokenEntity = $this->refreshTokenEntityFactory->fromState($data);
 
-        if (!$isCacheHit && !$this->areAuthCodesCacheOnly()) {
+        if (!$isCacheHit && !$this->areAuthCodesCacheOnly() && !$areAccessTokensCacheOnly) {
             $this->protocolCache?->set(
                 $refreshTokenEntity->getState(),
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
@@ -175,12 +197,18 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * revoked once the UPDATE is done, so that a valid copy cached by an earlier lookup does not outlive the
      * revocation. A token which has already expired is dropped from the cache instead (its TTL is not positive),
      * and is refused for its expiry anyway. Without a protocol cache (none is configured by default), nothing is
-     * read.
+     * read. While access tokens are kept in the cache only, revokeAllByAuthCodeId() instead, which writes no copy:
+     * copies of rows are not trusted then.
      *
      * @throws \Exception
      */
     public function revokeByAuthCodeId(string $authCodeId): void
     {
+        if ($this->areAccessTokensCacheOnly()) {
+            $this->revokeAllByAuthCodeId($authCodeId);
+            return;
+        }
+
         $rows = [];
 
         if ($this->protocolCache !== null) {
@@ -213,7 +241,8 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
     /**
      * {@inheritdoc}
      *
-     * The revoked cached copies are kept for an upper bound of the refresh token lifetime, and the margin.
+     * The revoked cached copies are kept for an upper bound of the refresh token lifetime, and the margin; while
+     * access tokens are kept in the cache only, none is written.
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      * @throws \Exception
@@ -272,13 +301,16 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
             $this->preparePdoState($refreshTokenEntity->getState()),
         );
 
-        $this->protocolCache?->set(
-            $refreshTokenEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey($refreshTokenEntity->getIdentifier()),
-        );
+        // While access tokens are kept in the cache only, refresh tokens are not cached.
+        if (!$this->areAccessTokensCacheOnly()) {
+            $this->protocolCache?->set(
+                $refreshTokenEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey($refreshTokenEntity->getIdentifier()),
+            );
+        }
     }
 
 

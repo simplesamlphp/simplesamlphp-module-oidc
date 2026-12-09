@@ -479,7 +479,11 @@ class TokenIntrospectionController
 
         if (!$accessTokenEntity instanceof AccessTokenEntity) {
             $this->loggerService->warning(
-                sprintf('Access token %s has no record. Answering as if the token was not active.', $jti),
+                sprintf(
+                    'Access token %s was not found, or is no longer valid. Answering as if the token was not ' .
+                    'active.',
+                    $jti,
+                ),
             );
             return false;
         }

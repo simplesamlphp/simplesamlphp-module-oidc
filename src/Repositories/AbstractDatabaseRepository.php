@@ -105,6 +105,18 @@ abstract class AbstractDatabaseRepository
 
 
     /**
+     * Whether new access tokens are kept in the protocol cache only. Tokens with a database row (refresh tokens, and
+     * access tokens issued before the switch, stored in the database for their code's storage or their flow, or
+     * promoted for a refresh token) are then neither trusted from the cache nor written to it: their cached copies
+     * are no longer kept current.
+     */
+    protected function areAccessTokensCacheOnly(): bool
+    {
+        return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken);
+    }
+
+
+    /**
      * Whether a cached value is an entry kept in the protocol cache only.
      */
     protected function isCacheOnlyEntry(mixed $data): bool
@@ -172,7 +184,8 @@ abstract class AbstractDatabaseRepository
      * the rows a secondary may not have yet, and writes a revoked cached copy of each, read back (a failed read looks
      * like a miss), whether or not a copy was cached, so that no reader trusts an unrevoked copy. While codes are kept
      * in the cache only, a token read from the database is not cached again (findById()), so the revoked copy is not
-     * overwritten by a lookup which read the row before it was revoked.
+     * overwritten by a lookup which read the row before it was revoked. While access tokens are kept in the cache
+     * only, no reader trusts a copy of a row, and the UPDATE is all there is to do.
      *
      * @param int $cachedCopyTtl Seconds; an upper bound of the time the tokens are accepted for, since stored expiries
      * can not be trusted for a TTL.
@@ -198,7 +211,7 @@ abstract class AbstractDatabaseRepository
             );
         }
 
-        if ($this->protocolCache === null) {
+        if ($this->protocolCache === null || $this->areAccessTokensCacheOnly()) {
             return;
         }
 

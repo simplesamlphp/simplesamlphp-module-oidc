@@ -560,6 +560,25 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
 
 
     /**
+     * The code's part of the validity of an access token kept in the cache only, issued for the code with the given
+     * issuance nonce: the code's entry consumed by the request with that nonce, and its guard clean. Both keys are
+     * read raw, together; a key missing, from an eviction or a failed read, answers false.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function isConsumedWithIssuanceNonce(string $codeId, string $issuanceNonce): bool
+    {
+        if ($issuanceNonce === '') {
+            return false;
+        }
+
+        [$entry, $guard] = $this->readCacheOnlyState($codeId);
+
+        return $this->showsOwnConsumption($entry, $guard, $issuanceNonce);
+    }
+
+
+    /**
      * Removes expired auth codes.
      * @throws \Exception
      */

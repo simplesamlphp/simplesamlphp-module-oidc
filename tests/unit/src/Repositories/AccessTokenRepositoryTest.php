@@ -29,9 +29,11 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\Helpers\DateTime;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
+use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\OpenID\OAuth2;
 use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
@@ -139,7 +141,11 @@ class AccessTokenRepositoryTest extends TestCase
         ?ClientRepository $clientRepository = null,
         ?AccessTokenEntityFactory $accessTokenEntityFactory = null,
         ?Helpers $helpers = null,
+        ?AuthCodeRepository $authCodeRepository = null,
+        ?IssuanceContext $issuanceContext = null,
     ): AccessTokenRepository {
+        $authCodeRepository ??= $this->createStub(AuthCodeRepository::class);
+        $issuanceContext ??= new IssuanceContext();
         $moduleConfig ??= $this->moduleConfigMock;
         $database ??= $this->database;
         $protocolCache ??= $this->protocolCacheMock;
@@ -154,6 +160,8 @@ class AccessTokenRepositoryTest extends TestCase
             $clientRepository,
             $accessTokenEntityFactory,
             $helpers,
+            $authCodeRepository,
+            $issuanceContext,
         );
     }
 
@@ -438,6 +446,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         );
         $sut->persistNewAccessToken($this->accessTokenEntityMock);
 
@@ -459,6 +469,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         );
 
         $authCodeIdsByTokenId = [
@@ -509,6 +521,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         ))->revokeByAuthCodeId('read_nothing_auth_code_id');
 
         $this->assertTrue($this->isRevokedOnThePrimary('read_nothing_access_token_id'));
@@ -574,6 +588,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         );
         $sut->persistNewAccessToken($this->accessTokenEntityMock);
 
@@ -619,6 +635,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         );
 
         $this->assertTrue($sut->isAccessTokenRevoked($tokenId));
@@ -790,6 +808,8 @@ class AccessTokenRepositoryTest extends TestCase
             $this->clientRepositoryMock,
             $this->accessTokenEntityFactoryMock,
             $this->helpersMock,
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
         ))->revokeAllByAuthCodeId($authCodeId);
 
         $this->assertTrue($this->isRevokedOnThePrimary("$authCodeId-1"));
@@ -831,7 +851,11 @@ class AccessTokenRepositoryTest extends TestCase
     public function testFindByIdDoesNotWriteACacheHitBack(bool $areCodesCacheOnly): void
     {
         $moduleConfig = $this->createStub(ModuleConfig::class);
-        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturn($areCodesCacheOnly);
+        // Codes only: with access tokens kept in the cache only, a copy of a row is not trusted at all.
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool => $areCodesCacheOnly &&
+            $artifact === ProtocolArtifactEnum::AuthorizationCode,
+        );
         $protocolCache = $this->createMock(ProtocolCache::class);
         $protocolCache->method('get')->willReturn($this->accessTokenState);
         $protocolCache->expects($this->never())->method('set');
