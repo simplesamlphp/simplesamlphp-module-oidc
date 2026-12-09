@@ -84,11 +84,12 @@ twice, when the code is issued and when it is redeemed, and reads it in
 between (from the protocol cache, or on a miss from the primary database).
 With `ProtocolArtifactEnum::AuthorizationCode`
 in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`, new codes of the
-OpenID Connect and OAuth 2.0 flows are kept in the protocol cache only, and
-the database does none of that for them, apart from a lookup of a code the
-cache does not have (as for one issued before the switch). The option is off
-by default. The codes of the Verifiable Credential Issuance flows keep their
-database rows (see [What changes](#what-changes)).
+OpenID Connect and OAuth 2.0 flows, and new pre-authorized codes of
+Verifiable Credential Issuance, are kept in the protocol cache only, and the
+database does none of that for them, apart from a lookup of a code the cache
+does not have (as for one issued before the switch). The option is off by
+default. The codes of the Verifiable Credential Issuance authorization code
+flow keep their database rows (see [What changes](#what-changes)).
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -208,7 +209,8 @@ claim can be claimed again once that claim expires.
   again, so that a lookup can not overwrite a revoked copy.
 - When the cache evicts a code's entries before they expire (Memcached does
   when full, Redis does under an eviction policy), the code can no longer be
-  redeemed, and the user has to log in again. With `-M` or `noeviction` on the
+  redeemed, and the user has to log in again (for a pre-authorized code, the
+  Credential Offer has to be made again). With `-M` or `noeviction` on the
   cache, writes fail instead, and logins answer `server_error`.
 - Every write of a code's cache entries is read back. A login or redemption
   which can not confirm its writes issues no credentials (`server_error`), and
@@ -218,7 +220,8 @@ claim can be claimed again once that claim expires.
   down (see the runbook below); there is no automatic fallback to the
   database.
 - Flushing the cache, or restarting it without keeping its data, cancels the
-  logins in progress.
+  logins in progress and the pre-authorized Credential Offers not yet
+  redeemed.
 - A code is refused once its client is deleted, or deleted and created again
   under the same client ID, unless the new client was created within the same
   second as the old one. A code kept in the cache only has no row for the
@@ -235,13 +238,19 @@ claim can be claimed again once that claim expires.
   there until it expires even if its user's row is deleted by hand.
 - Codes issued before the switch, with a database row, keep working; their
   redemption is recorded in the database only.
-- The codes of the Verifiable Credential Issuance flows keep their database
-  rows: those of the authorization code flow, whether a Credential Offer or
-  the wallet started it, and pre-authorized codes. They are read from the
-  primary database and redeemed there; no new copy of them is cached, and a
-  copy cached before the switch is not used. A pre-authorized code presented
-  again is refused, and revokes nothing, as with the option empty. A code of
-  the authorization code flow which carries a Credential Offer's issuer state
+- Pre-authorized codes of Verifiable Credential Issuance are kept in the
+  cache only too, so a pre-authorized Credential Offer can not be made while
+  the cache is down, nor redeemed while the cache or the lock store is down.
+  Such a code is redeemed only while it is unused and unexpired, both checked
+  before its claim, and the evidence of its use is kept at least until the
+  access token issued for it expires. A pre-authorized code presented again is
+  refused, and revokes nothing, as with the option empty. Pre-authorized codes
+  issued before the switch keep their database rows and are redeemed there.
+- The codes of the Verifiable Credential Issuance authorization code flow,
+  whether a Credential Offer or the wallet started it, keep their database
+  rows. They are read from the primary database and redeemed there; no new
+  copy of them is cached, and a copy cached before the switch is not used. A
+  code which carries a Credential Offer's issuer state
   spends the state when it is redeemed. If the offer can no longer be redeemed,
   the code's tokens are revoked as for a replay (above). If the redemption
   fails after it spent the state, the state is given back only once the
@@ -264,7 +273,8 @@ argument for the adapter), or a backend-wide flush you verify independently:
 copies cached before are stale. A fresh namespace forgets everything else the
 module keeps in the protocol cache, too:
 
-- the codes kept in the cache only, so the logins in progress are cancelled;
+- the codes kept in the cache only, so the logins in progress are cancelled,
+  and so are the pre-authorized Credential Offers not yet redeemed;
 - the DPoP proofs, Wallet Attestation PoPs and client assertions already used,
   whose replay checks start over. Keep the traffic which presents them paused
   until those seen before the switch can no longer be accepted: DPoP proofs and
@@ -294,13 +304,14 @@ expired under the new one.
 
 #### Outage runbook
 
-Logins with the authorization code flow of OpenID Connect and OAuth 2.0 fail
-while the cache is down, since codes kept in the cache only can then neither be
-issued nor redeemed, and while the lock store is down, since they can not be
-redeemed. The codes of the Verifiable Credential Issuance flows, kept in the
-database, need neither, but the checks which need a protocol cache (listed
-above) do, and so does a configuration which connects to the cache or the
-lock store when it is read (step 1).
+Logins with the authorization code flow of OpenID Connect and OAuth 2.0, and
+pre-authorized Credential Offers, fail while the cache is down, since codes
+kept in the cache only can then neither be issued nor redeemed, and while the
+lock store is down, since they can not be redeemed. The codes of the
+Verifiable Credential Issuance authorization code flow, kept in the database,
+need neither, but the checks which need a protocol cache (listed above) do,
+and so does a configuration which connects to the cache or the lock store when
+it is read (step 1).
 
 1. To run on the database alone: with traffic drained, clear
    `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol

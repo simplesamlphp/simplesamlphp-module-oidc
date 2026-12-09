@@ -64,6 +64,8 @@ trait IssueAccessTokenTrait
      * issuer state it is redeemed with; null for a token of no offer.
      * @param bool $persist False for a token which never leaves the server, which is then not stored: the implicit
      * grant's plain `id_token` response builds one only for the ID Token to be built from (IdTokenBuilder::buildFor()).
+     * @param \DateTimeImmutable|null $expiresAt The token's expiry, for a caller which settled it before (the
+     * pre-authorized code grant keeps its code's evidence until it); otherwise the TTL is counted from now.
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      * @throws \League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException
      */
@@ -85,6 +87,7 @@ trait IssueAccessTokenTrait
         ?array $offerClaims = null,
         ?string $offerId = null,
         bool $persist = true,
+        ?DateTimeImmutable $expiresAt = null,
     ): AccessTokenEntity {
         $maxGenerationAttempts = self::MAX_RANDOM_TOKEN_GENERATION_ATTEMPTS;
 
@@ -127,7 +130,7 @@ trait IssueAccessTokenTrait
                     $this->generateUniqueIdentifier(),
                     $client,
                     $scopes,
-                    (new DateTimeImmutable())->add($accessTokenTTL),
+                    $expiresAt ?? (new DateTimeImmutable())->add($accessTokenTTL),
                     $userIdentifier,
                     $authCodeId,
                     $requestedClaims,

@@ -115,8 +115,9 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
     /**
      * {@inheritdoc}
      *
-     * While codes are kept in the cache only, the codes of the Verifiable Credential Issuance flows still get a
-     * database row, and no cached copy, which no lookup would trust.
+     * While codes are kept in the cache only, the codes of the Verifiable Credential Issuance authorization code
+     * flow still get a database row, and no cached copy, which no lookup would trust. Pre-authorized codes are kept
+     * in the cache only, as the codes of the OpenID Connect and OAuth 2.0 flows are.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -131,7 +132,7 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
 
         $isCacheOnly = $this->isCacheOnly();
 
-        if ($isCacheOnly && $authCodeEntity->getFlowTypeEnum()?->isVciFlow() !== true) {
+        if ($isCacheOnly && $authCodeEntity->getFlowTypeEnum() !== FlowTypeEnum::VciAuthorizationCode) {
             $this->persistCacheOnly($authCodeEntity);
             return;
         }
@@ -416,17 +417,28 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
 
 
     /**
-     * Atomically consume a VCI pre-authorized code.
+     * Atomically consume a VCI pre-authorized code: true for the request which consumed it, false for a code which is
+     * not known, of another flow, expired, or consumed already.
      *
-     * The database is the source of truth for this replay guard. A conditional
-     * update ensures that only one request can change an unrevoked code to the
-     * revoked state, even when concurrent requests read the same cached entity.
-     * With codes in the database (the default), the cached copy is dropped
-     * either way; while codes are kept in the cache only, no lookup trusts such
-     * a copy, and the cache is not written.
+     * For a code with a database row, the database is the source of truth for this replay guard. A conditional
+     * update ensures that only one request can change an unrevoked code to the revoked state, even when concurrent
+     * requests read the same cached entity. With codes in the database (the default), the cached copy is dropped
+     * either way; while codes are kept in the cache only, no lookup trusts such a copy, and the cache is not written.
+     * A code kept in the cache only is consumed through the consumption gate (consumePreAuthorizedCacheOnly()).
+     *
+     * @param int|null $accessTokenExpiresAt The expiry of the access token to be issued for the code, as a Unix
+     * timestamp: the consumed entry of a code kept in the cache only is kept until it, or until the code expires if
+     * that is later.
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException server_error, for a code kept in the cache only
+     * whose state could not be read or written, or whose claim failed.
+     * @throws \Exception
      */
-    public function consumePreAuthorizedCode(string $codeId): bool
+    public function consumePreAuthorizedCode(string $codeId, ?int $accessTokenExpiresAt = null): bool
     {
+        if ($this->isCacheOnly() && $this->resolveCacheOnlyResidency($codeId) === true) {
+            return $this->consumePreAuthorizedCacheOnly($codeId, $accessTokenExpiresAt);
+        }
+
         $stmt = "UPDATE {$this->getTableName()} SET is_revoked = :revoked " .
         "WHERE id = :id AND is_revoked = :not_revoked AND flow_type = :flow_type AND expires_at >= :now";
 
@@ -585,13 +597,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
      */
     protected function consumeCacheOnly(string $codeId, int $deadline): bool
     {
-        $protocolCache = $this->requireProtocolCache();
         $consumptionGate = $this->requireConsumptionGate();
-        $issuanceNonce = $this->issuanceContext->getNonce();
-
-        if ($issuanceNonce === null || $issuanceNonce === '') {
-            throw OidcServerException::serverError('No issuance nonce for consuming the authorization code.');
-        }
+        $issuanceNonce = $this->requireIssuanceNonce();
 
         if (time() > $deadline) {
             [$entry, $guard] = $this->readCacheOnlyState($codeId);
@@ -627,13 +634,125 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw OAuthServerException::invalidGrant('Authorization code has expired');
         }
 
+        return $this->publishConsumption($codeId, $entry, $issuanceNonce, $this->ttlOutlivingAccessTokens($deadline));
+    }
+
+
+    /**
+     * Consumes a pre-authorized code kept in the cache only, through the steps of consumeCacheOnly(), with the
+     * conditions of a pre-authorized code's database update: its entry has to be issued, with a clean guard, of the
+     * pre-authorized flow, and not expired, both before the claim, so that this path never claims a code it would
+     * refuse (a claim is never released), and after it. Anything else answers false, as the database update does:
+     * a replay of a pre-authorized code revokes nothing. Only a cache or lock store fault is server_error. The
+     * consumed entry is kept until the code or the access token issued for it expires, whichever is later, and the
+     * margin past it.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    protected function consumePreAuthorizedCacheOnly(string $codeId, ?int $accessTokenExpiresAt): bool
+    {
+        $consumptionGate = $this->requireConsumptionGate();
+        $issuanceNonce = $this->requireIssuanceNonce();
+
+        [$entry, $guard] = $this->readCacheOnlyState($codeId);
+        $deadline = $this->redeemablePreAuthorizedDeadline($entry, $guard);
+
+        if ($deadline === null) {
+            return false;
+        }
+
+        if (!$consumptionGate->claim($codeId, $deadline)) {
+            return false;
+        }
+
+        [$entry, $guard] = $this->readCacheOnlyState($codeId);
+
+        if ($this->showsUse($entry, $guard)) {
+            return false;
+        }
+
+        if (
+            $entry === null ||
+            ($entry[self::KEY_CACHE_ONLY_STATUS] ?? null) !== self::STATUS_ISSUED ||
+            $guard !== self::GUARD_CLEAN
+        ) {
+            throw OidcServerException::serverError(
+                'The pre-authorized code\'s cache entries were lost after it was claimed.',
+            );
+        }
+
+        // The code may have expired during the claim, which then spends it.
+        if ($this->redeemablePreAuthorizedDeadline($entry, $guard) === null) {
+            return false;
+        }
+
+        return $this->publishConsumption(
+            $codeId,
+            $entry,
+            $issuanceNonce,
+            max($deadline, $accessTokenExpiresAt ?? $deadline) - time() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+        );
+    }
+
+
+    /**
+     * The expiry of a pre-authorized code kept in the cache only which can be redeemed: its entry issued, its guard
+     * clean, its flow the pre-authorized one, and its expiry, which the entry holds, not passed. Null for any other.
+     */
+    protected function redeemablePreAuthorizedDeadline(?array $entry, ?string $guard): ?int
+    {
+        if (
+            $entry === null ||
+            ($entry[self::KEY_CACHE_ONLY_STATUS] ?? null) !== self::STATUS_ISSUED ||
+            $guard !== self::GUARD_CLEAN ||
+            ($entry['flow_type'] ?? null) !== FlowTypeEnum::VciPreAuthorizedCode->value
+        ) {
+            return null;
+        }
+
+        $deadline = $this->deadlineOf($entry);
+
+        return $deadline !== null && time() <= $deadline ? $deadline : null;
+    }
+
+
+    /**
+     * The issuance nonce of the token request which consumes a code kept in the cache only.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function requireIssuanceNonce(): string
+    {
+        $issuanceNonce = $this->issuanceContext->getNonce();
+
+        if ($issuanceNonce === null || $issuanceNonce === '') {
+            throw OidcServerException::serverError('No issuance nonce for consuming the authorization code.');
+        }
+
+        return $issuanceNonce;
+    }
+
+
+    /**
+     * Steps 4 and 5 of consumeCacheOnly(), for a code this request claimed and found issued, with a clean guard:
+     * the consumed entry written with this request's issuance nonce, for the TTL given, and both keys read again.
+     * True once this request's consumption is confirmed; false for a use by another request, or a replay recorded
+     * meanwhile.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    protected function publishConsumption(string $codeId, array $entry, string $issuanceNonce, int $ttl): bool
+    {
         $consumedEntry = $this->consumedEntryFrom($entry);
         $consumedEntry[self::KEY_CACHE_ONLY_ISSUANCE_NONCE] = $issuanceNonce;
 
         try {
-            $protocolCache->setChecked(
+            $this->requireProtocolCache()->setChecked(
                 $consumedEntry,
-                $this->ttlOutlivingAccessTokens($deadline),
+                $ttl,
                 ...$this->getEntryCacheKeyElements($codeId),
             );
         } catch (OidcServerException $exception) {

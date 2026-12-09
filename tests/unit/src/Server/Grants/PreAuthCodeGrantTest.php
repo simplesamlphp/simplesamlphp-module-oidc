@@ -289,6 +289,188 @@ class PreAuthCodeGrantTest extends TestCase
     }
 
 
+    /**
+     * @return array<string,array{bool}>
+     */
+    public static function consumptionOutcomeProvider(): array
+    {
+        return [
+            'consumed' => [true],
+            'refused' => [false],
+        ];
+    }
+
+
+    /**
+     * The redemption draws an issuance nonce before the consumption, which records it for a code kept in the cache
+     * only, and ends it afterwards, whether the code was consumed or refused.
+     */
+    #[DataProvider('consumptionOutcomeProvider')]
+    public function testConsumesWithinAnIssuanceNonceWhichEndsWithTheRequest(bool $isConsumed): void
+    {
+        $this->configureRequestParameters(null);
+        $this->withNoAuthorizationDetails();
+        $issuanceContext = new IssuanceContext();
+        $noncesAtConsumption = [];
+
+        $this->authCodeRepositoryMock->method('findById')->willReturn($this->preAuthorizedCode());
+        $this->authCodeRepositoryMock->expects($this->once())
+            ->method('consumePreAuthorizedCode')
+            ->willReturnCallback(function () use ($issuanceContext, &$noncesAtConsumption, $isConsumed): bool {
+                $noncesAtConsumption[] = $issuanceContext->getNonce();
+
+                return $isConsumed;
+            });
+        $this->accessTokenEntityFactoryMock->method('fromData')
+            ->willReturn($this->createMock(AccessTokenEntity::class));
+
+        try {
+            $this->sut(issuanceContext: $issuanceContext)->respondToAccessTokenRequest(
+                $this->requestMock,
+                $this->createMock(ResponseTypeInterface::class),
+                new DateInterval('PT5M'),
+            );
+            $this->assertTrue($isConsumed, 'A code which was not consumed bought a token.');
+        } catch (OAuthServerException $exception) {
+            $this->assertFalse($isConsumed, 'A consumed code was refused.');
+            $this->assertSame('invalid_grant', $exception->getErrorType());
+        }
+
+        $this->assertCount(1, $noncesAtConsumption);
+        $this->assertIsString($noncesAtConsumption[0]);
+        $this->assertNotSame('', $noncesAtConsumption[0]);
+        $this->assertNull($issuanceContext->getNonce());
+    }
+
+
+    /**
+     * The token's expiry is settled once, before the consumption, which is given it (a code kept in the cache only
+     * keeps the evidence of its use until then), and the token is issued with the same moment.
+     */
+    public function testIssuesTheTokenWithTheExpiryTheConsumptionWasGiven(): void
+    {
+        $this->configureRequestParameters(null);
+        $this->withNoAuthorizationDetails();
+        $consumedUntil = [];
+        $issuedUntil = [];
+
+        $this->authCodeRepositoryMock->method('findById')->willReturn($this->preAuthorizedCode());
+        $this->authCodeRepositoryMock->expects($this->once())
+            ->method('consumePreAuthorizedCode')
+            ->willReturnCallback(function (string $codeId, ?int $accessTokenExpiresAt) use (&$consumedUntil): bool {
+                $consumedUntil[] = $accessTokenExpiresAt;
+                // Past a second's boundary, so that an expiry counted again at issuance would differ.
+                usleep(1_100_000);
+
+                return true;
+            });
+        $this->accessTokenEntityFactoryMock->expects($this->once())
+            ->method('fromData')
+            ->willReturnCallback(function (mixed ...$arguments) use (&$issuedUntil): AccessTokenEntity {
+                $issuedUntil[] = $arguments[3];
+
+                return $this->createMock(AccessTokenEntity::class);
+            });
+
+        $before = time();
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestMock,
+            $this->createMock(ResponseTypeInterface::class),
+            new DateInterval('PT5M'),
+        );
+
+        $this->assertCount(1, $issuedUntil);
+        $this->assertInstanceOf(DateTimeImmutable::class, $issuedUntil[0]);
+        $this->assertSame([$issuedUntil[0]->getTimestamp()], $consumedUntil);
+        // Five minutes, the lifetime of a token for credential issuance here.
+        $this->assertGreaterThanOrEqual($before + 300, $issuedUntil[0]->getTimestamp());
+        $this->assertLessThanOrEqual(time() + 300, $issuedUntil[0]->getTimestamp());
+    }
+
+
+    /**
+     * For a code kept in the protocol cache only, the start check reads the evidence of its use, not the entity's
+     * state: a use or a replay found, or partial evidence (refused by the repository), refuses it before any
+     * Transaction Code attempt or consumption.
+     *
+     * @return array<string,array{?bool}>
+     */
+    public static function evidenceOfAMarkedCodeProvider(): array
+    {
+        return [
+            'a use found' => [true],
+            'partial evidence' => [null],
+        ];
+    }
+
+
+    #[DataProvider('evidenceOfAMarkedCodeProvider')]
+    public function testRefusesACodeKeptInTheCacheOnlyByItsEvidence(?bool $isUsed): void
+    {
+        $this->configureRequestParameters(self::TRANSACTION_CODE);
+        // The entity, hydrated from an issued entry, is not revoked: only the evidence tells.
+        $this->authCodeRepositoryMock->method('findById')->willReturn($this->preAuthorizedCode(self::TRANSACTION_CODE));
+        $this->authCodeRepositoryMock->method('isKeptInCacheOnly')->with(self::PRE_AUTHORIZED_CODE)->willReturn(true);
+        $this->authCodeRepositoryMock->expects($this->once())
+            ->method('isAuthCodeRevoked')
+            ->with(self::PRE_AUTHORIZED_CODE)
+            ->willReturnCallback(
+                fn(): bool => $isUsed ?? throw OAuthServerException::invalidGrant('Authorization code is not valid'),
+            );
+        $this->txCodeAttemptLimiterMock = $this->createMock(TxCodeAttemptLimiter::class);
+        $this->txCodeAttemptLimiterMock->expects($this->never())->method('admitAttempt');
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumePreAuthorizedCode');
+
+        try {
+            $this->sut()->respondToAccessTokenRequest(
+                $this->requestMock,
+                $this->createMock(ResponseTypeInterface::class),
+                new DateInterval('PT5M'),
+            );
+            $this->fail('The token request was answered.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame('invalid_grant', $exception->getErrorType());
+            $this->assertSame(
+                $isUsed === true ? 'Pre-authorized code is revoked.' : 'Authorization code is not valid',
+                $exception->getHint(),
+            );
+        }
+    }
+
+
+    /**
+     * A code kept in the cache only whose evidence shows it unused goes on to its Transaction Code and its
+     * consumption; the entity's own state is not read for it.
+     */
+    public function testGoesOnWithACodeKeptInTheCacheOnlyWhoseEvidenceShowsItUnused(): void
+    {
+        $this->configureRequestParameters(null);
+        $this->withNoAuthorizationDetails();
+        // A revoked entity: were its state read, the code would be refused.
+        $this->authCodeRepositoryMock->method('findById')->willReturn($this->preAuthorizedCode(isRevoked: true));
+        $this->authCodeRepositoryMock->method('isKeptInCacheOnly')->willReturn(true);
+        $this->authCodeRepositoryMock->expects($this->once())->method('isAuthCodeRevoked')->willReturn(false);
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumePreAuthorizedCode')->willReturn(false);
+
+        $this->assertTokenRequestRefused('invalid_grant', self::INVALID_CODE_HINT);
+    }
+
+
+    /**
+     * A code with a database row is judged by its stored state, without asking for evidence in the cache.
+     */
+    public function testRefusesARevokedCodeWithARowByItsState(): void
+    {
+        $this->configureRequestParameters(null);
+        $this->authCodeRepositoryMock->method('findById')->willReturn($this->preAuthorizedCode(isRevoked: true));
+        $this->authCodeRepositoryMock->method('isKeptInCacheOnly')->willReturn(false);
+        $this->authCodeRepositoryMock->expects($this->never())->method('isAuthCodeRevoked');
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumePreAuthorizedCode');
+
+        $this->assertTokenRequestRefused('invalid_grant', 'Pre-authorized code is revoked.');
+    }
+
+
     public function testRejectsReplayBeforeIssuingAnotherAccessToken(): void
     {
         $this->configureRequestParameters(null);
@@ -502,7 +684,8 @@ class PreAuthCodeGrantTest extends TestCase
     /**
      * Fail closed: the code is consumed before the token is persisted, and when persistence then fails the
      * grant lets the failure through and makes no attempt to give the code back, so a retry meets a consumed
-     * code (the replay test above). The repository sees the lookup and the consumption and nothing else.
+     * code (the replay test above). The repository sees the lookup, the start check's question whether the code
+     * is kept in the cache only, and the consumption, and nothing else.
      */
     public function testTokenPersistenceFailureLeavesPreAuthorizedCodeConsumed(): void
     {
@@ -519,7 +702,7 @@ class PreAuthCodeGrantTest extends TestCase
             ->with(self::PRE_AUTHORIZED_CODE)
             ->willReturn(true);
         $this->authCodeRepositoryMock->expects($this->never())
-            ->method($this->logicalNot($this->logicalOr('findById', 'consumePreAuthorizedCode')));
+            ->method($this->logicalNot($this->logicalOr('findById', 'isKeptInCacheOnly', 'consumePreAuthorizedCode')));
         $this->accessTokenEntityFactoryMock->expects($this->once())
             ->method('fromData')
             ->willReturn($accessToken);
@@ -1796,8 +1979,10 @@ class PreAuthCodeGrantTest extends TestCase
     }
 
 
-    private function sut(?OAuth2AuthCodeRepositoryInterface $authCodeRepository = null): PreAuthCodeGrant
-    {
+    private function sut(
+        ?OAuth2AuthCodeRepositoryInterface $authCodeRepository = null,
+        ?IssuanceContext $issuanceContext = null,
+    ): PreAuthCodeGrant {
         $grant = new PreAuthCodeGrant(
             $authCodeRepository ?? $this->authCodeRepositoryMock,
             $this->accessTokenRepositoryMock,
@@ -1817,7 +2002,7 @@ class PreAuthCodeGrantTest extends TestCase
             $this->createStub(IssuerStateRepository::class),
             $this->createStub(ResponseModeResolver::class),
             $this->credentialOfferRepositoryMock,
-            new IssuanceContext(),
+            $issuanceContext ?? new IssuanceContext(),
             $this->txCodeAttemptLimiterMock,
         );
         $grant->setScopeRepository(

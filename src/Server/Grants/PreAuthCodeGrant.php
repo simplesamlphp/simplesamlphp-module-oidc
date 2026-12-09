@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Module\oidc\Server\Grants;
 
 use DateInterval;
+use DateTimeImmutable;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use League\OAuth2\Server\Entities\ScopeEntityInterface;
 use League\OAuth2\Server\Repositories\AuthCodeRepositoryInterface as OAuth2AuthCodeRepositoryInterface;
@@ -205,6 +206,29 @@ class PreAuthCodeGrant extends AuthCodeGrant
     ): ResponseTypeInterface {
         $this->loggerService->debug('PreAuthCodeGrant::respondToAccessTokenRequest');
 
+        // A fresh issuance nonce for each redemption, which a code kept in the cache only records when this request
+        // consumes it. The parent's respondToAccessTokenRequest(), which draws one for the authorization code grant,
+        // is not called.
+        $this->issuanceContext->begin();
+
+        try {
+            return $this->respondToPreAuthorizedCodeRequest($request, $responseType, $accessTokenTTL);
+        } finally {
+            $this->issuanceContext->end();
+        }
+    }
+
+
+    /**
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \JsonException
+     * @throws \Throwable
+     */
+    protected function respondToPreAuthorizedCodeRequest(
+        ServerRequestInterface $request,
+        ResponseTypeInterface $responseType,
+        DateInterval $accessTokenTTL,
+    ): ResponseTypeInterface {
         // With vci_require_dpop, no pre-authorized code is redeemed without a DPoP proof. Settled first, before the
         // code is looked up, so that a request which fails it spends no Transaction Code attempt.
         $verifiedDpopProof = $this->getVerifiedDpopProof($request);
@@ -377,11 +401,19 @@ class PreAuthCodeGrant extends AuthCodeGrant
         // credential issuance does; settled before the code is consumed, so that a failure here spends nothing.
         $dpopJkt = $verifiedDpopProof?->getJwkThumbprint();
         $accessTokenTTL = $this->accessTokenTtlFor($accessTokenTTL, FlowTypeEnum::VciPreAuthorizedCode, $dpopJkt);
+        // The token's expiry, settled once: a code kept in the cache only keeps the evidence of its use until then,
+        // and the token is issued with the same moment.
+        $accessTokenExpiresAt = (new DateTimeImmutable())->add($accessTokenTTL);
 
-        // Consume immediately before token issuance. The conditional database update is the
-        // authoritative replay guard, so only one concurrent request can proceed. If token
-        // persistence subsequently fails, the code remains consumed (fail closed).
-        if (!$this->authCodeRepository->consumePreAuthorizedCode($preAuthorizedCodeId)) {
+        // Consume immediately before token issuance. The conditional database update, or for a code kept in the
+        // cache only the consumption gate, is the authoritative replay guard, so only one concurrent request can
+        // proceed. If token persistence subsequently fails, the code remains consumed (fail closed).
+        if (
+            !$this->authCodeRepository->consumePreAuthorizedCode(
+                $preAuthorizedCodeId,
+                $accessTokenExpiresAt->getTimestamp(),
+            )
+        ) {
             $this->loggerService->notice(
                 'Token request rejected: pre-authorized code was already consumed or is no longer valid.',
             );
@@ -413,6 +445,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
             dpopJkt: $dpopJkt,
             offerClaims: $offerClaims,
             offerId: $offerId,
+            expiresAt: $accessTokenExpiresAt,
         );
 
         // The offer's record is kept at least until the token expires. Should that fail, or the offer have been
@@ -541,12 +574,36 @@ class PreAuthCodeGrant extends AuthCodeGrant
             throw OidcServerException::invalidGrant('Pre-authorized code is expired.');
         }
 
-        if ($storedAuthCodeEntity->isRevoked()) {
+        if ($this->isPreAuthorizedCodeUsed($storedAuthCodeEntity)) {
             $this->loggerService->error('Pre-authorized code is revoked.');
             throw OidcServerException::invalidGrant('Pre-authorized code is revoked.');
         }
 
         $this->loggerService->debug('PreAuthCodeGrant::validateAuthorizationCode passed.');
+    }
+
+
+    /**
+     * Whether the code was used. For a code kept in the protocol cache only, from the evidence of its use, its entry
+     * and its guard: anything but an issued entry and a clean guard refuses the code (partial evidence with
+     * invalid_grant), with no cleanup, as a pre-authorized code's replay revokes nothing. For a code with a database
+     * row, from its stored state.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \Exception
+     */
+    protected function isPreAuthorizedCodeUsed(AuthCodeEntity $storedAuthCodeEntity): bool
+    {
+        $codeId = $storedAuthCodeEntity->getIdentifier();
+
+        if (
+            $this->authCodeRepository instanceof AuthCodeRepository &&
+            $this->authCodeRepository->isKeptInCacheOnly($codeId)
+        ) {
+            return $this->authCodeRepository->isAuthCodeRevoked($codeId);
+        }
+
+        return $storedAuthCodeEntity->isRevoked();
     }
 
 

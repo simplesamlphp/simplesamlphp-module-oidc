@@ -367,6 +367,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         return [
             'OpenID Connect authorization code flow' => [FlowTypeEnum::OidcAuthorizationCode],
             'OAuth 2.0 authorization code flow' => [FlowTypeEnum::OAuth2AuthorizationCode],
+            'VCI pre-authorized code' => [FlowTypeEnum::VciPreAuthorizedCode],
             'no flow recorded' => [null],
         ];
     }
@@ -492,24 +493,12 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * @return array<string,array{\SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum}>
+     * A code of the Verifiable Credential Issuance authorization code flow keeps its row, and no copy of it is
+     * cached, which no lookup would trust while codes are kept in the cache only.
      */
-    public static function vciFlowTypeProvider(): array
+    public function testCacheOnlyPersistKeepsARowAndCachesNoCopyOfACodeOfTheVciAuthorizationCodeFlow(): void
     {
-        return [
-            'VCI authorization code' => [FlowTypeEnum::VciAuthorizationCode],
-            'VCI pre-authorized code' => [FlowTypeEnum::VciPreAuthorizedCode],
-        ];
-    }
-
-
-    /**
-     * A code of a Verifiable Credential Issuance flow keeps its row, and no copy of it is cached, which no lookup
-     * would trust while codes are kept in the cache only.
-     */
-    #[DataProvider('vciFlowTypeProvider')]
-    public function testCacheOnlyPersistKeepsARowAndCachesNoCopyOfACodeOfAVciFlow(FlowTypeEnum $flowTypeEnum): void
-    {
+        $flowTypeEnum = FlowTypeEnum::VciAuthorizationCode;
         $helpers = new Helpers();
         $authCode = (new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()))->fromData(
             bin2hex(random_bytes(20)),
@@ -535,14 +524,13 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * Both flows of Verifiable Credential Issuance redeem their codes from the database while codes are kept in the
-     * cache only: the lookup reads the row, the consumption is the conditional update, a second one loses, and the
-     * cache is never written, nor a claim taken through the gate.
+     * The Verifiable Credential Issuance authorization code flow redeems its codes from the database while codes are
+     * kept in the cache only: the lookup reads the row, the consumption is the conditional update, a second one
+     * loses, and the cache is never written, nor a claim taken through the gate.
      */
-    #[DataProvider('vciFlowTypeProvider')]
-    public function testCacheOnlyScopeRedeemsACodeOfAVciFlowFromItsRowWithoutWritingTheCache(
-        FlowTypeEnum $flowTypeEnum,
-    ): void {
+    public function testCacheOnlyScopeRedeemsACodeOfTheVciAuthorizationCodeFlowFromItsRowWithoutWritingTheCache(): void
+    {
+        $flowTypeEnum = FlowTypeEnum::VciAuthorizationCode;
         $authCode = $this->newAuthCode(flowType: $flowTypeEnum);
         $codeId = $authCode->getIdentifier();
         $this->sut()->persistNewAuthCode($authCode);
@@ -554,9 +542,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         $this->assertSame($flowTypeEnum, $found->getFlowTypeEnum());
         $this->assertFalse($found->isRevoked());
 
-        $consume = $flowTypeEnum === FlowTypeEnum::VciPreAuthorizedCode ?
-        fn(AuthCodeRepository $repository): bool => $repository->consumePreAuthorizedCode($codeId) :
-        fn(AuthCodeRepository $repository): bool => $repository->consumeAuthCode($codeId, time() + 600);
+        $consume = fn(AuthCodeRepository $repository): bool => $repository->consumeAuthCode($codeId, time() + 600);
 
         // The lookup's repository consumes the code, as the grant does; another request's loses.
         $this->assertTrue($consume($sut));
@@ -604,6 +590,343 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
         $this->assertNull($this->entry($sut, $codeId));
         $this->assertFalse($sut->consumePreAuthorizedCode($codeId));
+    }
+
+
+    // Cache-only mode: pre-authorized codes.
+
+
+    /**
+     * Persists a pre-authorized code in the cache only and begins a request's issuance context.
+     */
+    protected function issuePreAuthorizedCacheOnly(string $expiry = '+10 minutes'): AuthCodeEntity
+    {
+        $authCode = $this->newAuthCode(expiry: $expiry, flowType: FlowTypeEnum::VciPreAuthorizedCode);
+        $this->sut()->persistNewAuthCode($authCode);
+        $this->issuanceContext->begin();
+
+        return $authCode;
+    }
+
+
+    /**
+     * Seconds until the access token issued for the code expires (null: none given), and the consumed entry's TTL:
+     * until the code or the token expires, whichever is later, and the margin past it. The code expires in fifteen
+     * minutes, unlike the token, so that a claim sized from anything but the code is told.
+     *
+     * @return array<string,array{0: ?int, 1: int}>
+     */
+    public static function preAuthorizedConsumedEntryTtlProvider(): array
+    {
+        return [
+            'the token outlives the code' => [3600, 3600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
+            'the code outlives the token' => [60, 900 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
+            'no token expiry given' => [null, 900 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
+        ];
+    }
+
+
+    #[DataProvider('preAuthorizedConsumedEntryTtlProvider')]
+    public function testCacheOnlyPreAuthorizedConsumptionRecordsTheNonceUntilTheCodeOrTheTokenExpires(
+        ?int $tokenSecondsLeft,
+        int $expectedEntryTtl,
+    ): void {
+        $authCode = $this->issuePreAuthorizedCacheOnly('+15 minutes');
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut();
+
+        $this->assertTrue($sut->consumePreAuthorizedCode(
+            $codeId,
+            $tokenSecondsLeft === null ? null : time() + $tokenSecondsLeft,
+        ));
+
+        $entry = $this->entry($sut, $codeId);
+        $this->assertIsArray($entry);
+        $this->assertSame(AuthCodeRepository::STATUS_CONSUMED, $entry[AuthCodeRepository::KEY_CACHE_ONLY_STATUS]);
+        $this->assertTrue($entry['is_revoked']);
+        $this->assertSame(
+            $this->issuanceContext->getNonce(),
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE],
+        );
+        $this->assertEqualsWithDelta($expectedEntryTtl, $this->ttlOf($sut->getEntryCacheKeyElements($codeId)), 2);
+        $this->assertSame(AuthCodeRepository::GUARD_CLEAN, $this->guard($sut, $codeId));
+        // The claim is kept until the code expires, and the margin past it.
+        $this->assertCount(1, $this->claimTtls);
+        $this->assertEqualsWithDelta(900 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS, $this->claimTtls[0], 2);
+        $this->assertNull($this->rowOf($codeId));
+        $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
+    }
+
+
+    public function testTwoConsumptionsOfOnePreAuthorizedCodeOnlyOneWins(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $otherContext = new IssuanceContext();
+        $otherContext->begin();
+
+        $this->assertTrue($this->sut()->consumePreAuthorizedCode($codeId, time() + 600));
+        $savedKeys = $this->cacheAdapter->savedKeys;
+        $this->assertFalse($this->sut(true, null, $otherContext)->consumePreAuthorizedCode($codeId, time() + 600));
+
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $entry = (array)$this->entry($this->sut(), $codeId);
+        $this->assertSame(
+            $this->issuanceContext->getNonce(),
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE],
+        );
+    }
+
+
+    /**
+     * What the cache holds for a pre-authorized code which can not be redeemed, set up after it was issued: the
+     * consumption refuses it with false before any claim, so the code is never claimed by this path.
+     *
+     * @return array<string,array{string}>
+     */
+    public static function unredeemablePreAuthorizedCodeProvider(): array
+    {
+        return [
+            'consumed by another request' => ['consumed'],
+            'a replay recorded' => ['replayed'],
+            'the guard gone' => ['no guard'],
+            'expired' => ['expired'],
+            'an expiry which can not be read' => ['unreadable expiry'],
+            'a code of another flow' => ['another flow'],
+        ];
+    }
+
+
+    #[DataProvider('unredeemablePreAuthorizedCodeProvider')]
+    public function testCacheOnlyPreAuthorizedConsumptionRefusesAnUnredeemableCodeWithoutAClaim(string $state): void
+    {
+        $sut = $this->sut();
+        $flowType = $state === 'another flow' ?
+        FlowTypeEnum::OidcAuthorizationCode :
+        FlowTypeEnum::VciPreAuthorizedCode;
+        $authCode = $this->newAuthCode(
+            expiry: $state === 'expired' ? '-30 seconds' : '+10 minutes',
+            flowType: $flowType,
+        );
+        $codeId = $authCode->getIdentifier();
+        $sut->persistNewAuthCode($authCode);
+        $entry = (array)$this->entry($sut, $codeId);
+
+        if ($state === 'consumed') {
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_STATUS] = AuthCodeRepository::STATUS_CONSUMED;
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE] = 'the other request';
+            $this->protocolCache->set($entry, 600, ...$sut->getEntryCacheKeyElements($codeId));
+        } elseif ($state === 'replayed') {
+            $this->protocolCache->set(
+                AuthCodeRepository::GUARD_REPLAYED,
+                600,
+                ...$sut->getGuardCacheKeyElements($codeId),
+            );
+        } elseif ($state === 'no guard') {
+            $this->protocolCache->delete(...$sut->getGuardCacheKeyElements($codeId));
+        } elseif ($state === 'unreadable expiry') {
+            $entry['expires_at'] = '';
+            $this->protocolCache->set($entry, 600, ...$sut->getEntryCacheKeyElements($codeId));
+        }
+
+        $this->issuanceContext->begin();
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $this->assertFalse($this->sut()->consumePreAuthorizedCode($codeId, time() + 600));
+
+        $this->assertSame([], $this->claimTtls, 'An unredeemable code is refused before a claim.');
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionOfAnUnknownCodeIsFalse(): void
+    {
+        $this->issuanceContext->begin();
+
+        $this->assertFalse($this->sut()->consumePreAuthorizedCode(bin2hex(random_bytes(20)), time() + 600));
+        $this->assertSame([], $this->claimTtls);
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionLostClaimIsFalse(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $this->assertTrue($this->claimThroughTheGate($codeId));
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $this->assertFalse($this->sut()->consumePreAuthorizedCode($codeId, time() + 600));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionGateFailureIsAServerError(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $lockStore = $this->createStub(PersistingStoreInterface::class);
+        $lockStore->method('save')->willThrowException(new LockStorageException('backend failure'));
+
+        $this->assertOAuthError(
+            'server_error',
+            fn() => $this->sut(true, $lockStore)->consumePreAuthorizedCode($authCode->getIdentifier(), time() + 600),
+        );
+        $this->assertSame(
+            AuthCodeRepository::STATUS_ISSUED,
+            ((array)$this->entry($this->sut(), $authCode->getIdentifier()))[AuthCodeRepository::KEY_CACHE_ONLY_STATUS],
+        );
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionNeedsAnIssuanceNonce(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $this->issuanceContext->end();
+
+        $this->assertOAuthError(
+            'server_error',
+            fn() => $this->sut()->consumePreAuthorizedCode($authCode->getIdentifier(), time() + 600),
+        );
+        $this->assertTrue($this->claimThroughTheGate($authCode->getIdentifier()));
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionFindingAnotherConsumptionAfterItsClaimIsFalse(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        // Another request consumed the code after this request's claim (its lock evicted, say).
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($codeId): void {
+            $entry = (array)$this->entry($this->sut(), $codeId);
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_STATUS] = AuthCodeRepository::STATUS_CONSUMED;
+            $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE] = 'the other request';
+            $this->protocolCache->set($entry, 600, ...$this->sut()->getEntryCacheKeyElements($codeId));
+        });
+
+        $this->assertFalse($this->sut(true, $lockStore)->consumePreAuthorizedCode($codeId, time() + 600));
+        $entry = (array)$this->entry($this->sut(), $codeId);
+        $this->assertSame('the other request', $entry[AuthCodeRepository::KEY_CACHE_ONLY_ISSUANCE_NONCE]);
+    }
+
+
+    #[DataProvider('lostAfterClaimProvider')]
+    public function testCacheOnlyPreAuthorizedConsumptionLosingAKeyAfterItsClaimIsAServerError(string $lostKey): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($codeId, $lostKey): void {
+            $this->protocolCache->delete(...($lostKey === 'entry' ?
+                $this->sut()->getEntryCacheKeyElements($codeId) :
+                $this->sut()->getGuardCacheKeyElements($codeId)));
+        });
+
+        $this->assertOAuthError(
+            'server_error',
+            fn() => $this->sut(true, $lockStore)->consumePreAuthorizedCode($codeId, time() + 600),
+        );
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionOfACodeExpiringDuringTheClaimIsFalseAndSpendsIt(): void
+    {
+        // A second ahead, so the check before the claim passes even if the clock ticks before it runs.
+        $authCode = $this->issuePreAuthorizedCacheOnly('+1 second');
+        $codeId = $authCode->getIdentifier();
+        $deadline = $authCode->getExpiryDateTime()->getTimestamp();
+        $lockStore = $this->lockStoreRunningAfterClaim(function () use ($deadline): void {
+            while (time() <= $deadline) {
+                usleep(20000);
+            }
+        });
+
+        $this->assertFalse($this->sut(true, $lockStore)->consumePreAuthorizedCode($codeId, time() + 600));
+        $this->assertCount(1, $this->claimTtls);
+        // The claim spent the expired code, which stays issued.
+        $this->assertFalse($this->claimThroughTheGate($codeId));
+        $this->assertSame(
+            AuthCodeRepository::STATUS_ISSUED,
+            ((array)$this->entry($this->sut(), $codeId))[AuthCodeRepository::KEY_CACHE_ONLY_STATUS],
+        );
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionWhoseWriteFailsIsAServerErrorAndARetryIsFalse(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $lockStore = $this->lockStoreRunningAfterClaim(function (): void {
+            $this->cacheAdapter->dropWrites = true;
+        });
+
+        $this->assertOAuthError(
+            'server_error',
+            fn() => $this->sut(true, $lockStore)->consumePreAuthorizedCode($codeId, time() + 600),
+        );
+
+        $this->cacheAdapter->dropWrites = false;
+        $this->issuanceContext->begin();
+        $this->assertFalse($this->sut()->consumePreAuthorizedCode($codeId, time() + 600));
+    }
+
+
+    public function testCacheOnlyPreAuthorizedConsumptionFindingAReplayRecordedAfterItsWriteIsFalse(): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $sut = $this->sut();
+        $this->afterTheConsumedEntryIsWritten($sut, $codeId, function () use ($codeId): void {
+            $this->protocolCache->set(
+                AuthCodeRepository::GUARD_REPLAYED,
+                600,
+                ...$this->sut()->getGuardCacheKeyElements($codeId),
+            );
+        });
+
+        $this->assertFalse($sut->consumePreAuthorizedCode($codeId, time() + 600));
+    }
+
+
+    /**
+     * A pre-authorized code is issued to the generic VCI client; once that client is gone, or was created again under
+     * its client ID, the code is not found.
+     *
+     * @return array<string,array{bool}>
+     */
+    public static function clientOfAPreAuthorizedCodeProvider(): array
+    {
+        return [
+            'the client gone' => [false],
+            'the client created again' => [true],
+        ];
+    }
+
+
+    #[DataProvider('clientOfAPreAuthorizedCodeProvider')]
+    public function testCacheOnlyPreAuthorizedCodeWhoseClientChangedIsNotFound(bool $isCreatedAgain): void
+    {
+        $authCode = $this->issuePreAuthorizedCacheOnly();
+        $this->foundClient = $isCreatedAgain ? $this->clientMock(new DateTimeImmutable('+1 day')) : null;
+
+        $this->assertNull($this->sut()->findById($authCode->getIdentifier()));
+    }
+
+
+    /**
+     * Every Credential Offer rebuilds the generic VCI client, keeping its creation time
+     * (ClientRepository::getGenericForVci()): the codes of the offers made before stay redeemable.
+     */
+    public function testCacheOnlyPreAuthorizedCodesOutliveALaterOfferOfTheGenericClient(): void
+    {
+        $first = $this->issuePreAuthorizedCacheOnly();
+        $second = $this->issuePreAuthorizedCacheOnly();
+        // The client as a later offer leaves it: another object, with the same creation time.
+        $this->foundClient = $this->clientMock(self::clientCreatedAt());
+
+        foreach ([$first, $second] as $authCode) {
+            $this->assertTrue($this->sut()->isKeptInCacheOnly($authCode->getIdentifier()));
+            $this->assertInstanceOf(AuthCodeEntity::class, $this->sut()->findById($authCode->getIdentifier()));
+            $this->assertTrue($this->sut()->consumePreAuthorizedCode($authCode->getIdentifier(), time() + 600));
+        }
     }
 
 
