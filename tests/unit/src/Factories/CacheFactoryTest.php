@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit\Factories;
 
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -23,20 +24,39 @@ class CacheFactoryTest extends TestCase
 {
     protected function sut(array $artifacts, mixed $lockStore): CacheFactory
     {
-        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig = $this->createMock(ModuleConfig::class);
         $moduleConfig->method('getProtocolCacheOnlyArtifacts')->willReturn($artifacts);
         $moduleConfig->method('getProtocolCacheOnlyLockStore')->willReturn($lockStore);
-        $moduleConfig->method('getProtocolCacheOnlyLockTtl')->willReturn(11460);
+        // Each claim is kept for its own code's lifetime, not for one bound of the configured lifetime.
+        $moduleConfig->expects($this->never())->method('getProtocolCacheOnlyLockTtl');
 
         return new CacheFactory($moduleConfig, $this->createStub(LoggerService::class), new ClassInstanceBuilder());
     }
 
-    protected function storeOf(ConsumptionGate $gate): object
+    /**
+     * The store the gate builds for a claim kept for the TTL given.
+     */
+    protected function storeOf(ConsumptionGate $gate, int $ttl): object
     {
-        $store = (new ReflectionProperty(ConsumptionGate::class, 'store'))->getValue($gate);
+        $storeFor = (new ReflectionProperty(ConsumptionGate::class, 'storeFor'))->getValue($gate);
+        $this->assertInstanceOf(\Closure::class, $storeFor);
+        $store = $storeFor($ttl);
         $this->assertIsObject($store);
 
         return $store;
+    }
+
+    /**
+     * TTLs of claims: the default ten minutes' code with its margin, and a code issued under a lifetime of a day.
+     *
+     * @return array<string,array{0: int}>
+     */
+    public static function claimTtlProvider(): array
+    {
+        return [
+            'ten minutes' => [660],
+            'a day' => [86460],
+        ];
     }
 
     public function testNoGateWhileNoArtifactIsKeptInTheCacheOnly(): void
@@ -44,28 +64,30 @@ class CacheFactoryTest extends TestCase
         $this->assertNull($this->sut([], 'memcached://10.255.255.1')->forConsumptionGate());
     }
 
+    #[DataProvider('claimTtlProvider')]
     #[RequiresPhpExtension('memcached')]
-    public function testBuildsAMemcachedStoreWithTheLockTtl(): void
+    public function testBuildsAMemcachedStoreWithTheTtlOfEachClaim(int $ttl): void
     {
         $gate = $this->sut([ProtocolArtifactEnum::AuthorizationCode], 'memcached://10.255.255.1')
             ->forConsumptionGate();
 
         $this->assertInstanceOf(ConsumptionGate::class, $gate);
-        $store = $this->storeOf($gate);
+        $store = $this->storeOf($gate, $ttl);
         $this->assertInstanceOf(MemcachedStore::class, $store);
-        $this->assertSame(11460, (new ReflectionProperty(MemcachedStore::class, 'initialTtl'))->getValue($store));
+        $this->assertSame($ttl, (new ReflectionProperty(MemcachedStore::class, 'initialTtl'))->getValue($store));
     }
 
+    #[DataProvider('claimTtlProvider')]
     #[RequiresPhpExtension('redis')]
-    public function testBuildsARedisStoreWithTheLockTtlWithoutConnecting(): void
+    public function testBuildsARedisStoreWithTheTtlOfEachClaimWithoutConnecting(int $ttl): void
     {
         // Nothing listens on port 1: the client is built lazily.
         $gate = $this->sut([ProtocolArtifactEnum::AuthorizationCode], 'redis://127.0.0.1:1')->forConsumptionGate();
 
         $this->assertInstanceOf(ConsumptionGate::class, $gate);
-        $store = $this->storeOf($gate);
+        $store = $this->storeOf($gate, $ttl);
         $this->assertInstanceOf(RedisStore::class, $store);
-        $this->assertSame(11460.0, (new ReflectionProperty(RedisStore::class, 'initialTtl'))->getValue($store));
+        $this->assertSame((float)$ttl, (new ReflectionProperty(RedisStore::class, 'initialTtl'))->getValue($store));
     }
 
     #[RequiresPhpExtension('memcached')]

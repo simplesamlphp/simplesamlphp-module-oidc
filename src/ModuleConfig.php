@@ -621,7 +621,8 @@ class ModuleConfig
     }
 
     /**
-     * TTL of a claim in the lock store, in seconds: an upper bound of the authorization code lifetime, plus margin.
+     * TTL of a claim in the lock store, in seconds: an upper bound of the authorization code lifetime, plus margin. A
+     * code issued under a longer lifetime keeps its claim until it expires, plus the margin.
      *
      * @throws \Exception
      */

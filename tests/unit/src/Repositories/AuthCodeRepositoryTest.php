@@ -75,6 +75,8 @@ class AuthCodeRepositoryTest extends TestCase
     protected FaultyArrayAdapter $cacheAdapter;
     protected ProtocolCache $protocolCache;
     protected InMemoryStore $lockStore;
+    /** @var int[] The TTLs the repository's gate gave its claims. */
+    protected array $claimTtls = [];
     protected IssuanceContext $issuanceContext;
     protected string $defaultTimezone;
 
@@ -167,8 +169,29 @@ class AuthCodeRepositoryTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $issuanceContext ?? $this->issuanceContext,
-            new ConsumptionGate($lockStore ?? $this->lockStore),
+            new ConsumptionGate($this->storeBuilderFor($lockStore ?? $this->lockStore)),
         );
+    }
+
+    /**
+     * Builds the store given whatever TTL a claim is given, and records the TTL.
+     *
+     * @return \Closure(int): \Symfony\Component\Lock\PersistingStoreInterface
+     */
+    protected function storeBuilderFor(PersistingStoreInterface $store): \Closure
+    {
+        return function (int $ttl) use ($store): PersistingStoreInterface {
+            $this->claimTtls[] = $ttl;
+            return $store;
+        };
+    }
+
+    /**
+     * The gate of another request, on the same lock store.
+     */
+    protected function anotherGate(): ConsumptionGate
+    {
+        return new ConsumptionGate(fn(int $ttl): PersistingStoreInterface => $this->lockStore);
     }
 
     protected function newAuthCode(?string $id = null, string $expiry = '+10 minutes'): AuthCodeEntity
@@ -616,7 +639,7 @@ class AuthCodeRepositoryTest extends TestCase
 
         // The start check writes nothing, and takes no claim.
         $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
-        $this->assertTrue((new ConsumptionGate($this->lockStore))->claim($codeId));
+        $this->assertTrue($this->anotherGate()->claim($codeId, time() + 600));
     }
 
     public function testCacheOnlyStartCheckReadsTheRowOfACodeIssuedBeforeTheSwitch(): void
@@ -680,6 +703,39 @@ class AuthCodeRepositoryTest extends TestCase
         $this->assertEqualsWithDelta(600 + 60, $this->ttlOf($sut->getEntryCacheKeyElements($codeId)), 2);
     }
 
+    /**
+     * Seconds left of the code's lifetime when it is redeemed, with ten minutes configured, and the TTL its claim
+     * is given: a bound of the configured lifetime (ten minutes and three hours), or the time left if that is
+     * longer, and the cache-only margin.
+     *
+     * @return array<string,array{0: int, 1: int}>
+     */
+    public static function claimTtlProvider(): array
+    {
+        return [
+            'ten minutes left' => [600, 600 + 3 * 3600 + 60],
+            'a minute left' => [60, 600 + 3 * 3600 + 60],
+            'a day left, issued under a longer lifetime' => [86400, 86460],
+        ];
+    }
+
+    #[DataProvider('claimTtlProvider')]
+    public function testCacheOnlyConsumptionKeepsItsClaimForTheBoundOrUntilTheCodesOwnDeadline(
+        int $secondsLeft,
+        int $expectedTtl,
+    ): void {
+        $authCode = $this->issueCacheOnly();
+        $codeId = $authCode->getIdentifier();
+        $before = time();
+
+        $this->assertTrue($this->sut()->consumeAuthCode($codeId, $before + $secondsLeft));
+
+        $this->assertCount(1, $this->claimTtls);
+        // The clock may move on a second between here and the gate.
+        $this->assertGreaterThanOrEqual($expectedTtl - (time() - $before), $this->claimTtls[0]);
+        $this->assertLessThanOrEqual($expectedTtl, $this->claimTtls[0]);
+    }
+
     public function testCacheOnlyConsumptionNeedsAnIssuanceNonce(): void
     {
         $sut = $this->sut();
@@ -690,7 +746,7 @@ class AuthCodeRepositoryTest extends TestCase
             'server_error',
             fn() => $sut->consumeAuthCode($authCode->getIdentifier(), time() + 600),
         );
-        $this->assertTrue((new ConsumptionGate($this->lockStore))->claim($authCode->getIdentifier()));
+        $this->assertTrue($this->anotherGate()->claim($authCode->getIdentifier(), time() + 600));
     }
 
     public function testTwoConsumptionsOfOneCodeOnlyOneWins(): void
@@ -718,7 +774,7 @@ class AuthCodeRepositoryTest extends TestCase
         $codeId = $authCode->getIdentifier();
 
         $this->assertOAuthError('invalid_grant', fn() => $this->sut()->consumeAuthCode($codeId, time() - 1));
-        $this->assertTrue((new ConsumptionGate($this->lockStore))->claim($codeId));
+        $this->assertTrue($this->anotherGate()->claim($codeId, time() + 600));
     }
 
     public function testCacheOnlyConsumptionAfterTheDeadlineWithEvidenceIsAReplay(): void
@@ -734,7 +790,7 @@ class AuthCodeRepositoryTest extends TestCase
     {
         $authCode = $this->issueCacheOnly();
         $codeId = $authCode->getIdentifier();
-        $this->assertTrue((new ConsumptionGate($this->lockStore))->claim($codeId));
+        $this->assertTrue($this->anotherGate()->claim($codeId, time() + 600));
         $savedKeys = $this->cacheAdapter->savedKeys;
 
         $this->assertFalse($this->sut()->consumeAuthCode($codeId, time() + 600));
@@ -835,7 +891,7 @@ class AuthCodeRepositoryTest extends TestCase
             fn() => $this->sut(true, $lockStore)->consumeAuthCode($codeId, $deadline),
         );
         // The claim spent the expired code.
-        $this->assertFalse((new ConsumptionGate($this->lockStore))->claim($codeId));
+        $this->assertFalse($this->anotherGate()->claim($codeId, time() + 600));
     }
 
     public function testCacheOnlyConsumptionWhoseWriteFailsIsAServerErrorAndARetryIsAReplay(): void
@@ -1043,7 +1099,7 @@ class AuthCodeRepositoryTest extends TestCase
         $this->assertFalse($this->sut()->consumeAuthCode($codeId, time() + 600));
         $this->assertSame(1, (int)($this->rowOf($codeId)['is_revoked'] ?? 0));
         // No claim was taken: the row is the gate.
-        $this->assertTrue((new ConsumptionGate($this->lockStore))->claim($codeId));
+        $this->assertTrue($this->anotherGate()->claim($codeId, time() + 600));
     }
 
     public function testCacheOnlyConsumptionOfACodeWithARowFailingToUpdateIsAServerError(): void
@@ -1094,6 +1150,22 @@ class AuthCodeRepositoryTest extends TestCase
         $this->assertTrue($this->sut()->isAuthCodeRevoked($codeId));
         $this->issuanceContext->begin();
         $this->assertFalse($this->sut()->consumeAuthCode($codeId, time() + 600));
+    }
+
+    public function testCacheOnlyRevokeKeepsItsClaimForABoundOfTheConfiguredLifetime(): void
+    {
+        $authCode = $this->newAuthCode();
+        $codeId = $authCode->getIdentifier();
+        $this->sut()->persistNewAuthCode($authCode);
+        $before = time();
+
+        $this->sut()->revokeAuthCode($codeId);
+
+        // Ten minutes, a bound's three hours, and the cache-only margin.
+        $expectedTtl = 600 + 3 * 3600 + 60;
+        $this->assertCount(1, $this->claimTtls);
+        $this->assertGreaterThanOrEqual($expectedTtl - (time() - $before), $this->claimTtls[0]);
+        $this->assertLessThanOrEqual($expectedTtl, $this->claimTtls[0]);
     }
 
     public function testCacheOnlyRevokeLeavesACodeAnotherRequestClaimed(): void

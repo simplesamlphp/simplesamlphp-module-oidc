@@ -4,26 +4,31 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Utils;
 
+use Closure;
+use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use Symfony\Component\Lock\Exception\LockConflictedException;
 use Symfony\Component\Lock\Key;
-use Symfony\Component\Lock\PersistingStoreInterface;
 use Throwable;
 
 /**
  * Lets one request, and only one, claim an authorization code kept in the protocol cache only. A claim is a key
- * saved in the lock store, which nothing releases: it expires with the store's TTL, which covers the code's lifetime.
- * The store is called directly, never through a Lock, which would wait for, refresh or release the key.
+ * saved in the lock store, which nothing releases: it expires with the TTL the claim is given, which covers what is
+ * left of the code's own lifetime, so another request can not claim a code which could still be redeemed, even one
+ * issued under a longer lifetime than the one configured now. The store is called directly, never through a Lock,
+ * which would wait for, refresh or release the key.
  */
 class ConsumptionGate
 {
     final public const string RESOURCE_PREFIX = 'oidc_auth_code_claim_';
 
     /**
+     * @param \Closure(int): \Symfony\Component\Lock\PersistingStoreInterface $storeFor Builds the lock store which
+     * keeps a claim for the TTL given, in seconds, without connecting.
      * @param object|null $client The store's client, when its mode has to be checked before each claim.
      */
     public function __construct(
-        protected readonly PersistingStoreInterface $store,
+        protected readonly Closure $storeFor,
         protected readonly ?object $client = null,
     ) {
     }
@@ -38,16 +43,18 @@ class ConsumptionGate
      * reports a backend failure, and a full instance refusing the write, as a claim by another request too: the
      * caller treats either as a replay, which fails closed.
      *
+     * @param int $expiresAt The code's own expiry, as a Unix timestamp.
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the claim's outcome is unknown.
      */
-    public function claim(string $codeId): bool
+    public function claim(string $codeId, int $expiresAt): bool
     {
         $resource = self::resourceFor($codeId);
 
         $this->assertClientCanClaim($resource);
 
         try {
-            $this->store->save(new Key($resource));
+            // Building the store, or anything it throws, fails like saving the claim.
+            ($this->storeFor)($this->ttlFor($expiresAt))->save(new Key($resource));
         } catch (LockConflictedException) {
             return false;
         } catch (Throwable $exception) {
@@ -58,6 +65,15 @@ class ConsumptionGate
         }
 
         return true;
+    }
+
+    /**
+     * Seconds a claim of a code expiring at the given moment is kept: until the code expires, and the cache-only
+     * margin past it. A code which has expired already gets the margin only.
+     */
+    public function ttlFor(int $expiresAt): int
+    {
+        return max($expiresAt - time(), 0) + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS;
     }
 
     /**

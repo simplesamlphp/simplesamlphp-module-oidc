@@ -545,7 +545,7 @@ class AccessTokenRepositoryTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $issuanceContext,
-            new ConsumptionGate($this->lockStore),
+            new ConsumptionGate(fn(int $ttl): InMemoryStore => $this->lockStore),
         );
 
         $sut = $this->sut(
