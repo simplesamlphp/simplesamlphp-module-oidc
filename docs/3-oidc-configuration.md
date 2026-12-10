@@ -107,8 +107,12 @@ up as `server_error` on the first redemption, in the log.
 A code is redeemed once even when two requests race for it, except in the
 windows above, or when the backend itself loses a key (a Redis failover which
 drops recent writes, a Memcached server lost from the pool), the limit of any
-lock on these backends. A failing Memcached lock store refuses redemptions as
-replays (`invalid_grant`), a failing Redis one with `server_error`.
+lock on these backends. The claim a redemption takes is kept for the code
+lifetime plus three hours and a minute, or until the code expires and a
+minute past it if that is later, so a code issued before the lifetime was
+lowered stays claimed while it can be redeemed. A failing Memcached lock
+store refuses redemptions as replays (`invalid_grant`), a failing Redis one
+with `server_error`.
 
 #### What changes
 

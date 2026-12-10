@@ -232,7 +232,11 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             return;
         }
 
-        if (!$this->requireConsumptionGate()->claim($codeId)) {
+        // No deadline is at hand here, and the entry's stored expiry, in PHP's default time zone, is never read for
+        // a TTL: the claim is kept for a bound of the configured lifetime, as the consumed entry below is. This path
+        // issues nothing, so a claim which expires before a code issued under a longer lifetime lets no second
+        // redemption through: a later claimant finds the consumed entry, or, once that has expired too, no entry.
+        if (!$this->requireConsumptionGate()->claim($codeId, time() + $this->authCodeMaxSeconds())) {
             return;
         }
 
@@ -449,7 +453,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
     /**
      * Consumes a code kept in the cache only, in five steps:
      * 1. its deadline: once passed, evidence of an earlier use answers a replay, anything else invalid_grant;
-     * 2. the claim through the gate: lost answers a replay;
+     * 2. the claim through the gate, kept for a bound of the configured lifetime, or until the deadline if that is
+     *    later, and a margin past either: lost answers a replay;
      * 3. its entry and guard read again: a use found answers a replay, a lost entry or guard server_error, and the
      *    deadline passed in the meantime invalid_grant (the claim then spends the expired code);
      * 4. the consumed entry written with this request's issuance nonce; a write which can not be confirmed answers a
@@ -483,7 +488,11 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw OAuthServerException::invalidGrant('Authorization code has expired');
         }
 
-        if (!$consumptionGate->claim($codeId)) {
+        // The claim is kept for a bound of the configured lifetime, as before, or until the code expires if that is
+        // later: a code issued under a longer lifetime than the one configured now keeps its claim while it lives, so
+        // a request which stalls past the claim's expiry finds the deadline passed, and no other request can claim
+        // the code before.
+        if (!$consumptionGate->claim($codeId, max($deadline, time() + $this->authCodeMaxSeconds()))) {
             return false;
         }
 

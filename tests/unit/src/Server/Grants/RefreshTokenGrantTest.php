@@ -132,6 +132,8 @@ class RefreshTokenGrantTest extends TestCase
             },
         );
 
+        $lockStore = new InMemoryStore();
+
         $authCodeRepository = new AuthCodeRepository(
             $moduleConfig,
             Database::getInstance(),
@@ -140,7 +142,7 @@ class RefreshTokenGrantTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $issuanceContext,
-            new ConsumptionGate(new InMemoryStore()),
+            new ConsumptionGate(static fn(int $ttl): InMemoryStore => $lockStore),
         );
         $accessTokenRepository = new AccessTokenRepository(
             $moduleConfig,

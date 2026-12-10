@@ -22,16 +22,85 @@ use Throwable;
 #[CoversClass(ConsumptionGate::class)]
 class ConsumptionGateTest extends TestCase
 {
+    /**
+     * A gate on the store given, whatever TTL a claim is given.
+     */
+    protected function gate(PersistingStoreInterface $store, ?object $client = null): ConsumptionGate
+    {
+        return new ConsumptionGate(static fn(int $ttl): PersistingStoreInterface => $store, $client);
+    }
+
+    protected function expiresAt(): int
+    {
+        return time() + 600;
+    }
+
+    /**
+     * Seconds left of the code's lifetime, and the TTL its claim is given: the margin past the code's expiry is
+     * added, so a code issued under a longer lifetime than the one configured now keeps its claim while it lives.
+     *
+     * @return array<string,array{0: int, 1: int}>
+     */
+    public static function claimTtlProvider(): array
+    {
+        return [
+            'ten minutes left' => [600, 660],
+            'a day left' => [86400, 86460],
+            'expired a minute ago' => [-60, 60],
+        ];
+    }
+
+    #[DataProvider('claimTtlProvider')]
+    public function testKeepsAClaimUntilTheCodeExpiresAndTheMarginPastIt(int $secondsLeft, int $expectedTtl): void
+    {
+        $ttls = [];
+        $store = new InMemoryStore();
+        $sut = new ConsumptionGate(static function (int $ttl) use (&$ttls, $store): PersistingStoreInterface {
+            $ttls[] = $ttl;
+            return $store;
+        });
+
+        $before = time();
+        $this->assertTrue($sut->claim('code-1', $before + $secondsLeft));
+
+        $this->assertCount(1, $ttls);
+        // The clock may move on a second between here and the gate.
+        $this->assertGreaterThanOrEqual($expectedTtl - (time() - $before), $ttls[0]);
+        $this->assertLessThanOrEqual($expectedTtl, $ttls[0]);
+    }
+
+    public function testAFailingStoreBuilderIsAServerError(): void
+    {
+        $failure = new RuntimeException('builder failure');
+
+        try {
+            (new ConsumptionGate(static fn(int $ttl): PersistingStoreInterface => throw $failure))
+                ->claim('code-1', $this->expiresAt());
+            $this->fail('A failing store builder was answered as a claim outcome.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+            $this->assertSame($failure, $exception->getPrevious());
+        }
+    }
+
+    public function testABuilderBuildingNoStoreIsAServerError(): void
+    {
+        $this->expectException(OidcServerException::class);
+        $this->expectExceptionMessage('the lock store failed');
+
+        (new ConsumptionGate(static fn(int $ttl): object => new \stdClass()))->claim('code-1', $this->expiresAt());
+    }
+
     public function testFirstClaimWinsAndLaterClaimsLose(): void
     {
         $store = new InMemoryStore();
-        $first = new ConsumptionGate($store);
-        $second = new ConsumptionGate($store);
+        $first = $this->gate($store);
+        $second = $this->gate($store);
 
-        $this->assertTrue($first->claim('code-1'));
-        $this->assertFalse($second->claim('code-1'));
-        $this->assertFalse($first->claim('code-1'));
-        $this->assertTrue($second->claim('code-2'));
+        $this->assertTrue($first->claim('code-1', $this->expiresAt()));
+        $this->assertFalse($second->claim('code-1', $this->expiresAt()));
+        $this->assertFalse($first->claim('code-1', $this->expiresAt()));
+        $this->assertTrue($second->claim('code-2', $this->expiresAt()));
     }
 
     public function testClaimSavesAFreshKeyForTheResource(): void
@@ -44,9 +113,9 @@ class ConsumptionGateTest extends TestCase
             });
         $store->expects($this->never())->method('delete');
 
-        $sut = new ConsumptionGate($store);
-        $sut->claim('code-1');
-        $sut->claim('code-1');
+        $sut = $this->gate($store);
+        $sut->claim('code-1', $this->expiresAt());
+        $sut->claim('code-1', $this->expiresAt());
 
         $this->assertCount(2, $saved);
         $this->assertNotSame($saved[0], $saved[1]);
@@ -66,7 +135,7 @@ class ConsumptionGateTest extends TestCase
         $store = $this->createStub(PersistingStoreInterface::class);
         $store->method('save')->willThrowException(new LockConflictedException());
 
-        $this->assertFalse((new ConsumptionGate($store))->claim('code-1'));
+        $this->assertFalse($this->gate($store)->claim('code-1', $this->expiresAt()));
     }
 
     public static function failureProvider(): array
@@ -85,7 +154,7 @@ class ConsumptionGateTest extends TestCase
         $store->method('save')->willThrowException($failure);
 
         try {
-            (new ConsumptionGate($store))->claim('code-1');
+            $this->gate($store)->claim('code-1', $this->expiresAt());
             $this->fail('A lock store failure was answered as a claim outcome.');
         } catch (OidcServerException $exception) {
             $this->assertSame('server_error', $exception->getErrorType());
@@ -123,7 +192,7 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     #[DataProvider('nonAtomicModeProvider')]
@@ -137,7 +206,7 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     #[RequiresPhpExtension('redis')]
@@ -146,7 +215,7 @@ class ConsumptionGateTest extends TestCase
         $client = $this->createMock(\Redis::class);
         $client->method('getMode')->willReturn(\Redis::ATOMIC);
 
-        $this->assertTrue((new ConsumptionGate(new InMemoryStore(), $client))->claim('code-1'));
+        $this->assertTrue($this->gate(new InMemoryStore(), $client)->claim('code-1', $this->expiresAt()));
     }
 
     #[RequiresPhpExtension('redis')]
@@ -159,13 +228,13 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     #[RequiresPhpExtension('memcached')]
     public function testOtherClientsAreNotChecked(): void
     {
-        $this->assertTrue((new ConsumptionGate(new InMemoryStore(), new \Memcached()))->claim('code-1'));
+        $this->assertTrue($this->gate(new InMemoryStore(), new \Memcached())->claim('code-1', $this->expiresAt()));
     }
 
     /**
@@ -199,7 +268,7 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     /**
@@ -215,7 +284,7 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     #[RequiresPhpExtension('redis')]
@@ -223,7 +292,7 @@ class ConsumptionGateTest extends TestCase
     {
         $client = $this->redisArrayWithShardsIn($this->redisMode('ATOMIC'), $this->redisMode('ATOMIC'), 'code-1');
 
-        $this->assertTrue((new ConsumptionGate(new InMemoryStore(), $client))->claim('code-1'));
+        $this->assertTrue($this->gate(new InMemoryStore(), $client)->claim('code-1', $this->expiresAt()));
     }
 
     #[RequiresPhpExtension('redis')]
@@ -238,7 +307,7 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        (new ConsumptionGate($store, $client))->claim('code-1');
+        $this->gate($store, $client)->claim('code-1', $this->expiresAt());
     }
 
     /**
@@ -246,7 +315,7 @@ class ConsumptionGateTest extends TestCase
      */
     protected function gateWithRelayClient(PersistingStoreInterface $store, object $client): ConsumptionGate
     {
-        return new class ($store, $client) extends ConsumptionGate {
+        return new class (static fn(int $ttl): PersistingStoreInterface => $store, $client) extends ConsumptionGate {
             protected function isRelayClient(object $client): bool
             {
                 return true;
@@ -312,13 +381,13 @@ class ConsumptionGateTest extends TestCase
 
         $this->expectException(OidcServerException::class);
 
-        $this->gateWithRelayClient($store, $this->relayClient($options, $mode))->claim('code-1');
+        $this->gateWithRelayClient($store, $this->relayClient($options, $mode))->claim('code-1', $this->expiresAt());
     }
 
     public function testRelayClientWithThrowOnErrorOffCompatibilityOnAndAtomicClaims(): void
     {
         $gate = $this->gateWithRelayClient(new InMemoryStore(), $this->relayClient([105 => false, 104 => true], 1));
 
-        $this->assertTrue($gate->claim('code-1'));
+        $this->assertTrue($gate->claim('code-1', $this->expiresAt()));
     }
 }

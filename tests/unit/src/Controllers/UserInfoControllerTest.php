@@ -240,6 +240,7 @@ class UserInfoControllerTest extends TestCase
         $clientRepository->method('findById')->willReturn($client);
         $helpers = new Helpers();
         $issuanceContext = new IssuanceContext();
+        $lockStore = new InMemoryStore();
         $authCodeRepository = new AuthCodeRepository(
             $moduleConfig,
             $database,
@@ -248,7 +249,7 @@ class UserInfoControllerTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $issuanceContext,
-            new ConsumptionGate(new InMemoryStore()),
+            new ConsumptionGate(static fn(int $ttl): InMemoryStore => $lockStore),
         );
         $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
         $accessTokenEntityFactory->method('fromState')->willReturn($this->accessTokenEntityMock);

@@ -122,11 +122,16 @@ class CacheOnlyBackendsTest extends TestCase
         );
     }
 
-    protected function store(object $client): PersistingStoreInterface
+    /**
+     * Builds the lock store for the client, keeping a claim for the TTL given, as the module does.
+     *
+     * @return \Closure(int): \Symfony\Component\Lock\PersistingStoreInterface
+     */
+    protected function storeFor(object $client): \Closure
     {
-        return $client instanceof \Memcached ?
-        new MemcachedStore($client, 600) :
-        new RedisStore($client, 600.0); // @phpstan-ignore argument.type
+        return static fn(int $ttl): PersistingStoreInterface => $client instanceof \Memcached ?
+        new MemcachedStore($client, $ttl) :
+        new RedisStore($client, (float)$ttl); // @phpstan-ignore argument.type
     }
 
     #[DataProvider('backendProvider')]
@@ -150,12 +155,12 @@ class CacheOnlyBackendsTest extends TestCase
     public function testOnlyTheFirstClaimWinsAcrossClients(string $backend, bool $binaryProtocol): void
     {
         $codeId = bin2hex(random_bytes(20));
-        $first = new ConsumptionGate($this->store($this->client($backend, $binaryProtocol)));
-        $second = new ConsumptionGate($this->store($this->client($backend, $binaryProtocol)));
+        $first = new ConsumptionGate($this->storeFor($this->client($backend, $binaryProtocol)));
+        $second = new ConsumptionGate($this->storeFor($this->client($backend, $binaryProtocol)));
 
-        $this->assertTrue($first->claim($codeId));
-        $this->assertFalse($second->claim($codeId));
-        $this->assertFalse($first->claim($codeId));
+        $this->assertTrue($first->claim($codeId, time() + 600));
+        $this->assertFalse($second->claim($codeId, time() + 600));
+        $this->assertFalse($first->claim($codeId, time() + 600));
     }
 
     #[DataProvider('backendProvider')]
@@ -173,9 +178,9 @@ class CacheOnlyBackendsTest extends TestCase
         for ($i = 0; $i < 8; $i++) {
             $pid = pcntl_fork();
             if ($pid === 0) {
-                $gate = new ConsumptionGate($this->store($this->client($backend, $binaryProtocol)));
+                $gate = new ConsumptionGate($this->storeFor($this->client($backend, $binaryProtocol)));
                 time_sleep_until($startAt);
-                exit($gate->claim($codeId) ? 10 : 20);
+                exit($gate->claim($codeId, time() + 600) ? 10 : 20);
             }
             $children[] = $pid;
         }
@@ -196,7 +201,24 @@ class CacheOnlyBackendsTest extends TestCase
         $this->assertInstanceOf(\Redis::class, $client);
         $this->assertTrue($client->script('flush'), 'The script cache could not be flushed.');
 
-        $this->assertTrue((new ConsumptionGate($this->store($client), $client))->claim(bin2hex(random_bytes(20))));
+        $gate = new ConsumptionGate($this->storeFor($client), $client);
+
+        $this->assertTrue($gate->claim(bin2hex(random_bytes(20)), time() + 600));
+    }
+
+    public function testARedisClaimIsKeptUntilTheCodeExpiresAndTheMarginPastIt(): void
+    {
+        $client = $this->client('redis', true);
+        $this->assertInstanceOf(\Redis::class, $client);
+        $codeId = bin2hex(random_bytes(20));
+
+        // A day: longer than the lifetime any test configures.
+        $this->assertTrue((new ConsumptionGate($this->storeFor($client), $client))->claim($codeId, time() + 86400));
+
+        $ttl = $client->pttl(ConsumptionGate::resourceFor($codeId));
+        $this->assertIsInt($ttl);
+        $this->assertGreaterThan((86400 + 60 - 5) * 1000, $ttl);
+        $this->assertLessThanOrEqual((86400 + 60) * 1000, $ttl);
     }
 
     #[DataProvider('backendProvider')]
@@ -265,7 +287,7 @@ class CacheOnlyBackendsTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $issuanceContext,
-            new ConsumptionGate($this->store($this->client($backend, $binaryProtocol))),
+            new ConsumptionGate($this->storeFor($this->client($backend, $binaryProtocol))),
         );
     }
 }

@@ -14,6 +14,7 @@ use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use Symfony\Component\Cache\Adapter\AdapterInterface;
 use Symfony\Component\Cache\Psr16Cache;
+use Symfony\Component\Lock\PersistingStoreInterface;
 use Symfony\Component\Lock\Store\MemcachedStore;
 use Symfony\Component\Lock\Store\RedisStore;
 
@@ -91,7 +92,9 @@ class CacheFactory
 
     /**
      * The gate consuming authorization codes kept in the protocol cache only, or null while no artifact is kept in
-     * the cache only. Building a client from a DSN does not connect, unless a Redis DSN sets "lazy" off.
+     * the cache only. Building a client from a DSN does not connect, unless a Redis DSN sets "lazy" off. Each claim
+     * gets a store of its own, kept for the TTL the claim is given (ConsumptionGate::ttlFor()), so a code issued
+     * under a longer lifetime than the one configured now keeps its claim while it lives.
      *
      * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
      */
@@ -103,13 +106,10 @@ class CacheFactory
 
         try {
             $client = $this->lockStoreResolver->buildClient($this->moduleConfig->getProtocolCacheOnlyLockStore());
-            $ttl = $this->moduleConfig->getProtocolCacheOnlyLockTtl();
-
-            if ($client instanceof \Memcached) {
-                $store = new MemcachedStore($client, $ttl);
-            } else {
-                $store = $this->buildRedisLockStore($client, $ttl);
-            }
+            $storeFor = $this->lockStoreBuilderFor($client);
+            // Building a store checks the client's class, so a client the store can not use fails here, and not
+            // on a claim.
+            $storeFor(ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS);
         } catch (\Throwable $exception) {
             // The exception's message may quote the DSN, which may hold a password.
             $message = sprintf(
@@ -120,7 +120,28 @@ class CacheFactory
             throw new OidcException($message);
         }
 
-        return new ConsumptionGate($store, $client);
+        return new ConsumptionGate($storeFor, $client);
+    }
+
+    /**
+     * Builds the lock store keeping a claim for the TTL given, in seconds. A Memcached store keeps it for 30 days at
+     * most: Memcached reads a longer TTL as a Unix timestamp, which this version of the store passes on as given, so
+     * a claim with a longer one would be kept not at all. The configuration keeps the bound below 30 days, but a
+     * clock set back between the caller's time() and the gate's could carry a claim at the bound past it. Redis
+     * keeps any TTL.
+     *
+     * @return \Closure(int): \Symfony\Component\Lock\PersistingStoreInterface
+     */
+    protected function lockStoreBuilderFor(object $client): \Closure
+    {
+        if ($client instanceof \Memcached) {
+            return static fn(int $ttl): PersistingStoreInterface => new MemcachedStore(
+                $client,
+                min($ttl, ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS),
+            );
+        }
+
+        return fn(int $ttl): PersistingStoreInterface => $this->buildRedisLockStore($client, $ttl);
     }
 
     /**

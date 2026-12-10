@@ -641,6 +641,7 @@ class AuthCodeGrantTest extends TestCase
         $clientRepository = $this->createStub(ClientRepository::class);
         $clientRepository->method('findById')->willReturn($this->clientStub);
         $helpers = new Helpers();
+        $lockStore = new InMemoryStore();
         $authCodeRepository = new AuthCodeRepository(
             $moduleConfig,
             $database,
@@ -649,7 +650,7 @@ class AuthCodeGrantTest extends TestCase
             new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
             $helpers,
             $this->issuanceContext,
-            new ConsumptionGate(new InMemoryStore()),
+            new ConsumptionGate(static fn(int $ttl): InMemoryStore => $lockStore),
         );
         $hydratedAccessToken = $this->createStub(AccessTokenEntity::class);
         $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
