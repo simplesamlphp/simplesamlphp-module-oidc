@@ -49,8 +49,6 @@ use SimpleSAML\Utils\Auth as SspUtilsAuth;
 #[AllowMockObjectsWithoutExpectations]
 class ClientFormTest extends TestCase
 {
-    protected MockObject $csrfProtectionMock;
-
     protected MockObject $moduleConfigMock;
 
     protected MockObject $serverRequestMock;
@@ -77,7 +75,6 @@ class ClientFormTest extends TestCase
     public function setUp(): void
     {
         parent::setUp();
-        $this->csrfProtectionMock =  $this->createMock(CsrfProtection::class);
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getSupportedResponseModes')->willReturn(['query', 'fragment', 'form_post']);
         $this->moduleConfigMock->method('getAcrValuesSupported')
@@ -148,7 +145,7 @@ class ClientFormTest extends TestCase
         ?Helpers $helpers = null,
     ): ClientForm {
         $moduleConfig ??= $this->moduleConfigMock;
-        $csrfProtection ??= $this->csrfProtectionMock;
+        $csrfProtection ??= $this->csrfProtectionDouble();
         $sspBridge ??= $this->sspBridgeMock;
         $helpers ??= $this->helpers;
 
@@ -158,6 +155,21 @@ class ClientFormTest extends TestCase
             $sspBridge,
             $helpers,
         );
+    }
+
+
+    /**
+     * A new double for each form. Nette's own setParent() stays, so that addComponent() gives the control its name:
+     * since nette/forms 3.3.2 every control of a form must have one, and getName() is final, so a mock can not stub
+     * it. A control with a parent can not be added to a second form, and some tests build more than one. validate()
+     * is doubled too: the real one reads the rules the skipped constructor would have set up.
+     */
+    protected function csrfProtectionDouble(): CsrfProtection
+    {
+        return $this->getMockBuilder(CsrfProtection::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getToken', 'validate'])
+            ->getMock();
     }
 
 

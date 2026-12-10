@@ -71,7 +71,57 @@
       "simplesamlphp/composer-module-installer": true,
       "simplesamlphp/composer-xmlprovider-installer": true
     },
-    "cache-dir": "build/composer"
+    "cache-dir": "build/composer",
+    "policy": {
+      "advisories": {
+        "ignore-id": {
+          "PKSA-3ppy-xmkz-gb4w": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-b8d5-f8d4-sfzq": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-qm13-mzrz-mrcy": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-6tmd-gxtt-h199": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-z2rb-kv94-fmmm": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-s8y7-2chw-1rg9": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-jw3d-1qpm-mz68": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires robrichards/xmlseclibs ^3.1.5, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-z8k9-wcch-kczd": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires simplesamlphp/saml2 ~6.1, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-xysb-s9ym-726f": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires simplesamlphp/saml2 ~6.1, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-ng17-jwsm-r11j": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires simplesamlphp/saml2 ~6.1, which has no fixed release. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-5gkj-4s6z-bs23": {
+            "on-audit": false,
+            "reason": "Temporary: SimpleSAMLphp 2.5 requires simplesamlphp/saml2-legacy ~4.20, whose fixed releases need a robrichards/xmlseclibs that SimpleSAMLphp 2.5 does not allow. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+          }
+        }
+      }
+    }
   },
   "autoload": {
     "psr-4": {
