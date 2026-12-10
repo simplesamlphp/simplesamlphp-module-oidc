@@ -970,6 +970,18 @@ favor of `nyholm/psr7` which is already required by SimpleSAMLphp.
 - The requirement on package `laminas/laminas-httphandlerrunner` has been
 removed (a remnant of older SimpleSAMLphp v1 SAPI emitter architecture)
 
+## Version 6.6.1 to 6.6.2
+
+A fix for authorization codes kept in the cache only
+(`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`). A code's claim in the
+lock store was kept for the code lifetime configured when it was claimed, plus
+three hours and a minute. A code issued before the lifetime was lowered by more
+than that margin could outlive its claim: a request which stalled for longer
+than the claim lasted, between claiming such a code and recording its use,
+could let a second request redeem the code too. The claim a redemption takes
+is now kept at least until its code expires, and a minute past it. No
+configuration change is required.
+
 ## Version 6.6.0 to 6.6.1
 
 `web-token/jwt-framework` v4.2 is now accepted next to v3
