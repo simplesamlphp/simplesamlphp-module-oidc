@@ -7664,4 +7664,19 @@ class ModuleConfigTest extends TestCase
 
         $this->assertSame(3600 + 4 * 3600, $sut->getMaxAccessTokenAcceptanceSeconds());
     }
+
+
+    /**
+     * The leeway alone, which the entries of access tokens kept in the cache only add past the tokens' expiry.
+     *
+     * @throws \Exception
+     */
+    public function testMaxTimestampValidationLeewaySeconds(): void
+    {
+        $this->assertSame(60, $this->sut()->getMaxTimestampValidationLeewaySeconds());
+
+        $sut = $this->sut(overrides: [ModuleConfig::OPTION_TIMESTAMP_VALIDATION_LEEWAY => 'PT4H']);
+
+        $this->assertSame(4 * 3600, $sut->getMaxTimestampValidationLeewaySeconds());
+    }
 }

@@ -473,7 +473,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
      *
      * @param int|null $accessTokenExpiresAt The expiry of the access token to be issued for the code, as a Unix
      * timestamp: the consumed entry of a code kept in the cache only is kept until it, or until the code expires if
-     * that is later.
+     * that is later, plus the timestamp validation leeway, which the bearer token check grants past the token's
+     * expiry.
      * @throws \League\OAuth2\Server\Exception\OAuthServerException server_error, for a code kept in the cache only
      * whose state could not be read or written, or whose claim failed.
      * @throws \Exception
@@ -756,7 +757,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             $codeId,
             $entry,
             $issuanceNonce,
-            max($deadline, $accessTokenExpiresAt ?? $deadline) - time() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            max($deadline, $accessTokenExpiresAt ?? $deadline) - time() +
+            $this->moduleConfig->getMaxTimestampValidationLeewaySeconds() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
         );
     }
 

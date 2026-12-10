@@ -54,6 +54,9 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
     /** What the configuration answers as the bound of the time an access token is accepted for, in seconds. */
     final public const int MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS = 5400;
 
+    /** The timestamp validation leeway, above the margin, so that a TTL which leaves it out is told. */
+    final public const int LEEWAY_SECONDS = 120;
+
     /** The client's registration in UTC, for the creation time which is 05:06:07 in New York. */
     final public const string CLIENT_REGISTRATION = '2026-03-04 10:06:07';
 
@@ -164,6 +167,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         $moduleConfig->method('getMaxAccessTokenAcceptanceSeconds')->willReturn(
             self::MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS,
         );
+        $moduleConfig->method('getMaxTimestampValidationLeewaySeconds')->willReturn(self::LEEWAY_SECONDS);
 
         $helpers = new Helpers();
 
@@ -587,17 +591,26 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
     /**
      * Seconds until the access token issued for the code expires (null: none given), and the consumed entry's TTL:
-     * until the code or the token expires, whichever is later, and the margin past it. The code expires in fifteen
-     * minutes, unlike the token, so that a claim sized from anything but the code is told.
+     * until the code or the token expires, whichever is later, and the leeway and the margin past it. The code
+     * expires in fifteen minutes, unlike the token, so that a claim sized from anything but the code is told.
      *
      * @return array<string,array{0: ?int, 1: int}>
      */
     public static function preAuthorizedConsumedEntryTtlProvider(): array
     {
         return [
-            'the token outlives the code' => [3600, 3600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
-            'the code outlives the token' => [60, 900 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
-            'no token expiry given' => [null, 900 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS],
+            'the token outlives the code' => [
+                3600,
+                3600 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            ],
+            'the code outlives the token' => [
+                60,
+                900 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            ],
+            'no token expiry given' => [
+                null,
+                900 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            ],
         ];
     }
 

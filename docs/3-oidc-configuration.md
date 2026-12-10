@@ -306,9 +306,9 @@ request which issued the token; a pre-authorized code presented again is
 refused, as before, and invalidates nothing. The credential endpoint applies
 the rule when it looks the token up, and still refuses a token whose
 Credential Offer was withdrawn. A wallet whose token is lost (below) needs a
-new Credential Offer for a pre-authorized code, which its redemption spent,
-or starts a new authorization in the authorization code flow, while the offer
-allows it.
+new Credential Offer if the token came from one, in either flow, since its
+redemption spent the offer; a wallet which started the authorization code
+flow without an offer starts a new authorization.
 
 What else changes:
 
@@ -330,8 +330,8 @@ What else changes:
   checking it. A token which is no longer valid by then (its code replayed in
   between, for one), or is revoked, is refused as the check refuses it: HTTP
   401, `invalid_token`.
-- Each token kept in the cache only adds a cache entry for its lifetime and a
-  minute. A revoked one keeps it for the longest time an access token is
+- Each token kept in the cache only adds a cache entry for its lifetime,
+  `timestamp_validation_leeway` and a minute. A revoked one keeps it for the longest time an access token is
   accepted, and a minute. So does a token written to the database for its
   refresh token, at every login with a refresh token and at every refresh: its
   entry is then no longer trusted, only read to see that it is no longer kept
@@ -348,6 +348,10 @@ What else changes:
   access token can not be written, for example) leaves the client without a
   usable refresh token, as a database failure at that point does with the
   option off.
+- Nothing in the module deletes users. A token kept in the cache only is not
+  revoked when its user's row is deleted by hand: it passes the bearer token
+  check until it expires. The UserInfo and credential endpoints refuse it, and
+  introspection reports it inactive, once the user's cached copy is gone too.
 
 #### Switching it on or off, and changing lifetimes
 
@@ -385,6 +389,13 @@ keeps in the protocol cache, too:
 Change `authCodeDuration`, `accessTokenDuration`, `vci_access_token_ttl` or
 `timestamp_validation_leeway` the same way, drained and on every node: the
 cache entries take their TTLs from the values set when they are written.
+Raising `accessTokenDuration` or `vci_access_token_ttl` can give a token kept
+in the cache only, issued for a code issued before the change, a longer life
+than the code's entry recording that no replay was seen, which was written for
+the old lifetimes: the token is refused once that entry expires, before its
+own expiry. Tokens with a database row are not affected. To avoid that, let
+the codes issued before the change expire before you resume the flows which
+redeem them.
 Raising `timestamp_validation_leeway` also lengthens the time the access
 tokens already issued are accepted, beyond what their codes' entries were
 written for: a replay of such a code after its entry is gone is refused

@@ -1809,7 +1809,20 @@ class ModuleConfig
         return max(
             $dateTimeHelper->getMaxSecondsOf($this->getAccessTokenDuration()),
             $dateTimeHelper->getMaxSecondsOf($this->getVciAccessTokenDuration()),
-        ) + $dateTimeHelper->getMaxSecondsOf($this->getTimestampValidationLeeway());
+        ) + $this->getMaxTimestampValidationLeewaySeconds();
+    }
+
+
+    /**
+     * An upper bound, in seconds, of the timestamp validation leeway (DateTime::getMaxSecondsOf()): the time the
+     * bearer token check accepts a token past its expiry. A cache entry an access token kept in the cache only depends
+     * on is kept at least that long past the token's expiry.
+     *
+     * @throws \Exception
+     */
+    public function getMaxTimestampValidationLeewaySeconds(): int
+    {
+        return (new DateTimeHelper())->getMaxSecondsOf($this->getTimestampValidationLeeway());
     }
 
 

@@ -455,7 +455,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
     /**
      * A checked store of the marked entry, with the registration of the token's client and, for a token issued for an
      * authorization code, the issuance nonce of this request. The TTL comes from the expiry held in memory, never
-     * from a stored one.
+     * from a stored one, plus the timestamp validation leeway, which the bearer token check grants past the expiry,
+     * and the margin.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -486,7 +487,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         $this->requireProtocolCache()->setChecked(
             $entry,
             $accessTokenEntity->getExpiryDateTime()->getTimestamp() - time() +
-            ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            $this->moduleConfig->getMaxTimestampValidationLeewaySeconds() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
             $this->getCacheKey($tokenId),
         );
 

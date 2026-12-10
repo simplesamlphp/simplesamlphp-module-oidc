@@ -55,6 +55,9 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
     /** What the configuration answers as the bound of the time an access token is accepted for, in seconds. */
     final public const int MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS = 5400;
 
+    /** The timestamp validation leeway, above the margin, so that a TTL which leaves it out is told. */
+    final public const int LEEWAY_SECONDS = 120;
+
     /** The client's registration in UTC, for the creation time which is 05:06:07 in New York. */
     final public const string CLIENT_REGISTRATION = '2026-03-04 10:06:07';
 
@@ -151,6 +154,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
                 ($areAccessTokensCacheOnly && $artifact === ProtocolArtifactEnum::AccessToken),
         );
         $moduleConfig->method('getMaxAccessTokenAcceptanceSeconds')->willReturn($acceptanceSeconds);
+        $moduleConfig->method('getMaxTimestampValidationLeewaySeconds')->willReturn(self::LEEWAY_SECONDS);
 
         return $moduleConfig;
     }
@@ -423,9 +427,10 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $this->assertFalse($entry['is_revoked']);
         $this->assertSame($accessToken->getState(), array_intersect_key($entry, $accessToken->getState()));
         $this->assertNull($this->rowOf($tokenId));
-        // The token's expiry held in memory, plus the margin.
+        // The token's expiry held in memory, plus the leeway the bearer token check grants past it, and the
+        // margin.
         $this->assertEqualsWithDelta(
-            3600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            3600 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
             $this->ttlOf($sut->getCacheKey($tokenId)),
             2,
         );
@@ -817,7 +822,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
         $this->assertEqualsWithDelta(
-            3600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            3600 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
             $this->ttlOf($sut->getCacheKey($tokenId)),
             2,
         );
@@ -1384,7 +1389,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
         $this->assertEqualsWithDelta(
-            3600 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            3600 + self::LEEWAY_SECONDS + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
             $this->ttlOf($sut->getCacheKey($tokenId)),
             2,
         );
