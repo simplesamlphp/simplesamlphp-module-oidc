@@ -166,15 +166,20 @@ class UserRepository extends AbstractDatabaseRepository implements UserRepositor
      *
      * The row decides because the cache entry can differ from it (a cache write that failed after an UPDATE, caches
      * local to each node, a lookup refilling the cache from an older row), and a write skipped on the entry's word
-     * would leave the row outdated. The entry must agree too. Another login's update writes the row and then the
-     * entry, so this login skips only if it read each of them before that update wrote it; the update finishes after
-     * it, and its claims stand in both places. Otherwise one of the reads shows the change and this login updates as
-     * well, so its own claims stand in both, as before. Nothing is ever written to the cache from the row.
+     * would leave the row outdated. The entry must agree too. It is read before the row and again after it, and this
+     * login skips only when all three reads agree with its claims. A change which lands between the first two reads
+     * shows in the row: another login's update, which writes the row and then the entry, even should its write of
+     * the entry fail. One which lands between the last two shows in the entry: a lookup refilling the cache from a
+     * row it read before an update. Either way this login updates, and its own claims stand in both places, as
+     * before. A change which lands after the last read is another request's own doing, whatever this login does: an
+     * update whose write of the entry fails leaves the row and the entry apart, as a refill from an older row leaves
+     * the entry stale. This method never writes the entry from the row.
      *
      * The row is read from the primary, as the user's lookup is (getUserEntityByIdentifier()): a database secondary
      * which has not caught up with a change written moments before would show the earlier claims, and a login
      * bringing them back would then leave the change in the row. A row or a cache entry that can not be read, a
-     * missing row and a missing cache entry all lead to the update.
+     * missing row and a missing cache entry all lead to the update; an entry which does not agree at the first read
+     * leads to it without reading the row.
      *
      * @return bool Whether the user was updated.
      * @throws \Exception
@@ -183,6 +188,11 @@ class UserRepository extends AbstractDatabaseRepository implements UserRepositor
     {
         /** @var string|false $claims The JSON update() writes; false for claims json_encode() refuses. */
         $claims = $userEntity->getState()['claims'];
+
+        if (!$this->isCachedWithClaims($userEntity, $claims)) {
+            $this->update($userEntity);
+            return true;
+        }
 
         try {
             $stmt = $this->database->readPrimary(

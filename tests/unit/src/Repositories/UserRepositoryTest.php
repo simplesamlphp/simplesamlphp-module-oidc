@@ -566,11 +566,10 @@ class UserRepositoryTest extends TestCase
 
 
     /**
-     * Another login's update lands between this login's read of the row and its read of the cache entry: this login
-     * writes its claims over it in both places, as before, rather than leaving the other's in the row behind an entry
-     * that disagrees with it.
+     * Another login's update lands as this login reads the cache entry: the entry shows the change, and this login
+     * writes its claims over it in both places, as before, rather than leaving the other's in the row.
      */
-    public function testConditionalUpdateOverwritesAnUpdateLandingBetweenItsTwoReads(): void
+    public function testConditionalUpdateOverwritesAnUpdateLandingAsItReadsTheCacheEntry(): void
     {
         $repository = $this->conditionalUpdateRepository();
         $admin = json_encode(['uid' => ['jdoe'], 'role' => ['admin']]);
@@ -595,6 +594,79 @@ class UserRepositoryTest extends TestCase
         $this->assertTrue($repository->updateIfClaimsChanged($user));
 
         $this->assertNull($this->cacheAdapter->beforeRead, 'The other update did not run.');
+        $row = $this->rowOf($id);
+        $this->assertSame($admin, $row['claims'] ?? null);
+        $this->assertSame($row, $this->cachedStateOf($repository, $id));
+    }
+
+
+    /**
+     * Another login's update writes the row as this login reads the cache entry, and its write of the entry is lost:
+     * the entry still agrees with this login's claims, the row does not. The row, read last, decides, and this login
+     * writes its claims in both places, rather than skipping on the entry's word and leaving the two apart.
+     */
+    public function testConditionalUpdateReadsTheRowAfterTheCacheEntry(): void
+    {
+        $repository = $this->conditionalUpdateRepository();
+        $admin = json_encode(['uid' => ['jdoe'], 'role' => ['admin']]);
+        $id = $this->insertRow($admin);
+        $user = $repository->getUserEntityByIdentifier($id);
+        $this->assertNotNull($user);
+        $user->setClaims(['uid' => ['jdoe'], 'role' => ['admin']]);
+        $cacheKey = ProtocolCache::keyFor($repository->getCacheKey($id));
+        $this->cacheAdapter->beforeRead = function (string $key) use ($repository, $id, $cacheKey): void {
+            if ($key !== $cacheKey) {
+                return;
+            }
+            $this->cacheAdapter->beforeRead = null;
+            $this->cacheAdapter->dropWrites = true;
+            $repository->update(new UserEntity(
+                $id,
+                new DateTimeImmutable(self::OLD_TIME),
+                new DateTimeImmutable(self::OLD_TIME),
+                ['uid' => ['jdoe'], 'role' => ['member']],
+            ));
+            $this->cacheAdapter->dropWrites = false;
+        };
+
+        $this->assertTrue($repository->updateIfClaimsChanged($user));
+
+        $this->assertNull($this->cacheAdapter->beforeRead, 'The other update did not run.');
+        $row = $this->rowOf($id);
+        $this->assertSame($admin, $row['claims'] ?? null);
+        $this->assertSame($row, $this->cachedStateOf($repository, $id));
+    }
+
+
+    /**
+     * A lookup refills the cache entry from an older row after this login read the row: the row agrees with this
+     * login's claims, the entry no longer does. The entry, read again after the row, shows it, and this login writes
+     * its claims in both places, rather than leaving the entry stale.
+     */
+    public function testConditionalUpdateReadsTheCacheEntryAgainAfterTheRow(): void
+    {
+        $repository = $this->conditionalUpdateRepository();
+        $admin = json_encode(['uid' => ['jdoe'], 'role' => ['admin']]);
+        $id = $this->insertRow($admin);
+        $user = $repository->getUserEntityByIdentifier($id);
+        $this->assertNotNull($user);
+        $user->setClaims(['uid' => ['jdoe'], 'role' => ['admin']]);
+        $cacheKey = ProtocolCache::keyFor($repository->getCacheKey($id));
+        $reads = 0;
+        $this->cacheAdapter->beforeRead = function (string $key) use ($repository, $id, $cacheKey, &$reads): void {
+            if ($key !== $cacheKey || ++$reads < 2) {
+                return;
+            }
+            $this->cacheAdapter->beforeRead = null;
+            $stale = $this->cachedStateOf($repository, $id);
+            $this->assertIsArray($stale);
+            $stale['claims'] = json_encode(['uid' => ['jdoe'], 'role' => ['member']]);
+            $this->protocolCache->set($stale, 3600, $repository->getCacheKey($id));
+        };
+
+        $this->assertTrue($repository->updateIfClaimsChanged($user));
+
+        $this->assertNull($this->cacheAdapter->beforeRead, 'The refill did not run.');
         $row = $this->rowOf($id);
         $this->assertSame($admin, $row['claims'] ?? null);
         $this->assertSame($row, $this->cachedStateOf($repository, $id));
