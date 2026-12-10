@@ -90,6 +90,36 @@ class CacheFactoryTest extends TestCase
         $this->assertSame((float)$ttl, (new ReflectionProperty(RedisStore::class, 'initialTtl'))->getValue($store));
     }
 
+    /**
+     * Memcached reads a TTL above 30 days as a Unix timestamp, which would keep the claim not at all.
+     */
+    #[RequiresPhpExtension('memcached')]
+    public function testCapsAMemcachedClaimAtThirtyDays(): void
+    {
+        $gate = $this->sut([ProtocolArtifactEnum::AuthorizationCode], 'memcached://10.255.255.1')
+            ->forConsumptionGate();
+
+        $this->assertInstanceOf(ConsumptionGate::class, $gate);
+        $store = $this->storeOf($gate, ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS + 1);
+        $this->assertSame(
+            ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS,
+            (new ReflectionProperty(MemcachedStore::class, 'initialTtl'))->getValue($store),
+        );
+    }
+
+    #[RequiresPhpExtension('redis')]
+    public function testDoesNotCapARedisClaim(): void
+    {
+        $gate = $this->sut([ProtocolArtifactEnum::AuthorizationCode], 'redis://127.0.0.1:1')->forConsumptionGate();
+
+        $this->assertInstanceOf(ConsumptionGate::class, $gate);
+        $store = $this->storeOf($gate, ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS + 1);
+        $this->assertSame(
+            (float)(ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS + 1),
+            (new ReflectionProperty(RedisStore::class, 'initialTtl'))->getValue($store),
+        );
+    }
+
     #[RequiresPhpExtension('memcached')]
     public function testUsesAClientObjectAsGiven(): void
     {

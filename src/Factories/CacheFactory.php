@@ -124,14 +124,21 @@ class CacheFactory
     }
 
     /**
-     * Builds the lock store keeping a claim for the TTL given, in seconds.
+     * Builds the lock store keeping a claim for the TTL given, in seconds. A Memcached store keeps it for 30 days at
+     * most: Memcached reads a longer TTL as a Unix timestamp, which this version of the store passes on as given, so
+     * a claim with a longer one would be kept not at all. The configuration keeps the bound below 30 days, but a
+     * clock set back between the caller's time() and the gate's could carry a claim at the bound past it. Redis
+     * keeps any TTL.
      *
      * @return \Closure(int): \Symfony\Component\Lock\PersistingStoreInterface
      */
     protected function lockStoreBuilderFor(object $client): \Closure
     {
         if ($client instanceof \Memcached) {
-            return static fn(int $ttl): PersistingStoreInterface => new MemcachedStore($client, $ttl);
+            return static fn(int $ttl): PersistingStoreInterface => new MemcachedStore(
+                $client,
+                min($ttl, ModuleConfig::MEMCACHED_MAX_RELATIVE_TTL_SECONDS),
+            );
         }
 
         return fn(int $ttl): PersistingStoreInterface => $this->buildRedisLockStore($client, $ttl);
