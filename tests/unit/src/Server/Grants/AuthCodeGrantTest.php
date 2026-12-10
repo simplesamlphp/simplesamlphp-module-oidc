@@ -3932,8 +3932,8 @@ class AuthCodeGrantTest extends TestCase
 
 
     /**
-     * A request which loses the code's consumption to another one, once it spent the offer, runs the replay's
-     * checked cleanup, then the recovery's own checked revocations, and gives the offer back once they are
+     * A request which loses the code's consumption to another one, once it spent the offer, leaves the replay's
+     * cleanup to the recovery: its checked revocations run once, and the offer is given back once they are
      * confirmed.
      */
     public function testCacheOnlyScopeRecoveryAfterALostConsumptionGivesTheOfferBackOnceTheTokensAreRevoked(): void
@@ -3957,9 +3957,6 @@ class AuthCodeGrantTest extends TestCase
         $this->assertSame(
             [
                 ['consume', self::AUTH_CODE_ID],
-                ['guard', self::AUTH_CODE_ID, $deadline],
-                ['checked access', self::AUTH_CODE_ID],
-                ['checked refresh', self::AUTH_CODE_ID],
                 ['checked access', self::AUTH_CODE_ID],
                 ['checked refresh', self::AUTH_CODE_ID],
                 ['release', self::ISSUER_STATE],
@@ -4260,11 +4257,12 @@ class AuthCodeGrantTest extends TestCase
 
 
     /**
-     * A request which loses the consumption of a code kept in the cache only runs the replay's cleanup, then the
-     * recovery's own steps: the replay recorded again, now as a step which has to be confirmed, and both checked
-     * revocations; the offer is given back once all three are.
+     * A request which loses the consumption of a code kept in the cache only leaves the replay's cleanup to the
+     * recovery: the replay recorded once, as a step which has to be confirmed, and both checked revocations; the
+     * offer is given back once all three are. A second write of any of them, which could fail after the first was
+     * confirmed, would keep the offer spent.
      */
-    public function testCacheOnlyScopeRecoveryOfAMarkedCodeAfterALostConsumptionRecordsTheReplayToo(): void
+    public function testCacheOnlyScopeRecoveryOfAMarkedCodeAfterALostConsumptionRecordsTheReplayOnce(): void
     {
         $deadline = time() + 300;
         $this->codesAreCacheOnly = true;
@@ -4284,9 +4282,6 @@ class AuthCodeGrantTest extends TestCase
         $this->assertSame(
             [
                 ['consume', self::AUTH_CODE_ID],
-                ['guard', self::AUTH_CODE_ID, $deadline],
-                ['checked access', self::AUTH_CODE_ID],
-                ['checked refresh', self::AUTH_CODE_ID],
                 ['guard', self::AUTH_CODE_ID, $deadline],
                 ['checked access', self::AUTH_CODE_ID],
                 ['checked refresh', self::AUTH_CODE_ID],

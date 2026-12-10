@@ -1113,7 +1113,16 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                     '(likely reused). Revoking all related access and refresh tokens.',
                     ['client_id' => $client->getIdentifier(), 'auth_code_id' => $authCodePayload->auth_code_id],
                 );
-                $this->revokeTokensOfReusedCode($authCodePayload->auth_code_id, (int)$authCodePayload->expire_time);
+                // Once an offer was spent while codes are kept in the cache only, the recovery below takes these
+                // steps, each of them confirmed, before it gives the offer back. Taken here as well, each would be
+                // written twice, and a second write which failed would keep the offer spent though the first was
+                // confirmed.
+                if ($spentIssuerState === null || !$this->isAuthCodeCacheOnly()) {
+                    $this->revokeTokensOfReusedCode(
+                        $authCodePayload->auth_code_id,
+                        (int)$authCodePayload->expire_time,
+                    );
+                }
                 throw OAuthServerException::invalidGrant('Authorization code has been revoked');
             }
         } catch (Throwable $exception) {
