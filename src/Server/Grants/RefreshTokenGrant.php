@@ -133,6 +133,11 @@ class RefreshTokenGrant extends OAuth2RefreshTokenGrant
      * registered with `dpop_bound_access_tokens` refreshes only with a proof (section 5.2), and the new access token
      * is bound to the key of the request's proof, if any (RFC 9449 section 5).
      *
+     * The new access token is stored in the database, also while access tokens are kept in the protocol cache only:
+     * it gets a refresh token, for which it needs a row anyway, and it is issued once the old refresh token is
+     * revoked. A failed cache write at that point would leave the client with no usable refresh token while the
+     * database is healthy; a failed database write does so with the option off as well.
+     *
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      * @throws \JsonException
      * @throws \Throwable
@@ -208,6 +213,7 @@ class RefreshTokenGrant extends OAuth2RefreshTokenGrant
             $scopes,
             subject: $subject,
             dpopJkt: $verifiedDpopProof?->getJwkThumbprint(),
+            storeInDatabase: true,
         );
         $this->getEmitter()->emit(
             new RequestAccessTokenEvent(RequestEvent::ACCESS_TOKEN_ISSUED, $request, $accessToken),

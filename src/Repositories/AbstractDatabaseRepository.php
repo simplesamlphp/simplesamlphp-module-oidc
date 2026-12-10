@@ -106,8 +106,8 @@ abstract class AbstractDatabaseRepository
 
     /**
      * Whether new access tokens are kept in the protocol cache only. Tokens with a database row (refresh tokens, and
-     * access tokens issued before the switch, stored in the database for their code's storage or their flow, or
-     * promoted for a refresh token) are then neither trusted from the cache nor written to it: their cached copies
+     * access tokens issued before the switch, stored in the database for their code's storage or by the refresh grant,
+     * or promoted for a refresh token) are then neither trusted from the cache nor written to it: their cached copies
      * are no longer kept current.
      */
     protected function areAccessTokensCacheOnly(): bool

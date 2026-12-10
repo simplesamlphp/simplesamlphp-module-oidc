@@ -295,9 +295,9 @@ only at once, and such a token issued by a request which lost a race for the
 code never becomes valid; a request which fails hands out no tokens. A token
 issued for no code (by the implicit grant) depends on its own entry and its
 client only; the refresh grant issues a refresh token with each access token,
-so its tokens go to the database too (below). A token issued for a code with a
-database row (one issued before codes were kept in the cache only) is stored
-in the database, as before.
+so its tokens are written to the database only (below). A token issued for a
+code with a database row (one issued before codes were kept in the cache only)
+is stored in the database, as before.
 
 The access tokens of Verifiable Credential Issuance follow the same rule, in
 both of its flows. They get no refresh token, so they are never written to the
@@ -312,12 +312,15 @@ flow without an offer starts a new authorization.
 
 What else changes:
 
-- An access token for which a refresh token is issued (with the
-  `offline_access` scope, and at every refresh) is written to the database as
-  well, before the refresh token: the refresh token refers to it, and the
+- An access token for which a refresh token is issued is written to the
+  database before the refresh token: the refresh token refers to it, and the
   refresh grant reads it from the database, also after it expired. From then on
-  it is a token with a database row. So logins with a refresh token keep the
-  access token's database write.
+  it is a token with a database row. At a login with the `offline_access`
+  scope, the token is written to the cache first and then to the database as
+  well, so logins with a refresh token keep the access token's database write.
+  At a refresh, the new access token is written to the database only: the old
+  refresh token is revoked by then, so storing the new tokens takes no cache
+  write.
 - Tokens with a database row (those above, those issued before the switch)
   and refresh tokens are neither cached nor trusted from the cache: a cached
   copy of them is no longer kept current. They are read from the primary
@@ -333,9 +336,9 @@ What else changes:
 - Each token kept in the cache only adds a cache entry for its lifetime,
   `timestamp_validation_leeway` and a minute. A revoked one keeps it for the longest time an access token is
   accepted, and a minute. So does a token written to the database for its
-  refresh token, at every login with a refresh token and at every refresh: its
-  entry is then no longer trusted, only read to see that it is no longer kept
-  in the cache only.
+  refresh token at a login: its entry is then no longer trusted, only read to
+  see that it is no longer kept in the cache only. A refresh adds no entry for
+  its tokens.
 - A token kept in the cache only can not be looked up in the database. When
   its entry, or one of its code's, is lost (evicted, or gone with a flush of
   the cache or a restart which does not keep its data), the token is refused
@@ -344,10 +347,6 @@ What else changes:
 - If the cache refuses to record a replay of a code while it still serves
   reads, the code's tokens kept in the cache only may stay valid until they
   expire, unless a later replay of the code is recorded; the error is logged.
-- A refresh which fails after the old refresh token was revoked (when the new
-  access token can not be written, for example) leaves the client without a
-  usable refresh token, as a database failure at that point does with the
-  option off.
 - Nothing in the module deletes users. A token kept in the cache only is not
   revoked when its user's row is deleted by hand: it passes the bearer token
   check until it expires. The UserInfo and credential endpoints refuse it, and

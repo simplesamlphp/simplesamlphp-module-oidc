@@ -950,6 +950,44 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
     }
 
 
+    /**
+     * The refresh grant's store: a row and no cache write, also for a token issued for no code, which
+     * persistNewAccessToken() would keep in the cache only. Its promotion for a refresh token does nothing, and
+     * another request finds it from its row.
+     */
+    public function testTokenStoredInTheDatabaseGetsARowAndNoCacheEntry(): void
+    {
+        [$sut] = $this->cacheOnlyRequest();
+        $accessToken = $this->newAccessToken(null);
+        $tokenId = $accessToken->getIdentifier();
+        $savedKeys = $this->cacheAdapter->savedKeys;
+
+        $sut->persistNewAccessTokenInDatabase($accessToken);
+        $sut->ensureStoredInDatabase($accessToken);
+
+        $this->assertNotNull($this->rowOf($tokenId));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertNull($this->entryOf($sut, $tokenId));
+        [$anotherRequest] = $this->cacheOnlyRequest();
+        $this->assertFalse($anotherRequest->isAccessTokenRevoked($tokenId));
+    }
+
+
+    /**
+     * With codes alone kept in the cache only, a token stored in the database is cached as any token with a row is.
+     */
+    public function testTokenStoredInTheDatabaseIsCachedWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        [$sut] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $accessToken = $this->newAccessToken(null);
+
+        $sut->persistNewAccessTokenInDatabase($accessToken);
+
+        $this->assertNotNull($this->rowOf($accessToken->getIdentifier()));
+        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $accessToken->getIdentifier()));
+    }
+
+
     public function testTokenForACodeThisRequestDoesNotKnowFollowsTheCodesCacheKeys(): void
     {
         [, $issuingCodes] = $this->cacheOnlyRequest();

@@ -66,6 +66,9 @@ trait IssueAccessTokenTrait
      * grant's plain `id_token` response builds one only for the ID Token to be built from (IdTokenBuilder::buildFor()).
      * @param \DateTimeImmutable|null $expiresAt The token's expiry, for a caller which settled it before (the
      * pre-authorized code grant keeps its code's evidence until it); otherwise the TTL is counted from now.
+     * @param bool $storeInDatabase True to store the token in the database whatever the protocol cache options say
+     * (AccessTokenRepositoryInterface::persistNewAccessTokenInDatabase()): the refresh grant's, issued once the old
+     * refresh token is revoked.
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      * @throws \League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException
      */
@@ -88,11 +91,13 @@ trait IssueAccessTokenTrait
         ?string $offerId = null,
         bool $persist = true,
         ?DateTimeImmutable $expiresAt = null,
+        bool $storeInDatabase = false,
     ): AccessTokenEntity {
         $maxGenerationAttempts = self::MAX_RANDOM_TOKEN_GENERATION_ATTEMPTS;
+        $accessTokenRepository = $this->accessTokenRepository;
 
         /** Since we are using our own repository interface, check for proper type. */
-        if (! is_a($this->accessTokenRepository, AccessTokenRepositoryInterface::class)) {
+        if (! $accessTokenRepository instanceof AccessTokenRepositoryInterface) {
             throw OidcServerException::serverError(
                 'Access token repository does not implement ' . AccessTokenRepositoryInterface::class,
             );
@@ -145,8 +150,10 @@ trait IssueAccessTokenTrait
                     offerClaims: $offerClaims,
                     offerId: $offerId,
                 );
-                if ($persist) {
-                    $this->accessTokenRepository->persistNewAccessToken($accessToken);
+                if ($persist && $storeInDatabase) {
+                    $accessTokenRepository->persistNewAccessTokenInDatabase($accessToken);
+                } elseif ($persist) {
+                    $accessTokenRepository->persistNewAccessToken($accessToken);
                 }
                 return $accessToken;
             } catch (UniqueTokenIdentifierConstraintViolationException $e) {

@@ -1191,9 +1191,8 @@ class RefreshTokenGrantTest extends TestCase
     /**
      * The league setter accepts league's access token repository interface, which is wider than the one
      * IssueAccessTokenTrait declares it needs, so a repository can satisfy the setter and still be the
-     * wrong thing. Nothing on this path actually calls a method the narrower interface adds -- only
-     * persistNewAccessToken(), which both declare -- so the guard states an expectation rather than
-     * standing in for a missing method.
+     * wrong thing. The refresh grant stores its tokens with persistNewAccessTokenInDatabase(), which only the
+     * module's interface declares, so the guard is also what keeps that call from failing as an undefined method.
      *
      * @throws \ReflectionException
      */
@@ -1257,6 +1256,36 @@ class RefreshTokenGrantTest extends TestCase
         $this->assertSame(self::USER_ID, $userIdentifier);
         $this->assertInstanceOf(DateTimeImmutable::class, $expiryDateTime);
         $this->assertEqualsWithDelta(time() + 1500, $expiryDateTime->getTimestamp(), 5);
+    }
+
+
+    /**
+     * The refresh grant's call: the token goes to persistNewAccessTokenInDatabase(), never to
+     * persistNewAccessToken(), which could keep it in the cache only.
+     *
+     * @throws \ReflectionException
+     */
+    public function testIssueAccessTokenStoresTheTokenInTheDatabaseWhenAskedTo(): void
+    {
+        $accessToken = $this->createMock(AccessTokenEntity::class);
+        $repository = $this->createMock(AccessTokenRepositoryInterface::class);
+        $this->accessTokenEntityFactoryMock->method('fromData')->willReturn($accessToken);
+        $repository->expects($this->once())->method('persistNewAccessTokenInDatabase')->with($accessToken);
+        $repository->expects($this->never())->method('persistNewAccessToken');
+        $grant = $this->sut();
+        $grant->setAccessTokenRepository($repository);
+
+        $issued = (new ReflectionMethod(RefreshTokenGrant::class, 'issueAccessToken'))->invokeArgs(
+            $grant,
+            [
+                'accessTokenTTL' => new DateInterval('PT15M'),
+                'client' => $this->createMock(ClientEntity::class),
+                'userIdentifier' => self::USER_ID,
+                'storeInDatabase' => true,
+            ],
+        );
+
+        $this->assertSame($accessToken, $issued);
     }
 
 
@@ -1501,7 +1530,9 @@ class RefreshTokenGrantTest extends TestCase
         $grant = $this->sutForARefresh($this->userEntity());
         $accessTokenRepository = $this->createMock(AccessTokenRepositoryInterface::class);
         $accessTokenRepository->expects($this->once())->method('revokeAccessToken')->with(self::ACCESS_TOKEN_ID);
-        $accessTokenRepository->expects($this->once())->method('persistNewAccessToken');
+        // In the database, whatever the protocol cache options say: the old refresh token is revoked by then.
+        $accessTokenRepository->expects($this->once())->method('persistNewAccessTokenInDatabase');
+        $accessTokenRepository->expects($this->never())->method('persistNewAccessToken');
         $grant->setAccessTokenRepository($accessTokenRepository);
         $this->refreshTokenRepositoryMock->expects($this->once())
             ->method('revokeRefreshToken')
@@ -1547,7 +1578,7 @@ class RefreshTokenGrantTest extends TestCase
             ->willReturnCallback(function () use (&$order): void {
                 $order[] = 'revoke';
             });
-        $accessTokenRepository->method('persistNewAccessToken')
+        $accessTokenRepository->method('persistNewAccessTokenInDatabase')
             ->willReturnCallback(function () use (&$order): void {
                 $order[] = 'persist';
             });
@@ -1923,6 +1954,7 @@ class RefreshTokenGrantTest extends TestCase
         $accessTokenRepository = $this->createMock(AccessTokenRepositoryInterface::class);
         $accessTokenRepository->expects($this->never())->method('revokeAccessToken');
         $accessTokenRepository->expects($this->never())->method('persistNewAccessToken');
+        $accessTokenRepository->expects($this->never())->method('persistNewAccessTokenInDatabase');
         $grant->setAccessTokenRepository($accessTokenRepository);
         $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeRefreshToken');
 
@@ -1956,6 +1988,7 @@ class RefreshTokenGrantTest extends TestCase
         $accessTokenRepository = $this->createMock(AccessTokenRepositoryInterface::class);
         $accessTokenRepository->expects($this->never())->method('revokeAccessToken');
         $accessTokenRepository->expects($this->never())->method('persistNewAccessToken');
+        $accessTokenRepository->expects($this->never())->method('persistNewAccessTokenInDatabase');
         $grant->setAccessTokenRepository($accessTokenRepository);
         $this->refreshTokenRepositoryMock->expects($this->never())->method('revokeRefreshToken');
 

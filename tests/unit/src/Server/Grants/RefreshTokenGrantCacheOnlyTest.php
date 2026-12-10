@@ -55,6 +55,8 @@ use Symfony\Component\Lock\Store\InMemoryStore;
 /**
  * The refresh grant on real repositories with access tokens kept in the protocol cache only, in the order of league's
  * parent: the old access token revoked, the old refresh token revoked, a new access token, a new refresh token.
+ * The new access token is stored in the database directly, so that nothing after the revocations depends on a cache
+ * write.
  */
 #[CoversClass(RefreshTokenGrant::class)]
 class RefreshTokenGrantCacheOnlyTest extends TestCase
@@ -373,6 +375,37 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
     /**
      * The access token of a login expires: gone from the cache, its row kept for its refresh token.
      */
+    /**
+     * The database of the access token repository, whose writes fail: every one, or only its INSERTs. Reads go to the
+     * test's database.
+     */
+    protected function failingDatabase(bool $insertsOnly = false): Database
+    {
+        $realDatabase = Database::getInstance();
+        $failingDatabase = $this->createStub(Database::class);
+        $failingDatabase->method('applyPrefix')->willReturnCallback(
+            fn(string $table): string => $realDatabase->applyPrefix($table),
+        );
+        $failingDatabase->method('read')->willReturnCallback(
+            fn(string $statement, array $parameters = []) => $realDatabase->read($statement, $parameters),
+        );
+        $failingDatabase->method('readPrimary')->willReturnCallback(
+            fn(string $statement, array $parameters = []) => $realDatabase->readPrimary($statement, $parameters),
+        );
+        $failingDatabase->method('write')->willReturnCallback(
+            function (string $statement, array $parameters = []) use ($realDatabase, $insertsOnly): int|bool {
+                if (!$insertsOnly || str_starts_with(ltrim($statement), 'INSERT')) {
+                    throw new Exception('The database is down.');
+                }
+
+                return $realDatabase->write($statement, $parameters);
+            },
+        );
+
+        return $failingDatabase;
+    }
+
+
     protected function expire(string $accessTokenId): void
     {
         $this->protocolCache->delete($this->accessTokenCacheKey($accessTokenId));
@@ -384,8 +417,8 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
 
 
     /**
-     * The old access token and refresh token are revoked in their rows, the new access token is promoted for its
-     * refresh token (a row, and an entry no longer marked), and the new refresh token has a row.
+     * The old access token and refresh token are revoked in their rows, the new access token is stored in the database
+     * directly (a row, and no cache entry), and the new refresh token has a row.
      */
     public function testRefreshOnceTheOldAccessTokenExpired(): void
     {
@@ -398,13 +431,10 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
         $this->assertInstanceOf(RefreshTokenEntity::class, $newRefreshToken);
         $this->assertSame(1, (int)$this->rowOf('oidc_access_token', $oldAccessTokenId)['is_revoked']);
         $this->assertSame(1, (int)$this->rowOf('oidc_refresh_token', $oldRefreshTokenId)['is_revoked']);
-        // The new access token is promoted for its refresh token: a row, and an entry no longer marked.
+        // The new access token is stored in the database directly: a row, and no cache entry.
         $newAccessTokenId = $newAccessToken->getIdentifier();
         $this->assertNotNull($this->rowOf('oidc_access_token', $newAccessTokenId));
-        $this->assertSame(
-            $newAccessToken->getState(),
-            $this->protocolCache->get(null, $this->accessTokenCacheKey($newAccessTokenId)),
-        );
+        $this->assertNull($this->protocolCache->get(null, $this->accessTokenCacheKey($newAccessTokenId)));
         $this->assertNotNull($this->rowOf('oidc_refresh_token', $newRefreshToken->getIdentifier()));
         // The revocations went to the rows only.
         $this->assertNull($this->protocolCache->get(null, $this->accessTokenCacheKey($oldAccessTokenId)));
@@ -430,24 +460,48 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
 
 
     /**
-     * A failure after the old refresh token was revoked (here, the new access token can not be stored) leaves the
-     * client without a usable refresh token, as a database failure at that point does with the option off.
+     * A refresh stores its tokens without a cache write: with every write to the cache dropped, it hands out a new
+     * access token and refresh token, both with a row, and the new refresh token works in turn. Once the old refresh
+     * token is revoked, a failed cache write would leave the client with no usable refresh token. (Client
+     * authentication by assertion and DPoP proofs write replay records to the cache, before anything is revoked;
+     * this client authenticates by secret, without a proof.)
+     */
+    public function testRefreshStoresItsTokensWithoutACacheWrite(): void
+    {
+        [$oldAccessTokenId, $oldRefreshTokenId] = $this->login();
+        $this->expire($oldAccessTokenId);
+        $this->cacheAdapter->dropWrites = true;
+
+        [$newAccessToken, $newRefreshToken] = $this->refresh($oldAccessTokenId, $oldRefreshTokenId);
+
+        $this->assertInstanceOf(AccessTokenEntity::class, $newAccessToken);
+        $this->assertInstanceOf(RefreshTokenEntity::class, $newRefreshToken);
+        $this->assertNotNull($this->rowOf('oidc_access_token', $newAccessToken->getIdentifier()));
+        $this->assertNotNull($this->rowOf('oidc_refresh_token', $newRefreshToken->getIdentifier()));
+        $this->assertSame(1, (int)$this->rowOf('oidc_refresh_token', $oldRefreshTokenId)['is_revoked']);
+        [$newerAccessToken] = $this->refresh($newAccessToken->getIdentifier(), $newRefreshToken->getIdentifier());
+        $this->assertInstanceOf(AccessTokenEntity::class, $newerAccessToken);
+    }
+
+
+    /**
+     * A database failure after the old refresh token was revoked (here, the new access token's row can not be
+     * written) leaves the client without a usable refresh token, as it does with the option off.
      */
     public function testRefreshFailingAfterTheOldRefreshTokenWasRevoked(): void
     {
         [$oldAccessTokenId, $oldRefreshTokenId] = $this->login();
         $this->expire($oldAccessTokenId);
         $refreshTokenCount = $this->refreshTokenCount();
-        $this->cacheAdapter->dropWrites = true;
 
         try {
-            $this->refresh($oldAccessTokenId, $oldRefreshTokenId);
+            $this->refresh($oldAccessTokenId, $oldRefreshTokenId, $this->failingDatabase(insertsOnly: true));
             $this->fail('A refresh whose access token could not be stored succeeded.');
-        } catch (OAuthServerException $exception) {
-            $this->assertSame('server_error', $exception->getErrorType());
+        } catch (Exception $exception) {
+            $this->assertSame('The database is down.', $exception->getMessage());
         }
 
-        $this->cacheAdapter->dropWrites = false;
+        $this->assertSame(1, (int)$this->rowOf('oidc_access_token', $oldAccessTokenId)['is_revoked']);
         $this->assertSame($refreshTokenCount, $this->refreshTokenCount());
         $this->assertSame(1, (int)$this->rowOf('oidc_refresh_token', $oldRefreshTokenId)['is_revoked']);
         $this->assertRefreshIsRefused($oldAccessTokenId, $oldRefreshTokenId);
@@ -462,21 +516,9 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
     {
         [$oldAccessTokenId, $oldRefreshTokenId] = $this->login();
         $this->expire($oldAccessTokenId);
-        $realDatabase = Database::getInstance();
-        $failingDatabase = $this->createStub(Database::class);
-        $failingDatabase->method('applyPrefix')->willReturnCallback(
-            fn(string $table): string => $realDatabase->applyPrefix($table),
-        );
-        $failingDatabase->method('read')->willReturnCallback(
-            fn(string $statement, array $parameters = []) => $realDatabase->read($statement, $parameters),
-        );
-        $failingDatabase->method('readPrimary')->willReturnCallback(
-            fn(string $statement, array $parameters = []) => $realDatabase->readPrimary($statement, $parameters),
-        );
-        $failingDatabase->method('write')->willThrowException(new Exception('The database is down.'));
 
         try {
-            $this->refresh($oldAccessTokenId, $oldRefreshTokenId, $failingDatabase);
+            $this->refresh($oldAccessTokenId, $oldRefreshTokenId, $this->failingDatabase());
             $this->fail('A refresh whose old access token could not be revoked succeeded.');
         } catch (Exception $exception) {
             $this->assertSame('The database is down.', $exception->getMessage());
@@ -490,7 +532,7 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
 
     /**
      * With refresh token rotation off the old refresh token stays usable: a second refresh with it works, and each
-     * new access token is promoted for its refresh token (a row, and an entry no longer marked).
+     * new access token is stored in the database directly (a row, and no cache entry).
      */
     public function testRefreshWithRotationOff(): void
     {
@@ -515,8 +557,7 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
         $this->assertSame(0, (int)$this->rowOf('oidc_refresh_token', $oldRefreshTokenId)['is_revoked']);
         foreach ([$firstAccessToken, $secondAccessToken] as $accessToken) {
             $this->assertNotNull($this->rowOf('oidc_access_token', $accessToken->getIdentifier()));
-            $this->assertSame(
-                $accessToken->getState(),
+            $this->assertNull(
                 $this->protocolCache->get(null, $this->accessTokenCacheKey($accessToken->getIdentifier())),
             );
         }

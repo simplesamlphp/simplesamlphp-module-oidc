@@ -4,12 +4,21 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Repositories\Interfaces;
 
+use League\OAuth2\Server\Entities\AccessTokenEntityInterface as OAuth2AccessTokenEntityInterface;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use League\OAuth2\Server\Repositories\AccessTokenRepositoryInterface as OAuth2AccessTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\AccessTokenEntityInterface;
 
 interface AccessTokenRepositoryInterface extends OAuth2AccessTokenRepositoryInterface
 {
+    /**
+     * Stores a new access token in the database, whatever ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS lists:
+     * for the refresh grant, whose new tokens must not depend on a cache write once the old refresh token is revoked.
+     * The token is stored as any token with a database row is.
+     */
+    public function persistNewAccessTokenInDatabase(OAuth2AccessTokenEntityInterface $accessTokenEntity): void;
+
+
     /**
      * Revoke access token(s) associated with the given auth code ID.
      */

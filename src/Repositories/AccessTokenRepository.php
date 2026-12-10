@@ -36,7 +36,8 @@ use Throwable;
  * request which did not consume the code. A token follows its code's storage, whatever its flow: one issued for a
  * code with a database row is stored in the database. A token for which a refresh token is issued is promoted to the
  * database first (ensureStoredInDatabase()); the tokens of Verifiable Credential Issuance get no refresh token, and
- * are never promoted.
+ * are never promoted. The refresh grant stores its tokens in the database directly
+ * (persistNewAccessTokenInDatabase()).
  */
 class AccessTokenRepository extends AbstractDatabaseRepository implements AccessTokenRepositoryInterface
 {
@@ -111,7 +112,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
      * {@inheritdoc}
      *
      * While access tokens are kept in the cache only, a token issued for no authorization code, or for a code kept in
-     * the cache only, gets a checked store of its marked entry and no row, whatever its flow.
+     * the cache only, gets a checked store of its marked entry and no row, whatever its flow. The refresh grant's
+     * tokens are stored by persistNewAccessTokenInDatabase() instead.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -129,6 +131,38 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
             return;
         }
 
+        $this->persistWithRow($accessTokenEntity);
+    }
+
+
+    /**
+     * {@inheritdoc}
+     *
+     * A row, and no cache entry while access tokens are kept in the cache only, so a later ensureStoredInDatabase()
+     * finds nothing to promote.
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Error\Error
+     * @throws \Exception
+     */
+    public function persistNewAccessTokenInDatabase(OAuth2AccessTokenEntityInterface $accessTokenEntity): void
+    {
+        if (!($accessTokenEntity instanceof AccessTokenEntity)) {
+            throw new Error('Invalid AccessTokenEntity');
+        }
+
+        $this->persistWithRow($accessTokenEntity);
+    }
+
+
+    /**
+     * Inserts the token's row and, unless access tokens are kept in the cache only, caches a copy of it.
+     *
+     * @throws \JsonException
+     * @throws \Exception
+     */
+    protected function persistWithRow(AccessTokenEntity $accessTokenEntity): void
+    {
         $this->insert($accessTokenEntity);
 
         $this->cacheOnlyResidency[$accessTokenEntity->getIdentifier()] = false;

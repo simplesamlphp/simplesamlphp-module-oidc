@@ -205,6 +205,17 @@ class AccessTokenRepositoryTest extends TestCase
     }
 
 
+    public function testPersistNewAccessTokenInDatabaseThrowsIfNotAccessTokenEntity(): void
+    {
+        $oAuthAccessTokenEntity = $this->createMock(\League\OAuth2\Server\Entities\AccessTokenEntityInterface::class);
+
+        $this->expectException(Error::class);
+        $this->expectExceptionMessage('Invalid');
+
+        $this->sut()->persistNewAccessTokenInDatabase($oAuthAccessTokenEntity);
+    }
+
+
     /**
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
