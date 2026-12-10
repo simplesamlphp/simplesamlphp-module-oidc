@@ -612,7 +612,9 @@ class ClientEntityFactory
         $expiresAt = empty($state[ClientEntity::KEY_EXPIRES_AT]) ? null :
         $this->helpers->dateTime()->getUtc((string)$state[ClientEntity::KEY_EXPIRES_AT]);
 
-        $isGeneric = (bool)$state[ClientEntity::KEY_IS_GENERIC];
+        // Absent from the copies of clients 6.x cached (it had no such column), which an upgrade keeping the
+        // protocol cache reads until they expire.
+        $isGeneric = (bool)($state[ClientEntity::KEY_IS_GENERIC] ?? false);
 
         /** @var ?mixed[] $extraMetadata */
         $extraMetadata = empty($state[ClientEntity::KEY_EXTRA_METADATA]) ?

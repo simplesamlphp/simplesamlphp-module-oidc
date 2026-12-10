@@ -1318,10 +1318,10 @@ class ClientEntityFactoryTest extends TestCase
 
 
     /**
-     * A row which omits every column the method does not require still reads. `is_enabled` and
-     * `is_generic` are supplied because `fromState()` reads them without a default, unlike every other
-     * optional column; both are NOT NULL with a default in the schema, so a row out of storage always
-     * carries them and the omission is not reachable from the database.
+     * A row which omits every column the method does not require still reads. `is_enabled` is supplied
+     * because `fromState()` reads it without a default, unlike every other optional column; it is NOT NULL
+     * with a default in the schema, so a row out of storage always carries it and the omission is not
+     * reachable from the database.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -1344,6 +1344,42 @@ class ClientEntityFactoryTest extends TestCase
         $this->assertSame([], $client->getPostLogoutRedirectUri());
         $this->assertFalse($client->isConfidential());
         $this->assertNull($client->getExpiresAt());
+    }
+
+
+    /**
+     * A client copy cached by 6.x, whose clients had no `is_generic` column, reads as a client which is not
+     * generic, and without a warning: after an upgrade which keeps the protocol cache, such copies are looked up
+     * until they expire. The warning is caught here, since the test run does not fail on one.
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function testFromStateReadsAStateWithoutIsGenericAsNotGeneric(): void
+    {
+        $warnings = [];
+        set_error_handler(function (int $level, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+
+            return true;
+        });
+
+        try {
+            $client = $this->sut()->fromState([
+                ClientEntity::KEY_ID => 'cached-by-6x',
+                ClientEntity::KEY_SECRET => 'cached-secret',
+                ClientEntity::KEY_NAME => 'Cached Client',
+                ClientEntity::KEY_REDIRECT_URI => '["https://example.org/cb"]',
+                ClientEntity::KEY_SCOPES => '["openid"]',
+                ClientEntity::KEY_REGISTRATION_TYPE => RegistrationTypeEnum::Manual->value,
+                ClientEntity::KEY_IS_ENABLED => true,
+            ]);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $warnings);
+        $this->assertFalse($client->isGeneric());
     }
 
 
