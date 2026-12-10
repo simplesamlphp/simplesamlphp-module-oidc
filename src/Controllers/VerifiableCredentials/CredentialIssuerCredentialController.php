@@ -304,6 +304,20 @@ class CredentialIssuerCredentialController
             throw OidcServerException::serverError('The access token names no Credential Offer.');
         }
 
+        // A token minted for an offer buys nothing once it has expired, to the second. The bearer check accepts a
+        // token for the timestamp validation leeway past its expiry, but its offer's record is kept only until the
+        // token expires (CredentialOfferRepository::recordRedemption()), and the check after linking (linkToOffer())
+        // would refuse it anyway, once everything is signed. Asked before the offer is read, a key proof is validated
+        // (which spends its nonce), a Status List entry is allocated or anything is signed.
+        if ($offerId !== null && $this->hasExpired($accessToken)) {
+            $this->loggerService->notice(
+                'Credential request refused: the access token minted for a Credential Offer has expired.',
+                ['accessTokenId' => $accessToken->getIdentifier(), 'offerId' => $offerId],
+            );
+
+            return $this->invalidTokenResponse('The access token has expired.', $scheme);
+        }
+
         // A token minted for an offer which has since been withdrawn buys nothing more. Asked here, before a Status
         // List entry is allocated or anything is signed, and again once the credentials are linked to the offer
         // (linkToOffer()), which is the answer a listing can rely on.
@@ -1233,7 +1247,7 @@ class CredentialIssuerCredentialController
             }
 
             // The clock is read again after the slow work of signing.
-            if ($accessToken->getExpiryDateTime() <= $this->helpers->dateTime()->getUtc()) {
+            if ($this->hasExpired($accessToken)) {
                 $this->loggerService->notice(
                     'Credential request refused: the access token expired while its credentials were issued.',
                     ['accessTokenId' => $accessToken->getIdentifier(), 'offerId' => $offerId],
@@ -1270,7 +1284,9 @@ class CredentialIssuerCredentialController
      *
      * A withdrawn offer is the token's fault, which no change to the request would mend, and is answered as a
      * revoked token is (RFC 6750 section 3, OpenID4VCI 1.0 section 8.3.1.1). An offer no longer recorded while a
-     * token minted for it lives is this issuer's, since the record is kept until the token expires.
+     * token minted for it lives is this issuer's, since the record is kept until the token expires. A token which
+     * has expired by the lookup, after the request checked it, may have outlived the record, and is refused as
+     * expired.
      *
      * @throws \RuntimeException When the stored offer can not be read.
      */
@@ -1280,6 +1296,16 @@ class CredentialIssuerCredentialController
         AccessTokenTypesEnum $scheme,
     ): ?Response {
         $offer = $this->credentialOfferRepository->find($offerId);
+
+        if (!$offer instanceof CredentialOfferRecord && $this->hasExpired($accessToken)) {
+            $this->loggerService->notice(
+                'Credential request refused: the access token has expired, and the Credential Offer it was minted ' .
+                'for is no longer recorded.',
+                ['accessTokenId' => $accessToken->getIdentifier(), 'offerId' => $offerId],
+            );
+
+            return $this->invalidTokenResponse('The access token has expired.', $scheme);
+        }
 
         if (!$offer instanceof CredentialOfferRecord) {
             $this->loggerService->error(
@@ -1308,6 +1334,16 @@ class CredentialIssuerCredentialController
         }
 
         return null;
+    }
+
+
+    /**
+     * Whether the access token has expired by the module's clock, the second it expires included, without the
+     * timestamp validation leeway: what a token minted for a Credential Offer is held to.
+     */
+    protected function hasExpired(AccessTokenEntity $accessToken): bool
+    {
+        return $accessToken->getExpiryDateTime() <= $this->helpers->dateTime()->getUtc();
     }
 
 

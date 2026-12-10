@@ -177,6 +177,9 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     /** Called when the request links what it signed to its offer, the last step before the final check. */
     protected ?Closure $whileLinking = null;
 
+    /** Called when the offer is looked up, before the lookup answers. */
+    protected ?Closure $whileFinding = null;
+
     /** How many credentials the linker reports linked; null for every one it is given. */
     protected ?int $linkedCount = null;
 
@@ -379,6 +382,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->tokenExpiresIn = '+1 hour';
         $this->tokenExpiresAt = null;
         $this->whileLinking = null;
+        $this->whileFinding = null;
         $this->linkedCount = null;
         $this->linkCalls = [];
         $this->offerLookupFailure = null;
@@ -405,6 +409,10 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->credentialOfferRepositoryMock->method('find')->willReturnCallback(
             function (string $offerId): ?CredentialOfferRecord {
                 $this->offerEvents[] = 'find ' . $offerId;
+
+                if ($this->whileFinding !== null) {
+                    ($this->whileFinding)();
+                }
 
                 if ($this->offerLookupFailure !== null) {
                     throw $this->offerLookupFailure;
@@ -2234,21 +2242,98 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * A token which expired while its credentials were signed no longer keeps its offer's record, which may be
-     * gone by the time a listing is taken, so nothing is handed out.
+     * A token minted for an offer which has expired, here a second ago, is refused before its offer is read, a key
+     * proof is validated, a Status List entry is allocated or anything is signed. The bearer check accepts it within
+     * the timestamp validation leeway, but its offer's record is kept only until it expires, and the check after
+     * linking would refuse it anyway.
      */
-    public function testRefusesWhenTheTokenExpiredWhileItsCredentialsWereIssued(): void
+    public function testRefusesATokenOfAnOfferWhichHasExpiredBeforeAnythingIsSigned(): void
     {
+        $logged = $this->captureLog();
         $this->tokenExpiresIn = '-1 second';
-        $this->routesMock->expects($this->never())->method('newJsonResponse');
-        $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
-            ->with('invalid_token', $this->anything(), 401, $this->anything())
-            ->willReturn($this->createMock(JsonResponse::class));
+        $this->openId4VciProofValidatorMock->expects($this->never())->method('validateRequest');
+        $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
+        $this->accessTokenMock->method('getIdentifier')->willReturn('token_id');
+
+        $response = $this->issue();
+
+        $this->assertRefusedWith('invalid_token', 401);
+        $this->assertChallengesTheRefusedToken($response);
+        $this->assertSame([], $this->signedPayloads);
+        $this->assertSame([], $this->offerEvents);
+        $this->assertContains(
+            [
+                'Credential request refused: the access token minted for a Credential Offer has expired.',
+                ['accessTokenId' => 'token_id', 'offerId' => self::OFFER_ID],
+            ],
+            $this->logLinesOfLevel($logged, 'notice'),
+        );
+    }
+
+
+    /**
+     * The check before anything is signed holds a token of an offer to its expiry to the second, as the check after
+     * linking does: served a second before it, refused from the second it expires, before the offer is read.
+     */
+    #[DataProvider('clockAtTheFinalCheckProvider')]
+    public function testHoldsATokenOfAnOfferToItsExpiryBeforeAnythingIsSigned(
+        string $clockFromExpiry,
+        bool $isServed,
+    ): void {
+        // A whole second, as a stored expiry is, an hour ahead by the system clock.
+        $this->tokenExpiresAt = new DateTimeImmutable('@' . (time() + 3600));
+        $this->useClockAt($this->tokenExpiresAt->modify($clockFromExpiry));
+
+        if ($isServed) {
+            $this->routesMock->expects($this->once())->method('newJsonResponse')
+                ->willReturn($this->createMock(JsonResponse::class));
+        } else {
+            $this->routesMock->expects($this->never())->method('newJsonResponse');
+            $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
+                ->with('invalid_token', $this->anything(), 401, $this->anything())
+                ->willReturn($this->createMock(JsonResponse::class));
+        }
 
         $this->issueTwoRevocableCredentials();
 
-        // Asked after linking, with the clock read again after signing.
-        $this->assertSame(['find ' . self::OFFER_ID, 'link'], $this->offerEvents);
+        $this->assertSame(
+            $isServed ? ['find ' . self::OFFER_ID, 'link', 'find ' . self::OFFER_ID] : [],
+            $this->offerEvents,
+        );
+    }
+
+
+    /**
+     * A token which expires between the check of its expiry and the lookup of its offer may have outlived the
+     * offer's record, which is kept only until the token expires: a record found gone then is the token's fault,
+     * and the token is refused as expired, not as this issuer's failure.
+     */
+    public function testRefusesAsExpiredATokenWhoseOfferIsGoneOnceItHasExpired(): void
+    {
+        $logged = $this->captureLog();
+        $expiresAt = new DateTimeImmutable('@' . (time() + 3600));
+        $this->tokenExpiresAt = $expiresAt;
+        $this->useClockAt($expiresAt->modify('-1 second'));
+        $this->whileFinding = function () use ($expiresAt): void {
+            $this->clockMoment = $expiresAt->modify('+1 second');
+            $this->recordedOffer = null;
+        };
+        $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
+        $this->accessTokenMock->method('getIdentifier')->willReturn('token_id');
+
+        $this->issue();
+
+        $this->assertRefusedWith('invalid_token', 401);
+        $this->assertSame([], $this->signedPayloads);
+        $this->assertSame(['find ' . self::OFFER_ID], $this->offerEvents);
+        $this->assertContains(
+            [
+                'Credential request refused: the access token has expired, and the Credential Offer it was minted ' .
+                'for is no longer recorded.',
+                ['accessTokenId' => 'token_id', 'offerId' => self::OFFER_ID],
+            ],
+            $this->logLinesOfLevel($logged, 'notice'),
+        );
     }
 
 

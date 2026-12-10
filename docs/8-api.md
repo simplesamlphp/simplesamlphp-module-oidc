@@ -346,7 +346,8 @@ last credential of a page rather than a position, so credentials which expire wh
 the pages.
 
 An access token issued for an offer buys credentials as often as its lifetime allows, so the list can grow until
-the token expires. A credential appears once it has been signed and before it is handed to the wallet, so a list
+the token expires, to the second: the timestamp validation leeway the OP grants other tokens does not extend it.
+A credential appears once it has been signed and before it is handed to the wallet, so a list
 taken after the wallet received a credential holds it. A credential issued with no Token Status List entry (its
 configuration is in no Status List pool) is not listed, since the entry is where the link to the offer is kept; nor
 is a credential once it has expired and the cron has removed what linked it to its offer. An offer is kept as long as
