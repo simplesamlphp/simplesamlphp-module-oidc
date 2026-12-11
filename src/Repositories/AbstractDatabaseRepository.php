@@ -6,6 +6,7 @@ namespace SimpleSAML\Module\oidc\Repositories;
 
 use DateTimeZone;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use PDO;
 use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Codebooks\DateFormatsEnum;
@@ -13,6 +14,7 @@ use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
+use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use Throwable;
 
@@ -49,6 +51,15 @@ abstract class AbstractDatabaseRepository
      * the marker.
      */
     final public const string KEY_CACHE_ONLY_CLIENT_CREATED_AT = 'cache_only_client_created_at';
+
+
+    /**
+     * Whether the protocol cache failed a checked write of a new artifact kept in the cache only in this request
+     * (one repository instance serves one request), with the database fallback on: every new artifact this
+     * repository stores for the rest of the request gets a database row (fallBackToTheDatabase()), but an access
+     * token issued for an authorization code (AccessTokenRepository::persistCacheOnly()).
+     */
+    protected bool $isFallingBackToTheDatabase = false;
 
 
     /**
@@ -113,6 +124,41 @@ abstract class AbstractDatabaseRepository
     protected function areAccessTokensCacheOnly(): bool
     {
         return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken);
+    }
+
+
+    /**
+     * Called when the protocol cache failed a checked write of a new artifact kept in the cache only: one of the
+     * artifact's own entries, not any other refusal. With the database fallback on
+     * (ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK), the rest of the request stores its new artifacts
+     * in the database, and the issuer is asked to try again under a new identifier, as for one already taken: every
+     * issuer of codes and access tokens does. So the identifier whose write may have landed in the cache anyway is
+     * never handed out, and no copy of it can shadow the row. With the fallback off, the failure stands.
+     *
+     * @throws \League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function fallBackToTheDatabase(
+        OidcServerException $failure,
+        string $artifact,
+        ?LoggerService $loggerService,
+    ): never {
+        if (!$this->moduleConfig->isProtocolCacheOnlyDatabaseFallbackEnabled()) {
+            throw $failure;
+        }
+
+        $this->isFallingBackToTheDatabase = true;
+        $loggerService?->warning(
+            sprintf(
+                'The protocol cache did not keep a new %s, so it is stored in the database instead under a new ' .
+                'identifier, with every new one this request stores.',
+                $artifact,
+            ),
+            // The cause names the backend's exception class only (ProtocolCache::withheldCause()).
+            ['error' => $failure->getMessage(), 'cause' => $failure->getPrevious()?->getMessage()],
+        );
+
+        throw UniqueTokenIdentifierConstraintViolationException::create();
     }
 
 

@@ -552,6 +552,10 @@ a legitimately large federation.
 - `ModuleConfig::OPTION_PLAIN_OAUTH2_AUTHORIZATION_CODE_ENABLED` - optional,
 serve plain OAuth 2.0 authorization code requests, ones without the `openid`
 scope (default `false`).
+- `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK` - optional,
+store a new code kept in the protocol cache only, or an access token issued
+for no code, in the database instead when the cache does not confirm its
+write (default `true`; see the protocol cache entry below).
 - Several new options for OpenID4VCI support.
 
 Major impact changes:
@@ -845,6 +849,14 @@ a code or access token stays in the cache until it expires even if its user's
 row is deleted by hand. The
 [outage runbook](3-oidc-configuration.md#outage-runbook) has two cutovers, to
 the database alone and back, each with traffic drained.
+- While the protocol cache is down, a new code kept in the cache only, or an
+access token issued for no code, is now stored in the database instead, under
+a new identifier, so that logins go on; 6.6 refused such a login with
+`server_error`. The checks
+which need a protocol cache still fail while it is down (see
+[While the cache is down](3-oidc-configuration.md#while-the-cache-is-down)).
+To keep 6.6's behaviour, set the new option
+`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK` to `false`.
 - Clients and their allowed origins, authorization codes, access and refresh
 tokens, and users are now looked up on the primary database (`database.dsn`),
 never on a secondary (`database.secondaries`), so that a lookup right after a

@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Exception;
 use League\OAuth2\Server\Exception\OAuthServerException;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -30,6 +31,7 @@ use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
@@ -151,13 +153,15 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
     /**
      * A repository on a real protocol cache and lock store, with authorization codes kept in the cache only, or in
-     * the database.
+     * the database, and the database fallback off unless asked for.
      */
     protected function sut(
         bool $isCacheOnly = true,
         ?PersistingStoreInterface $lockStore = null,
         ?IssuanceContext $issuanceContext = null,
         ?Database $database = null,
+        bool $isDatabaseFallbackEnabled = false,
+        ?LoggerService $loggerService = null,
     ): AuthCodeRepository {
         $moduleConfig = $this->createStub(ModuleConfig::class);
         $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
@@ -168,6 +172,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
             self::MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS,
         );
         $moduleConfig->method('getMaxTimestampValidationLeewaySeconds')->willReturn(self::LEEWAY_SECONDS);
+        $moduleConfig->method('isProtocolCacheOnlyDatabaseFallbackEnabled')->willReturn($isDatabaseFallbackEnabled);
 
         $helpers = new Helpers();
 
@@ -184,6 +189,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
 
                 return $lockStore ?? $this->lockStore;
             }),
+            $loggerService,
         );
     }
 
@@ -496,6 +502,229 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
         );
 
         $this->assertOAuthError('server_error', fn() => $sut->persistNewAuthCode($this->newAuthCode()));
+    }
+
+
+    // The database fallback (ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK).
+
+
+    /**
+     * The ways a code's checked writes can fail: refused, answering true without landing, landing with a read-back
+     * which misses, and the entry's write failing once the guard's has landed.
+     *
+     * @return array<string, array{0: string}>
+     */
+    public static function failedCodeWriteProvider(): array
+    {
+        return [
+            'the writes refused' => ['refuseWrites'],
+            'a write answering true without landing' => ['dropWrites'],
+            'a write landing with a read-back which misses' => ['missReads'],
+            'the entry write failing once the guard landed' => ['entryAfterGuard'],
+        ];
+    }
+
+
+    protected function breakCodeWrites(AuthCodeRepository $sut, string $codeId, string $fault): void
+    {
+        if ($fault !== 'entryAfterGuard') {
+            $this->cacheAdapter->$fault = true;
+            return;
+        }
+
+        $guardKey = ProtocolCache::keyFor(...$sut->getGuardCacheKeyElements($codeId));
+        $this->cacheAdapter->afterSave = function (string $key) use ($guardKey): void {
+            if ($key === $guardKey) {
+                $this->cacheAdapter->dropWrites = true;
+            }
+        };
+    }
+
+
+    protected function repairCodeWrites(): void
+    {
+        $this->cacheAdapter->refuseWrites = false;
+        $this->cacheAdapter->dropWrites = false;
+        $this->cacheAdapter->missReads = false;
+        $this->cacheAdapter->afterSave = null;
+    }
+
+
+    /**
+     * Persists the code, which has to be refused as an identifier already taken: what the issuers answer by trying
+     * again under a new one.
+     */
+    protected function assertFallsBack(AuthCodeRepository $sut, AuthCodeEntity $authCode): void
+    {
+        try {
+            $sut->persistNewAuthCode($authCode);
+            $this->fail('A code whose cache write failed was stored.');
+        } catch (UniqueTokenIdentifierConstraintViolationException $exception) {
+            $this->assertSame('access_token_duplicate', $exception->getErrorType());
+        }
+    }
+
+
+    /**
+     * With the fallback on, a code whose cache write fails gets no row, and is refused for a new identifier, so that
+     * the identifier whose write may have landed is never handed out; a warning which names no code is logged. The
+     * request's next code gets a row and no cache write, even with the cache back, and another request finds it
+     * with the cache down.
+     */
+    #[DataProvider('failedCodeWriteProvider')]
+    public function testCacheOnlyPersistWhoseWriteFailsFallsBackToTheDatabaseUnderANewIdentifier(string $fault): void
+    {
+        $warnings = [];
+        $loggerService = $this->createStub(LoggerService::class);
+        $loggerService->method('warning')->willReturnCallback(
+            function (string $message, array $context = []) use (&$warnings): void {
+                $warnings[] = [$message, $context];
+            },
+        );
+        $sut = $this->sut(isDatabaseFallbackEnabled: true, loggerService: $loggerService);
+        $failedCode = $this->newAuthCode();
+        $failedCodeId = $failedCode->getIdentifier();
+        $this->breakCodeWrites($sut, $failedCodeId, $fault);
+
+        $this->assertFallsBack($sut, $failedCode);
+
+        $this->repairCodeWrites();
+        $this->assertNull($this->rowOf($failedCodeId));
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('authorization code', $warnings[0][0]);
+        $this->assertStringNotContainsString($failedCodeId, (string)json_encode($warnings));
+
+        $savedKeys = $this->cacheAdapter->savedKeys;
+        $fallbackCode = $this->newAuthCode();
+        $fallbackCodeId = $fallbackCode->getIdentifier();
+        $sut->persistNewAuthCode($fallbackCode);
+
+        $row = $this->rowOf($fallbackCodeId);
+        $this->assertNotNull($row);
+        $this->assertSame(0, (int)$row['is_revoked']);
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $this->assertNull($this->entry($sut, $fallbackCodeId));
+        $this->assertFalse($sut->isKeptInCacheOnly($fallbackCodeId));
+        $this->assertCount(1, $warnings);
+
+        $this->cacheAdapter->missReads = true;
+        $this->cacheAdapter->refuseWrites = true;
+        $anotherRequest = $this->sut(isDatabaseFallbackEnabled: true);
+        $this->assertFalse($anotherRequest->isKeptInCacheOnly($fallbackCodeId));
+        $this->assertSame($fallbackCodeId, $anotherRequest->findById($fallbackCodeId)?->getIdentifier());
+    }
+
+
+    /**
+     * A code stored by the fallback is redeemed by its row while the cache answers every read as a miss: a
+     * conditional UPDATE, once, with no cache write, and the lock store is never asked.
+     */
+    public function testFallbackCodeIsRedeemedOnceByItsRowWhileTheCacheIsDown(): void
+    {
+        $sut = $this->sut(isDatabaseFallbackEnabled: true);
+        $this->cacheAdapter->refuseWrites = true;
+        $this->assertFallsBack($sut, $this->newAuthCode());
+        $authCode = $this->newAuthCode();
+        $codeId = $authCode->getIdentifier();
+        $sut->persistNewAuthCode($authCode);
+        // Writes land again, and are recorded, so that the redemption is seen to write nothing; reads still miss.
+        $this->cacheAdapter->refuseWrites = false;
+        $this->cacheAdapter->missReads = true;
+        $lockStore = $this->createMock(PersistingStoreInterface::class);
+        $lockStore->expects($this->never())->method($this->anything());
+
+        $this->issuanceContext->begin();
+        $redemption = $this->sut(lockStore: $lockStore, isDatabaseFallbackEnabled: true);
+        $this->assertFalse($redemption->isAuthCodeRevoked($codeId));
+        $this->assertTrue($redemption->consumeAuthCode($codeId, time() + 600));
+
+        $replay = $this->sut(lockStore: $lockStore, isDatabaseFallbackEnabled: true);
+        $this->assertFalse($replay->consumeAuthCode($codeId, time() + 600));
+        $this->assertTrue($replay->isAuthCodeRevoked($codeId));
+        $this->assertSame(1, (int)($this->rowOf($codeId)['is_revoked'] ?? 0));
+        $this->assertSame([], $this->cacheAdapter->savedKeys);
+    }
+
+
+    /**
+     * The failed write may have taken the code's lifetime, and an issuer may keep the expiry it set before: a code
+     * the fallback would store expired is refused, with no row.
+     */
+    public function testFallbackRefusesACodeWhichExpiredWhileTheCacheFailed(): void
+    {
+        $sut = $this->sut(isDatabaseFallbackEnabled: true);
+        $this->cacheAdapter->refuseWrites = true;
+        $this->assertFallsBack($sut, $this->newAuthCode());
+        $expiredCode = $this->newAuthCode(expiry: '-1 second');
+
+        $this->assertOAuthError('server_error', fn() => $sut->persistNewAuthCode($expiredCode));
+        $this->assertNull($this->rowOf($expiredCode->getIdentifier()));
+    }
+
+
+    /**
+     * With the fallback off, the failure stands, and the request's next code is kept in the cache only again.
+     */
+    public function testCacheOnlyPersistWhoseWriteFailsIsAServerErrorWithTheFallbackOff(): void
+    {
+        $sut = $this->sut();
+        $failedCode = $this->newAuthCode();
+        $this->cacheAdapter->refuseWrites = true;
+
+        $this->assertOAuthError('server_error', fn() => $sut->persistNewAuthCode($failedCode));
+
+        $this->cacheAdapter->refuseWrites = false;
+        $this->assertNull($this->rowOf($failedCode->getIdentifier()));
+        $nextCode = $this->newAuthCode();
+        $sut->persistNewAuthCode($nextCode);
+        $this->assertNull($this->rowOf($nextCode->getIdentifier()));
+        $this->assertTrue($sut->isKeptInCacheOnly($nextCode->getIdentifier()));
+    }
+
+
+    /**
+     * Only a failed cache write falls back: a code expired before it is stored is refused as before, with no write,
+     * and the request's next code is kept in the cache only.
+     */
+    public function testCacheOnlyPersistOfAnExpiredCodeDoesNotFallBack(): void
+    {
+        $sut = $this->sut(isDatabaseFallbackEnabled: true);
+        $expiredCode = $this->newAuthCode(expiry: '-1 day');
+
+        $this->assertOAuthError('server_error', fn() => $sut->persistNewAuthCode($expiredCode));
+
+        $this->assertNull($this->rowOf($expiredCode->getIdentifier()));
+        $this->assertSame([], $this->cacheAdapter->savedKeys);
+        $nextCode = $this->newAuthCode();
+        $sut->persistNewAuthCode($nextCode);
+        $this->assertNull($this->rowOf($nextCode->getIdentifier()));
+        $this->assertTrue($sut->isKeptInCacheOnly($nextCode->getIdentifier()));
+    }
+
+
+    /**
+     * Without a protocol cache there is no write to fail: the refusal stands with the fallback on.
+     */
+    public function testCacheOnlyPersistWithoutAProtocolCacheDoesNotFallBack(): void
+    {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturn(true);
+        $moduleConfig->method('isProtocolCacheOnlyDatabaseFallbackEnabled')->willReturn(true);
+        $helpers = new Helpers();
+        $sut = new AuthCodeRepository(
+            $moduleConfig,
+            Database::getInstance(),
+            null,
+            $this->clientRepositoryMock,
+            new AuthCodeEntityFactory($helpers, new ScopeEntityFactory()),
+            $helpers,
+            $this->issuanceContext,
+            null,
+        );
+        $authCode = $this->newAuthCode();
+
+        $this->assertOAuthError('server_error', fn() => $sut->persistNewAuthCode($authCode));
+        $this->assertNull($this->rowOf($authCode->getIdentifier()));
     }
 
 

@@ -777,8 +777,10 @@ $config = [
      * Credential Issuance included. Read "Keeping authorization codes and
      * access tokens in the cache only" in the configuration documentation
      * first: switching this on or off has to be coordinated across all
-     * nodes, and logins with the authorization code flow, and pre-authorized
-     * Credential Offers, stop while the cache is down.
+     * nodes. While the cache is down, new codes and access tokens go to the
+     * database instead, unless the database fallback below is off, but the
+     * checks which need a protocol cache fail, and the codes and tokens
+     * already kept in the cache can not be used.
      */
     ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
@@ -806,6 +808,17 @@ $config = [
 //        $client->addServer('locks.example.org', 11211);
 //        return $client;
 //    })(),
+
+    /**
+     * Whether a new authorization code kept in the cache only, or an access
+     * token issued for no code, is stored in the database instead when the
+     * protocol cache does not confirm its write, so that logins go on while
+     * the cache is down. It is stored under a new identifier, so that a copy
+     * which reached the cache anyway is never handed out. Only used while an
+     * artifact is kept in the cache only. On by default; off, such a login
+     * fails with server_error.
+     */
+    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK => true,
 
     /**
      * Protocol cache duration for user entities (authenticated users data).

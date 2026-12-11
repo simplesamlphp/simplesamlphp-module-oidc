@@ -11,6 +11,7 @@ use DateTimeInterface;
 use Exception;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use League\OAuth2\Server\Entities\ScopeEntityInterface;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -762,28 +763,28 @@ class CredentialOfferUriFactoryTest extends TestCase
 
 
     /**
-     * A code which carries a transaction code gets its attempts at it once it is stored, under the identifier and
-     * until the expiry it was stored with; the token endpoint then spends them.
+     * A code which carries a transaction code gets its attempts at it before it is stored, under the identifier and
+     * until the expiry it is then stored with, so that attempts which can not be given leave no code behind; the
+     * token endpoint then spends them.
      */
-    public function testGivesTheStoredCodeItsTransactionCodeAttempts(): void
+    public function testGivesTheCodeItsTransactionCodeAttemptsBeforeItIsStored(): void
     {
         $this->emailFactoryMock->method('build')->willReturn($this->emailMock);
         $order = [];
-        $stored = null;
-        $this->authCodeRepositoryMock->expects($this->once())->method('persistNewAuthCode')
-            ->willReturnCallback(function (AuthCodeEntity $authCode) use (&$order, &$stored): void {
-                $order[] = 'persist';
-                $stored = $authCode;
-            });
+        $opened = [];
         $this->txCodeAttemptLimiterMock->expects($this->once())->method('open')
             ->willReturnCallback(
-                function (string $id, DateTimeInterface $expiresAt) use (&$order, &$stored): void {
+                function (string $id, DateTimeInterface $expiresAt) use (&$order, &$opened): void {
                     $order[] = 'open';
-                    $this->assertInstanceOf(AuthCodeEntity::class, $stored);
-                    $this->assertSame($stored->getIdentifier(), $id);
-                    $this->assertEquals($stored->getExpiryDateTime(), $expiresAt);
+                    $opened = [$id, $expiresAt];
                 },
             );
+        $this->authCodeRepositoryMock->expects($this->once())->method('persistNewAuthCode')
+            ->willReturnCallback(function (AuthCodeEntity $authCode) use (&$order, &$opened): void {
+                $order[] = 'persist';
+                $this->assertSame($opened[0] ?? null, $authCode->getIdentifier());
+                $this->assertEquals($opened[1] ?? null, $authCode->getExpiryDateTime());
+            });
 
         $this->sut()->buildPreAuthorized(
             ['credential-configuration'],
@@ -791,7 +792,42 @@ class CredentialOfferUriFactoryTest extends TestCase
             useTxCode: true,
         );
 
-        $this->assertSame(['persist', 'open'], $order);
+        $this->assertSame(['open', 'persist'], $order);
+    }
+
+
+    /**
+     * Each identifier tried gets its attempts before its code is stored: the one the repository refused (the
+     * protocol cache failed to keep it, and the database fallback asks for a new identifier) as well as the one
+     * then stored.
+     */
+    public function testGivesEachTriedCodeItsAttemptsBeforeItIsStored(): void
+    {
+        $this->emailFactoryMock->method('build')->willReturn($this->emailMock);
+        $this->randomMock = $this->createMock(Random::class);
+        $this->randomMock->expects($this->exactly(2))->method('generateID')
+            ->willReturnOnConsecutiveCalls('code-1', 'code-2');
+        $order = [];
+        $this->txCodeAttemptLimiterMock->expects($this->exactly(2))->method('open')
+            ->willReturnCallback(function (string $id) use (&$order): void {
+                $order[] = "open $id";
+            });
+        $this->authCodeRepositoryMock->expects($this->exactly(2))->method('persistNewAuthCode')
+            ->willReturnCallback(function (AuthCodeEntity $authCode) use (&$order): void {
+                $order[] = 'persist ' . $authCode->getIdentifier();
+                if ($authCode->getIdentifier() === 'code-1') {
+                    throw UniqueTokenIdentifierConstraintViolationException::create();
+                }
+            });
+
+        $offer = $this->decodeOffer($this->sut()->buildPreAuthorized(
+            ['credential-configuration'],
+            ['uid' => ['user-1'], 'mail' => ['user@example.org']],
+            useTxCode: true,
+        )->getUri());
+
+        $this->assertSame(['open code-1', 'persist code-1', 'open code-2', 'persist code-2'], $order);
+        $this->assertSame('code-2', $offer['grants'][self::PRE_AUTHORIZED_GRANT]['pre-authorized_code']);
     }
 
 
@@ -808,13 +844,15 @@ class CredentialOfferUriFactoryTest extends TestCase
 
 
     /**
-     * A code whose attempts could not be kept could never be redeemed, so no offer is made for it.
+     * A code whose attempts could not be kept could never be redeemed, so no offer is made for it, and the code is
+     * not stored: in the database it would keep the Transaction Code and the user's attributes until it expired.
      */
     public function testOffersNothingWhenTheAttemptsCanNotBeKept(): void
     {
         $this->emailFactoryMock->method('build')->willReturn($this->emailMock);
         $this->txCodeAttemptLimiterMock->method('open')
             ->willThrowException(new RuntimeException('The protocol cache did not keep them.'));
+        $this->authCodeRepositoryMock->expects($this->never())->method('persistNewAuthCode');
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('The protocol cache did not keep them.');
@@ -909,6 +947,35 @@ class CredentialOfferUriFactoryTest extends TestCase
             ['Failed to generate Authorization Code ID: SQLSTATE[23000]: Integrity constraint violation'],
             $this->logged('warning'),
         );
+        $this->assertSame([], $this->logged('error'));
+    }
+
+
+    /**
+     * The repository asks for a new identifier when the protocol cache failed to keep the code and the database
+     * fallback is on: the next attempt is stored in the database, and the retry is no failure to warn about.
+     */
+    public function testRetriesWithoutAWarningWhenTheRepositoryAsksForANewIdentifier(): void
+    {
+        $this->randomMock = $this->createMock(Random::class);
+        $this->randomMock->expects($this->exactly(2))->method('generateID')
+            ->willReturnOnConsecutiveCalls('code-1', 'code-2');
+        $persisted = [];
+        $this->authCodeRepositoryMock->expects($this->exactly(2))->method('persistNewAuthCode')
+            ->willReturnCallback(function (AuthCodeEntity $authCode) use (&$persisted): void {
+                $persisted[] = $authCode->getIdentifier();
+                if ($authCode->getIdentifier() === 'code-1') {
+                    throw UniqueTokenIdentifierConstraintViolationException::create();
+                }
+            });
+
+        $offer = $this->decodeOffer(
+            $this->sut()->buildPreAuthorized(['credential-configuration'], ['uid' => ['user-1']])->getUri(),
+        );
+
+        $this->assertSame(['code-1', 'code-2'], $persisted);
+        $this->assertSame('code-2', $offer['grants'][self::PRE_AUTHORIZED_GRANT]['pre-authorized_code']);
+        $this->assertSame([], $this->logged('warning'));
         $this->assertSame([], $this->logged('error'));
     }
 

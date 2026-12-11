@@ -328,6 +328,11 @@ class DatabaseMigration
             $this->version20261111000001();
             $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261111000001')");
         }
+
+        if (!in_array('20261211000001', $versions, true)) {
+            $this->version20261211000001();
+            $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261211000001')");
+        }
     }
 
 
@@ -1567,6 +1572,45 @@ EOT
         return ModuleConfig::hasPrimaryDatabaseReadCapability() ?
         $this->database->readPrimary($statement, $params) :
         $this->database->read($statement, $params);
+    }
+
+
+    /**
+     * What a code or an access token carries from the request or from the API caller has no size limit of its own:
+     * the nonce of an authorization request (on the code), the authorization details of a credential request (on the
+     * code and on the token), the claims request parameter (requested_claims, on the token), and the user attributes
+     * a pre-authorized Credential Offer was made with (offer_claims, on the code and on the token). A long nonce,
+     * extension members of authorization details, or an attribute such as a photo, take it past the 64 KB MySQL's
+     * TEXT holds: a MySQL server in strict mode refused such a code or token, and one without truncated the value,
+     * which then failed when it was read. Codes and tokens kept in the protocol cache only meet this too once the
+     * cache's database fallback stores one. The next size up holds 16 MB (largeTextColumnType()). PostgreSQL and
+     * SQLite place no such limit on TEXT.
+     *
+     * Changing a column's type rebuilds the table, so the columns of a table are changed in one statement. MODIFY is
+     * repeatable, so an interrupted run can run again.
+     */
+    private function version20261211000001(): void
+    {
+        if ($this->database->getDriver() !== self::DRIVER_MYSQL) {
+            return;
+        }
+
+        $type = $this->largeTextColumnType();
+        $columnsByTable = [
+            AuthCodeRepository::TABLE_NAME => ['nonce', 'authorization_details', 'offer_claims'],
+            AccessTokenRepository::TABLE_NAME => ['requested_claims', 'authorization_details', 'offer_claims'],
+        ];
+
+        foreach ($columnsByTable as $table => $columns) {
+            $modifications = [];
+            foreach ($columns as $column) {
+                $modifications[] = "MODIFY $column $type NULL";
+            }
+
+            $this->database->write(
+                'ALTER TABLE ' . $this->database->applyPrefix($table) . ' ' . implode(', ', $modifications),
+            );
+        }
     }
 
 

@@ -7295,6 +7295,56 @@ class ModuleConfigTest extends TestCase
     }
 
 
+    /**
+     * Read without an artifact kept in the cache only, so that no lock store (and no memcached extension) is needed.
+     */
+    public function testTheDatabaseFallbackIsOnUnlessSwitchedOff(): void
+    {
+        $this->assertTrue($this->sut()->isProtocolCacheOnlyDatabaseFallbackEnabled());
+        $this->assertTrue(
+            $this->sut(overrides: [ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK => true])
+                ->isProtocolCacheOnlyDatabaseFallbackEnabled(),
+        );
+        $this->assertFalse(
+            $this->sut(overrides: [ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK => false])
+                ->isProtocolCacheOnlyDatabaseFallbackEnabled(),
+        );
+    }
+
+
+    /**
+     * @return array<string, array{0: mixed, 1: array}>
+     */
+    public static function malformedDatabaseFallbackProvider(): array
+    {
+        return [
+            'a string, codes in the cache only' => ['false', [ProtocolArtifactEnum::AuthorizationCode]],
+            'an integer, codes in the cache only' => [0, [ProtocolArtifactEnum::AuthorizationCode]],
+            'a string, nothing in the cache only' => ['false', []],
+            // The configuration takes an explicit null for an option left out, which would mean on.
+            'null, codes in the cache only' => [null, [ProtocolArtifactEnum::AuthorizationCode]],
+            'null, nothing in the cache only' => [null, []],
+        ];
+    }
+
+
+    /**
+     * Refused on every request, also while no artifact is kept in the cache only, so that a mistake shows before
+     * the first outage does.
+     */
+    #[DataProvider('malformedDatabaseFallbackProvider')]
+    public function testAMalformedDatabaseFallbackIsRefused(mixed $value, array $artifacts): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK);
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => $artifacts,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK => $value,
+        ]));
+    }
+
+
     public function testNoArtifactIsKeptInTheCacheOnlyByDefault(): void
     {
         $sut = $this->sut(overrides: [ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => null]);

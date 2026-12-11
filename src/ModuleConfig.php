@@ -319,6 +319,8 @@ class ModuleConfig
 
     final public const string OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE = 'protocol_cache_only_lock_store';
 
+    final public const string OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK = 'protocol_cache_only_database_fallback';
+
     final public const string OPTION_DISALLOW_IMPLICIT_FOR_CONFIDENTIAL_CLIENTS =
     'disallow_implicit_for_confidential_clients';
 
@@ -745,6 +747,20 @@ class ModuleConfig
      */
     private function validateProtocolCacheOnlyArtifacts(): void
     {
+        // Read raw, since the configuration takes an explicit null for an option left out, which here would mean
+        // the default, on: a null written to switch the fallback off is refused instead.
+        $configuration = $this->config()->toArray();
+
+        if (
+            array_key_exists(self::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK, $configuration) &&
+            !is_bool($configuration[self::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK])
+        ) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s must be true or false; leave it out for the default, true.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK,
+            ));
+        }
+
         /** @var mixed $artifacts */
         $artifacts = $this->config()->getOptionalValue(self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS, []);
 
@@ -1729,6 +1745,17 @@ class ModuleConfig
         return $adapterClass !== null &&
         !is_a($adapterClass, ArrayAdapter::class, true) &&
         !is_a($adapterClass, NullAdapter::class, true);
+    }
+
+
+    /**
+     * Whether a new authorization code kept in the protocol cache only, or an access token issued for no code, is
+     * stored in the database instead when the cache does not confirm its write, so that logins go on while the cache
+     * is down. On when unset.
+     */
+    public function isProtocolCacheOnlyDatabaseFallbackEnabled(): bool
+    {
+        return $this->config()->getOptionalBoolean(self::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK, true);
     }
 
 

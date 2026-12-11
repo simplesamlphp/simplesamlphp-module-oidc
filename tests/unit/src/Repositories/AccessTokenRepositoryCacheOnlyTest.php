@@ -7,6 +7,7 @@ namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 use DateTimeImmutable;
 use DateTimeZone;
 use Exception;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use PDO;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -33,6 +34,7 @@ use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
@@ -142,11 +144,13 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * A configuration which keeps authorization codes and, unless told otherwise, access tokens in the cache only.
+     * A configuration which keeps authorization codes and, unless told otherwise, access tokens in the cache only,
+     * with the database fallback off unless asked for.
      */
     protected function moduleConfig(
         bool $areAccessTokensCacheOnly = true,
         int $acceptanceSeconds = self::MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS,
+        bool $isDatabaseFallbackEnabled = false,
     ): ModuleConfig {
         $moduleConfig = $this->createStub(ModuleConfig::class);
         $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
@@ -155,6 +159,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         );
         $moduleConfig->method('getMaxAccessTokenAcceptanceSeconds')->willReturn($acceptanceSeconds);
         $moduleConfig->method('getMaxTimestampValidationLeewaySeconds')->willReturn(self::LEEWAY_SECONDS);
+        $moduleConfig->method('isProtocolCacheOnlyDatabaseFallbackEnabled')->willReturn($isDatabaseFallbackEnabled);
 
         return $moduleConfig;
     }
@@ -174,8 +179,10 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         bool $areAccessTokensCacheOnly = true,
         ?Database $database = null,
         int $acceptanceSeconds = self::MAX_ACCESS_TOKEN_ACCEPTANCE_SECONDS,
+        bool $isDatabaseFallbackEnabled = false,
+        ?LoggerService $loggerService = null,
     ): array {
-        $moduleConfig = $this->moduleConfig($areAccessTokensCacheOnly, $acceptanceSeconds);
+        $moduleConfig = $this->moduleConfig($areAccessTokensCacheOnly, $acceptanceSeconds, $isDatabaseFallbackEnabled);
         $helpers = new Helpers();
         $issuanceContext = new IssuanceContext();
 
@@ -188,6 +195,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
             $helpers,
             $issuanceContext,
             new ConsumptionGate(fn(int $ttl): PersistingStoreInterface => $this->lockStore),
+            $loggerService,
         );
 
         $sut = new AccessTokenRepository(
@@ -204,6 +212,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
             $helpers,
             $authCodeRepository,
             $issuanceContext,
+            $loggerService,
         );
 
         return [$sut, $authCodeRepository, $issuanceContext];
@@ -467,6 +476,162 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
         $this->cacheAdapter->$fault = false;
         $this->assertNull($this->rowOf($accessToken->getIdentifier()));
+    }
+
+
+    /**
+     * With the fallback on, a token issued for no code (by the implicit grant) whose cache write fails gets no row,
+     * and is refused for a new identifier, so that the identifier whose write may have landed is never handed out; a
+     * warning which names no token is logged. The request's next token gets a row and no cache entry, which another
+     * request finds with the cache down.
+     */
+    #[DataProvider('unconfirmedWriteProvider')]
+    public function testTokenWithoutACodeWhoseWriteFailsFallsBackToTheDatabase(string $fault): void
+    {
+        $warnings = [];
+        $loggerService = $this->createStub(LoggerService::class);
+        $loggerService->method('warning')->willReturnCallback(
+            function (string $message, array $context = []) use (&$warnings): void {
+                $warnings[] = [$message, $context];
+            },
+        );
+        [$sut] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true, loggerService: $loggerService);
+        $failedToken = $this->newAccessToken(null);
+        $this->cacheAdapter->$fault = true;
+
+        try {
+            $sut->persistNewAccessToken($failedToken);
+            $this->fail('A token whose cache write failed was stored.');
+        } catch (UniqueTokenIdentifierConstraintViolationException $exception) {
+            $this->assertSame('access_token_duplicate', $exception->getErrorType());
+        }
+
+        $this->cacheAdapter->$fault = false;
+        $this->assertNull($this->rowOf($failedToken->getIdentifier()));
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString('access token', $warnings[0][0]);
+        $this->assertStringNotContainsString($failedToken->getIdentifier(), (string)json_encode($warnings));
+
+        $savedKeys = $this->cacheAdapter->savedKeys;
+        $fallbackToken = $this->newAccessToken(null);
+        $tokenId = $fallbackToken->getIdentifier();
+        $sut->persistNewAccessToken($fallbackToken);
+
+        $this->assertNotNull($this->rowOf($tokenId));
+        $this->assertNull($this->entryOf($sut, $tokenId));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+
+        $this->cacheAdapter->missReads = true;
+        [$anotherRequest] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true);
+        $this->assertFalse($anotherRequest->isAccessTokenRevoked($tokenId));
+    }
+
+
+    /**
+     * A token issued for a code kept in the cache only never falls back: it is valid only while the code's entries
+     * show its redemption by this request (the issuance nonce) and no replay, which a row would not check. Its
+     * failure stands, also once another token of the request fell back, and with the cache back the request keeps
+     * such a token in the cache only again.
+     */
+    #[DataProvider('unconfirmedWriteProvider')]
+    public function testTokenOfACacheOnlyCodeWhoseWriteFailsIsAServerErrorWithTheFallbackOn(string $fault): void
+    {
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true);
+        [$codeId] = $this->issueCode($authCodeRepository);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $this->cacheAdapter->$fault = true;
+
+        try {
+            $sut->persistNewAccessToken($this->newAccessToken(null));
+            $this->fail('A token whose cache write failed was stored.');
+        } catch (UniqueTokenIdentifierConstraintViolationException) {
+        }
+
+        $accessToken = $this->newAccessToken($codeId);
+        $this->assertServerError(
+            fn() => $sut->persistNewAccessToken($accessToken),
+            'A token issued for a code kept in the cache only was stored in the database.',
+        );
+
+        $this->cacheAdapter->$fault = false;
+        $this->assertNull($this->rowOf($accessToken->getIdentifier()));
+        $nextToken = $this->newAccessToken($codeId);
+        $sut->persistNewAccessToken($nextToken);
+        $this->assertNull($this->rowOf($nextToken->getIdentifier()));
+        $this->assertIsArray($this->entryOf($sut, $nextToken->getIdentifier()));
+    }
+
+
+    /**
+     * Only a failed cache write falls back: a token past its expiry, its leeway and the margin when it is stored is
+     * refused before any write, and the request's next token is kept in the cache only.
+     */
+    public function testCacheOnlyTokenExpiredBeforeItIsStoredIsAServerErrorWithoutAFallback(): void
+    {
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true);
+        [$codeId] = $this->issueCode($authCodeRepository);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $savedKeys = $this->cacheAdapter->savedKeys;
+        $expiredToken = $this->newAccessToken($codeId, '-1 day');
+
+        $this->assertServerError(
+            fn() => $sut->persistNewAccessToken($expiredToken),
+            'A token which expired before it was stored was stored.',
+        );
+
+        $this->assertNull($this->rowOf($expiredToken->getIdentifier()));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+        $nextToken = $this->newAccessToken($codeId);
+        $sut->persistNewAccessToken($nextToken);
+        $this->assertNull($this->rowOf($nextToken->getIdentifier()));
+        $this->assertIsArray($this->entryOf($sut, $nextToken->getIdentifier()));
+    }
+
+
+    /**
+     * The failed write may have taken the token's lifetime, and an issuer may keep the expiry it set before: a token
+     * the fallback would store expired is refused, with no row.
+     */
+    public function testFallbackRefusesATokenWhichExpiredWhileTheCacheFailed(): void
+    {
+        [$sut] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true);
+        $this->cacheAdapter->refuseWrites = true;
+
+        try {
+            $sut->persistNewAccessToken($this->newAccessToken(null));
+            $this->fail('A token whose cache write failed was stored.');
+        } catch (UniqueTokenIdentifierConstraintViolationException) {
+        }
+
+        $expiredToken = $this->newAccessToken(null, '-1 second');
+        $this->assertServerError(
+            fn() => $sut->persistNewAccessToken($expiredToken),
+            'A token which expired while the cache failed was stored.',
+        );
+        $this->assertNull($this->rowOf($expiredToken->getIdentifier()));
+    }
+
+
+    /**
+     * With the fallback off, the failure stands, and the request's next token is kept in the cache only again.
+     */
+    public function testCacheOnlyTokenWhoseWriteFailsIsNotFallenBackWithTheFallbackOff(): void
+    {
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest();
+        [$codeId] = $this->issueCode($authCodeRepository);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $this->cacheAdapter->refuseWrites = true;
+
+        $this->assertServerError(
+            fn() => $sut->persistNewAccessToken($this->newAccessToken($codeId)),
+            'A token whose write could not be confirmed was stored.',
+        );
+
+        $this->cacheAdapter->refuseWrites = false;
+        $nextToken = $this->newAccessToken($codeId);
+        $sut->persistNewAccessToken($nextToken);
+        $this->assertNull($this->rowOf($nextToken->getIdentifier()));
+        $this->assertIsArray($this->entryOf($sut, $nextToken->getIdentifier()));
     }
 
 
@@ -951,6 +1116,29 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
 
     /**
+     * With codes alone kept in the cache only, a token issued for a code with a row is not cached either: a replay of
+     * the code revokes the row, and a copy which the cache kept while the replay could not reach it would stay valid.
+     * Another request finds the token by its row, and does not cache it.
+     */
+    public function testTokenForACodeWithARowIsNotCachedWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        $codeId = $this->issueCodeWithARow();
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $accessToken = $this->newAccessToken($codeId);
+        $tokenId = $accessToken->getIdentifier();
+
+        $sut->persistNewAccessToken($accessToken);
+
+        $this->assertNotNull($this->rowOf($tokenId));
+        $this->assertNull($this->entryOf($sut, $tokenId));
+        [$anotherRequest] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->assertFalse($anotherRequest->isAccessTokenRevoked($tokenId));
+        $this->assertNull($this->entryOf($sut, $tokenId));
+    }
+
+
+    /**
      * The refresh grant's store: a row and no cache write, also for a token issued for no code, which
      * persistNewAccessToken() would keep in the cache only. Its promotion for a refresh token does nothing, and
      * another request finds it from its row.
@@ -1289,7 +1477,8 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * With authorization codes alone in the cache only, a cached copy of a token is trusted as before.
+     * With authorization codes alone in the cache only, a cached copy of a token with a row (one cached before the
+     * switch: none is cached since) is trusted as before.
      */
     public function testTokenWithARowIsTrustedFromTheCacheWithCodesAloneKeptInTheCacheOnly(): void
     {
@@ -1298,11 +1487,10 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $this->beginRedemption($authCodeRepository, $context, $codeId);
         $accessToken = $this->newAccessToken($codeId);
         $tokenId = $accessToken->getIdentifier();
-
         $sut->persistNewAccessToken($accessToken);
+        $this->protocolCache->set($accessToken->getState(), 600, $sut->getCacheKey($tokenId));
 
         $this->assertNotNull($this->rowOf($tokenId));
-        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $tokenId));
         // The row and its cached copy disagree: the copy is trusted, as before.
         $this->revokeRow($tokenId);
 

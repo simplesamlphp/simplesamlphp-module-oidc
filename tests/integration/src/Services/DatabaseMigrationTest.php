@@ -288,6 +288,66 @@ class DatabaseMigrationTest extends TestCase
 
 
     /**
+     * What a code or an access token carries from the request or from the API caller (the nonce, authorization
+     * details, requested claims, the attributes of a pre-authorized Credential Offer) can take more than the 64 KB
+     * MySQL's TEXT holds (version20261211000001), so it is MEDIUMTEXT there; PostgreSQL's TEXT has no such limit.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('offerClaimsTypes')]
+    public function testStoresTheRequestJsonOfCodesAndTokensInColumnsWhichHoldMoreThanSixtyFourKilobytes(
+        string $database,
+        string $expectedType,
+    ): void {
+        $config = self::$$database;
+        $config['database.prefix'] = 'migration_test_';
+
+        $this->database = Database::getInstance(Configuration::loadFromArray($config, '', 'simplesaml'));
+        (new DatabaseMigration($this->database))->migrate();
+
+        $schema = $database === 'mysqlConfig' ? 'DATABASE()' : 'CURRENT_SCHEMA()';
+        $rows = $this->database->read(
+            'SELECT table_name, column_name, data_type FROM information_schema.columns ' .
+            "WHERE table_schema = $schema AND table_name IN ('migration_test_oidc_auth_code', " .
+            "'migration_test_oidc_access_token') AND column_name IN ('nonce', 'authorization_details', " .
+            "'requested_claims', 'offer_claims')",
+        )->fetchAll(PDO::FETCH_NUM);
+
+        $types = [];
+        foreach ($rows as [$table, $column, $type]) {
+            $types[strtolower("$table.$column")] = strtolower((string)$type);
+        }
+        ksort($types);
+
+        $this->assertSame(
+            [
+                'migration_test_oidc_access_token.authorization_details' => $expectedType,
+                'migration_test_oidc_access_token.offer_claims' => $expectedType,
+                'migration_test_oidc_access_token.requested_claims' => $expectedType,
+                'migration_test_oidc_auth_code.authorization_details' => $expectedType,
+                'migration_test_oidc_auth_code.nonce' => $expectedType,
+                'migration_test_oidc_auth_code.offer_claims' => $expectedType,
+            ],
+            $types,
+        );
+    }
+
+
+    /**
+     * The servers, each with the type which the columns holding a code's or a token's request JSON should have.
+     *
+     * @return array<string,array{string,string}>
+     */
+    public static function offerClaimsTypes(): array
+    {
+        return [
+            'PostgreSql' => ['pgConfig', 'text'],
+            'MySql' => ['mysqlConfig', 'mediumtext'],
+        ];
+    }
+
+
+    /**
      * The servers, each with the column type which converts a point in time with the connection's time zone.
      *
      * @return array<string,array{string,string}>

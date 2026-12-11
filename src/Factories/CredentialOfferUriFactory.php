@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Module\oidc\Factories;
 
 use DateTimeImmutable;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use RuntimeException;
 use SimpleSAML\Error\Exception;
 use SimpleSAML\Module\oidc\Bridges\SspBridge;
@@ -239,9 +240,20 @@ class CredentialOfferUriFactory
 
         $authCodeIdGenerationAttempts = 3;
         while ($authCodeIdGenerationAttempts-- > 0) {
+            $authCodeId = $this->sspBridge->utils()->random()->generateID();
+
+            // The code's attempts at its Transaction Code, which the token endpoint spends (PreAuthCodeGrant), are
+            // given before the code is stored, so that attempts which can not be given leave no code behind: a code
+            // stored in the database (by the protocol cache's database fallback, or with codes kept there) would
+            // keep the Transaction Code and the user's attributes until it expired. The attempts given to an
+            // identifier whose code is then not stored are never spent, and expire with it.
+            if ($txCode instanceof TxCode) {
+                $this->txCodeAttemptLimiter->open($authCodeId, $expiresAt);
+            }
+
             try {
                 $authCode = $this->authCodeEntityFactory->fromData(
-                    id: $this->sspBridge->utils()->random()->generateID(),
+                    id: $authCodeId,
                     client: $client,
                     scopes: $scopes,
                     expiryDateTime: $expiresAt,
@@ -262,16 +274,17 @@ class CredentialOfferUriFactory
                     throw new OpenIdException('Failed to generate Authorization Code.', previous: $e);
                 }
 
-                $this->loggerService->warning('Failed to generate Authorization Code ID: ' . $e->getMessage());
+                // The repository asks for a new identifier this way once the protocol cache failed to keep the
+                // code, and has logged that warning itself (AbstractDatabaseRepository::fallBackToTheDatabase()).
+                if ($e instanceof UniqueTokenIdentifierConstraintViolationException) {
+                    $this->loggerService->debug('Authorization Code ID refused; trying again under a new one.');
+                } else {
+                    $this->loggerService->warning('Failed to generate Authorization Code ID: ' . $e->getMessage());
+                }
             }
         }
 
         /** @psalm-var \SimpleSAML\Module\oidc\Entities\AuthCodeEntity $authCode */
-
-        // The code's attempts at its Transaction Code, which the token endpoint spends (PreAuthCodeGrant).
-        if ($txCode instanceof TxCode) {
-            $this->txCodeAttemptLimiter->open($authCode->getIdentifier(), $authCode->getExpiryDateTime());
-        }
 
         $credentialOffer = $this->verifiableCredentials->credentialOfferFactory()->from(
             parameters: [

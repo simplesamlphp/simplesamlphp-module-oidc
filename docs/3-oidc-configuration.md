@@ -91,7 +91,9 @@ flow (the authorization code flows of OpenID Connect, OAuth 2.0 and
 Verifiable Credential Issuance, and pre-authorized codes) are kept in the
 protocol cache only, and the database does none of that for them, apart from
 a lookup of a code the cache does not have (as for one issued before the
-switch). With `ProtocolArtifactEnum::AccessToken` in the list as well, new
+switch), and a code the cache fails to keep, which is stored in the database
+instead (see [While the cache is down](#while-the-cache-is-down)). With
+`ProtocolArtifactEnum::AccessToken` in the list as well, new
 access tokens of every flow are kept in the cache only too, except those for
 which a refresh token is issued (see
 [Access tokens in the cache only](#access-tokens-in-the-cache-only)).
@@ -102,7 +104,9 @@ Requirements, checked on every request (otherwise every page shows a
 configuration error):
 
 - the protocol cache adapter is `MemcachedAdapter` or `RedisAdapter`, or a
-  subclass of either which keeps their storage behaviour. Other adapters are
+  subclass of either which keeps their storage behaviour, down to answering a
+  read which fails as a miss, as they do: the database fallback relies on it
+  to reach the rows it wrote. Other adapters are
   refused: some keep nothing, some keep entries on one node only, and wrappers
   such as `ChainAdapter` could confirm a write which did not persist;
 - a lock store, in `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE`,
@@ -195,7 +199,8 @@ claim can be claimed again once that claim expires.
   checks of a redemption up to the code's use does: client authentication, the
   redirect URI and PKCE, and DPoP where it applies, so a replay whose DPoP
   proof the DPoP replay check refuses revokes nothing. A code with a database
-  row (issued before the option was turned on) keeps the order from
+  row (issued before the option was turned on, or stored by the database
+  fallback while the cache was down) keeps the order from
   before: its replay revokes the tokens once the client authenticated (a
   public client, where it may, by its client ID alone), a code verifier it
   sent (a public client must) was well-formed, and DPoP passed, before the
@@ -220,14 +225,17 @@ claim can be claimed again once that claim expires.
   Credential Offer has to be made again; for a code of the Verifiable
   Credential Issuance authorization code flow, the wallet starts the
   authorization again). With `-M` or `noeviction` on the
-  cache, writes fail instead, and logins answer `server_error`.
-- Every write of a code's cache entries is read back. A login or redemption
+  cache, writes fail instead: new codes and access tokens go to the database
+  (see [While the cache is down](#while-the-cache-is-down)), or, with that
+  fallback off, their logins answer `server_error`, and the codes kept in the
+  cache only can not be redeemed (`server_error`).
+- Every write of a code's cache entries is read back. A new code whose
+  writes the cache does not confirm is stored in the database instead (see
+  [While the cache is down](#while-the-cache-is-down)), unless that fallback
+  is switched off, and then its login fails with `server_error`. A redemption
   which can not confirm its writes issues no credentials (`server_error`), and
   the user may have to log in again. A replay whose record can not be
-  confirmed is logged, and refused with `invalid_grant` as any other. Logins
-  with the authorization code flow stop while the cache or the lock store is
-  down (see the runbook below); there is no automatic fallback to the
-  database.
+  confirmed is logged, and refused with `invalid_grant` as any other.
 - Flushing the cache, or restarting it without keeping its data, cancels the
   logins in progress and the pre-authorized Credential Offers not yet
   redeemed.
@@ -248,8 +256,11 @@ claim can be claimed again once that claim expires.
 - Codes issued before the switch, with a database row, keep working; their
   redemption is recorded in the database only.
 - Pre-authorized codes of Verifiable Credential Issuance are kept in the
-  cache only too, so a pre-authorized Credential Offer can not be made while
-  the cache is down, nor redeemed while the cache or the lock store is down.
+  cache only too. While the cache is down, a pre-authorized Credential Offer
+  gets a code with a database row (see
+  [While the cache is down](#while-the-cache-is-down)), except one with a
+  Transaction Code, whose attempt limit needs the cache; a code kept in the
+  cache only can not be redeemed while the cache or the lock store is down.
   Such a code is redeemed only while it is unused and unexpired, both checked
   before its claim, and the evidence of its use is kept at least until the
   access token issued for it expires. A pre-authorized code presented again is
@@ -296,12 +307,16 @@ code never becomes valid; a request which fails hands out no tokens. A token
 issued for no code (by the implicit grant) depends on its own entry and its
 client only; the refresh grant issues a refresh token with each access token,
 so its tokens are written to the database only (below). A token issued for a
-code with a database row (one issued before codes were kept in the cache only)
-is stored in the database, as before.
+code with a database row (one issued before codes were kept in the cache only,
+or one the database fallback stored while the cache was down) is stored in the
+database, as before, but not cached: a replay of its code revokes its row, and
+a cached copy only if the cache takes the write, so an unrevoked copy could
+outlast a replay made while the cache was failing.
 
 The access tokens of Verifiable Credential Issuance follow the same rule, in
-both of its flows. They get no refresh token, so they are never written to the
-database. A token for a pre-authorized code depends on that code's use by the
+both of its flows. They get no refresh token, so they are written to the
+database only when their code has a row. A token for a
+pre-authorized code depends on that code's use by the
 request which issued the token; a pre-authorized code presented again is
 refused, as before, and invalidates nothing. The credential endpoint applies
 the rule when it looks the token up, and still refuses a token whose
@@ -403,16 +418,84 @@ of the client assertions (`private_key_jwt`) already used were written for the
 old leeway too, so keep that traffic paused until those assertions have
 expired under the new one.
 
+#### While the cache is down
+
+A new code, or an access token issued for no code, whose cache write is not
+confirmed (refused, failed, or not read back) is stored in the database
+instead, with no cached copy, and the module logs a warning. The rest of the
+request stores its new codes, or its new access tokens issued for no code, in
+the database too, without trying the cache again. While the cache is down,
+the codes kept in the cache only can not be redeemed, so the access tokens
+issued for codes are those of codes stored in the database, which get rows
+anyway. Such a code is redeemed by its database row, without the
+lock store, and the access tokens issued for it are stored in the database as
+well, where a replay of an authorization code revokes them (a pre-authorized
+code presented again is refused and revokes nothing, as ever). Codes and
+tokens stored so expire as usual, and nothing needs to be done when the cache
+is back: new codes and tokens go to the cache again.
+
+The code or token is stored under a new identifier, so that the one whose
+write failed is never handed out: a write which the cache reports as failed
+may still have landed, and a copy left in the cache would shadow the database
+row (its revocation, for one).
+
+With `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK` set to
+`false`, such a login fails with `server_error` instead, for a deployment
+which would rather refuse logins than move their load onto the database
+unannounced. The option is a boolean, `true` by default.
+
+What the fallback does not cover:
+
+- the checks which need a protocol cache: the reuse checks of client
+  assertions (`private_key_jwt`), DPoP proofs and Wallet Attestation PoPs,
+  the Transaction Code attempt limit and the Status List rate limit refuse
+  their requests while the cache is down. They fail closed, since a check
+  which skipped itself would let a replay through;
+- the codes and access tokens kept in the cache only before the outage, or
+  whose entries can not be read: such a code can not be redeemed (the user
+  logs in again), such a token is refused (HTTP 401), and a replay of such a
+  code is refused without revoking its tokens;
+- a lock store which is down while the cache is not: codes kept in the cache
+  only are still issued, but can not be redeemed. A lock store on the cache's
+  own servers fails together with the cache;
+- the time each request takes to find the cache down: a refused connection
+  fails at once, but an unreachable host holds the request for the client's
+  connect timeout, more than once if it asks the cache for other entries too
+  (Symfony's Redis DSN waits 30 seconds by default). Set short connect and
+  read timeouts on the cache's client;
+- the load: every login writes to the database as with the option empty,
+  which is what the option was set to avoid. The warnings in the log show for
+  how long;
+- the stricter checks of codes kept in the cache only: a code stored in the
+  database follows the replay order of a code with a row (above), and, like
+  one, it is bound to its client by the client ID alone, so a login racing the
+  client's deletion and re-creation under the same ID can store a code the new
+  registration accepts, as with the option empty;
+- an access token issued for a code kept in the cache only, when the cache
+  fails between the code's redemption and the token's write: such a token is
+  valid only while the code's entries show its redemption by the request
+  which issued it and no replay, which a database row would not check, so its
+  token request fails with `server_error`, as with the fallback off.
+
+A cache which comes back without its data, or with older data (a restart
+without persistence, a snapshot, a Redis failover which dropped recent
+writes) can hand out stale state, which the fallback does nothing about: take
+the second cutover of the runbook below, onto a never-used namespace.
+
 #### Outage runbook
 
-Logins with the authorization code flow, of OpenID Connect, OAuth 2.0 and
-Verifiable Credential Issuance alike, and pre-authorized Credential Offers,
-fail while the cache is down, since codes kept in the cache only can then
-neither be issued nor redeemed, and while the lock store is down, since they
-can not be redeemed. So do the checks which need a protocol cache (listed
-above), and a configuration which connects to the cache or the lock store
-when it is read (step 1). With `AccessToken` in the list, the access tokens
-kept in the cache only are refused (HTTP 401) while the cache is down.
+With the database fallback (above), logins go on while the cache is down, but
+the checks which need a protocol cache do not. With the fallback off, logins
+with the authorization code flow, of OpenID Connect, OAuth 2.0 and Verifiable
+Credential Issuance alike, and pre-authorized Credential Offers, fail while
+the cache is down, since codes kept in the cache only can then neither be
+issued nor redeemed. Either way codes kept in the cache only can not be
+redeemed while the lock store is down, and a configuration which connects to
+the cache or the lock store when it is read fails every request while its
+backend is down (step 1). With `AccessToken` in the list, the access tokens
+kept in the cache only are refused (HTTP 401) while the cache is down. For a
+long outage, or planned maintenance, the module can run on the database
+alone, and come back:
 
 1. To run on the database alone: with traffic drained, clear
    `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS` and remove the protocol

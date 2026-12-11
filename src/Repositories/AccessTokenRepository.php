@@ -20,6 +20,7 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AccessTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
+use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use Throwable;
@@ -63,6 +64,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         protected readonly Helpers $helpers,
         protected readonly AuthCodeRepository $authCodeRepository,
         protected readonly IssuanceContext $issuanceContext,
+        protected readonly ?LoggerService $loggerService = null,
     ) {
         parent::__construct($moduleConfig, $database, $protocolCache);
     }
@@ -112,8 +114,11 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
      * {@inheritdoc}
      *
      * While access tokens are kept in the cache only, a token issued for no authorization code, or for a code kept in
-     * the cache only, gets a checked store of its marked entry and no row, whatever its flow. The refresh grant's
-     * tokens are stored by persistNewAccessTokenInDatabase() instead.
+     * the cache only, gets a checked store of its marked entry and no row, whatever its flow. When the cache fails
+     * to keep a token issued for no code, with the database fallback on, it is refused for a new identifier, and
+     * that token and every other this request stores for no code get a row (fallBackToTheDatabase()); a token
+     * issued for a code is never stored so (persistCacheOnly()). The refresh grant's tokens are stored by
+     * persistNewAccessTokenInDatabase() instead.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -126,9 +131,18 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
             throw new Error('Invalid AccessTokenEntity');
         }
 
-        if ($this->isToBeKeptInCacheOnly($accessTokenEntity)) {
+        if (
+            $this->isToBeKeptInCacheOnly($accessTokenEntity) &&
+            (!$this->isFallingBackToTheDatabase || $this->isIssuedForACode($accessTokenEntity))
+        ) {
             $this->persistCacheOnly($accessTokenEntity);
             return;
+        }
+
+        // Stored by the database fallback: the failed cache write may have taken the token's whole lifetime, and an
+        // issuer can keep the expiry it set before (PreAuthCodeGrant does).
+        if ($this->isFallingBackToTheDatabase && $accessTokenEntity->getExpiryDateTime()->getTimestamp() <= time()) {
+            throw OidcServerException::serverError('The access token expired before it was stored.');
         }
 
         $this->persistWithRow($accessTokenEntity);
@@ -156,7 +170,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
 
     /**
-     * Inserts the token's row and, unless access tokens are kept in the cache only, caches a copy of it.
+     * Inserts the token's row and, unless access tokens are kept in the cache only, or codes are and the token was
+     * issued for one, caches a copy of it.
      *
      * @throws \JsonException
      * @throws \Exception
@@ -167,8 +182,16 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         $this->cacheOnlyResidency[$accessTokenEntity->getIdentifier()] = false;
 
-        // While access tokens are kept in the cache only, a token with a row is not cached.
-        if (!$this->areAccessTokensCacheOnly()) {
+        // While access tokens are kept in the cache only, a token with a row is not cached. Nor, while codes are, is
+        // a token issued for a code, whose code has a row then (one issued before codes were kept in the cache only,
+        // or one the database fallback stored while the cache was down): a replay of the code revokes the token's
+        // row, but its cached copy only if the cache takes the write, and a code stored by the fallback is likely
+        // replayed while the cache still fails, so an unrevoked copy written here could be trusted once the cache is
+        // back. The token is read from its row (findById(), which does not cache it either).
+        if (
+            !$this->areAccessTokensCacheOnly() &&
+            !($this->areAuthCodesCacheOnly() && $this->isIssuedForACode($accessTokenEntity))
+        ) {
             $this->protocolCache?->set(
                 $accessTokenEntity->getState(),
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
@@ -518,14 +541,37 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
             $entry[self::KEY_CACHE_ONLY_ISSUANCE_NONCE] = $issuanceNonce;
         }
 
-        $this->requireProtocolCache()->setChecked(
-            $entry,
-            $accessTokenEntity->getExpiryDateTime()->getTimestamp() - time() +
-            $this->moduleConfig->getMaxTimestampValidationLeewaySeconds() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
-            $this->getCacheKey($tokenId),
-        );
+        $protocolCache = $this->requireProtocolCache();
+        $entryTtl = $accessTokenEntity->getExpiryDateTime()->getTimestamp() - time() +
+        $this->moduleConfig->getMaxTimestampValidationLeewaySeconds() + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS;
+
+        // Refused before the write, so that only a failed write falls back to the database.
+        if ($entryTtl <= 0) {
+            throw OidcServerException::serverError('The access token expired before it was stored.');
+        }
+
+        try {
+            $protocolCache->setChecked($entry, $entryTtl, $this->getCacheKey($tokenId));
+        } catch (OidcServerException $exception) {
+            // A token issued for a code kept in the cache only is valid only while the code's entries show its
+            // redemption by this request (the issuance nonce) and no replay. A row would not check either, so such a
+            // token is never stored in the database instead: its failure stands.
+            if ($this->isIssuedForACode($accessTokenEntity)) {
+                throw $exception;
+            }
+
+            $this->fallBackToTheDatabase($exception, 'access token', $this->loggerService);
+        }
 
         $this->cacheOnlyResidency[$tokenId] = true;
+    }
+
+
+    protected function isIssuedForACode(AccessTokenEntity $accessTokenEntity): bool
+    {
+        $authCodeId = $accessTokenEntity->getAuthCodeId();
+
+        return $authCodeId !== null && $authCodeId !== '';
     }
 
 

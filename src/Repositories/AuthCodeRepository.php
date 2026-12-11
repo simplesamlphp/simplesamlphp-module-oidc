@@ -21,6 +21,7 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AuthCodeRepositoryInterface;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
+use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
@@ -76,6 +77,7 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
         protected readonly Helpers $helpers,
         protected readonly IssuanceContext $issuanceContext,
         protected readonly ?ConsumptionGate $consumptionGate,
+        protected readonly ?LoggerService $loggerService = null,
     ) {
         parent::__construct($moduleConfig, $database, $protocolCache);
     }
@@ -118,7 +120,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
      * {@inheritdoc}
      *
      * While codes are kept in the cache only, every new code, whatever its flow, is kept there with no database
-     * row.
+     * row, unless the cache fails to keep one: then, with the database fallback on, it is refused for a new
+     * identifier, and that code and every other this request stores get a row (fallBackToTheDatabase()).
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Error\Error
@@ -131,9 +134,17 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw new Error('Invalid AuthCodeEntity');
         }
 
-        if ($this->isCacheOnly()) {
+        $isCacheOnly = $this->isCacheOnly();
+
+        if ($isCacheOnly && !$this->isFallingBackToTheDatabase) {
             $this->persistCacheOnly($authCodeEntity);
             return;
+        }
+
+        // Stored by the database fallback: the failed cache write may have taken the code's whole lifetime, and an
+        // issuer can keep the expiry it set before (CredentialOfferUriFactory does).
+        if ($isCacheOnly && $authCodeEntity->getExpiryDateTime()->getTimestamp() <= time()) {
+            throw OidcServerException::serverError('The authorization code expired before it was stored.');
         }
 
         $stmt = sprintf(
@@ -186,13 +197,16 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
 
         $this->cacheOnlyResidency[$authCodeEntity->getIdentifier()] = false;
 
-        $this->protocolCache?->set(
-            $authCodeEntity->getState(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime(
-                $authCodeEntity->getExpiryDateTime()->getTimestamp(),
-            ),
-            $this->getCacheKey($authCodeEntity->getIdentifier()),
-        );
+        // While codes are kept in the cache only, a code with a row is not cached: such copies are not trusted then.
+        if (!$isCacheOnly) {
+            $this->protocolCache?->set(
+                $authCodeEntity->getState(),
+                $this->helpers->dateTime()->getSecondsToExpirationTime(
+                    $authCodeEntity->getExpiryDateTime()->getTimestamp(),
+                ),
+                $this->getCacheKey($authCodeEntity->getIdentifier()),
+            );
+        }
     }
 
 
@@ -622,22 +636,26 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
             throw OidcServerException::serverError('The authorization code expired before it was stored.');
         }
 
-        $protocolCache->setChecked(
-            self::GUARD_CLEAN,
-            $this->ttlOutlivingAccessTokens($deadline),
-            ...$this->getGuardCacheKeyElements($codeId),
-        );
+        try {
+            $protocolCache->setChecked(
+                self::GUARD_CLEAN,
+                $this->ttlOutlivingAccessTokens($deadline),
+                ...$this->getGuardCacheKeyElements($codeId),
+            );
 
-        $protocolCache->setChecked(
-            [
-                ...$authCodeEntity->getState(),
-                self::KEY_CACHE_ONLY => true,
-                self::KEY_CACHE_ONLY_CLIENT_CREATED_AT => $clientRegistration,
-                self::KEY_CACHE_ONLY_STATUS => self::STATUS_ISSUED,
-            ],
-            $entryTtl,
-            ...$this->getEntryCacheKeyElements($codeId),
-        );
+            $protocolCache->setChecked(
+                [
+                    ...$authCodeEntity->getState(),
+                    self::KEY_CACHE_ONLY => true,
+                    self::KEY_CACHE_ONLY_CLIENT_CREATED_AT => $clientRegistration,
+                    self::KEY_CACHE_ONLY_STATUS => self::STATUS_ISSUED,
+                ],
+                $entryTtl,
+                ...$this->getEntryCacheKeyElements($codeId),
+            );
+        } catch (OidcServerException $exception) {
+            $this->fallBackToTheDatabase($exception, 'authorization code', $this->loggerService);
+        }
 
         $this->cacheOnlyResidency[$codeId] = true;
     }

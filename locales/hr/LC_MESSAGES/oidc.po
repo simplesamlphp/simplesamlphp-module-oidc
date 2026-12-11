@@ -922,6 +922,19 @@ msgstr ""
 msgid "Cache-Only Lock Store"
 msgstr ""
 
+msgid "Database Fallback for Cache-Only Artifacts"
+msgstr ""
+
+msgid ""
+"Whether a new authorization code kept in the cache only, or an access token "
+"issued for no code, is stored in the database instead, under a new "
+"identifier, when the protocol cache does not confirm its write, so that "
+"logins go on while the cache is down."
+msgstr ""
+
+msgid "Not used, since no protocol artifact is kept in the cache only."
+msgstr ""
+
 msgid ""
 "Not used, since no protocol artifact is kept in the cache only. A lock "
 "store is shown by its DSN scheme or its client class, since a DSN can carry "

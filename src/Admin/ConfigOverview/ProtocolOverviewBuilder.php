@@ -1085,6 +1085,23 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
                     );
                 },
             ),
+            $this->guardRow(
+                Translate::noop('Database Fallback for Cache-Only Artifacts'),
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK,
+                fn(): Row => new Row(
+                    Translate::noop('Database Fallback for Cache-Only Artifacts'),
+                    $this->yesNo($this->moduleConfig->isProtocolCacheOnlyDatabaseFallbackEnabled()),
+                    ConfigOverviewValueTypeEnum::Text,
+                    ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK,
+                    $this->moduleConfig->getProtocolCacheOnlyArtifacts() === [] ?
+                    Translate::noop('Not used, since no protocol artifact is kept in the cache only.') :
+                    Translate::noop(
+                        'Whether a new authorization code kept in the cache only, or an access token issued for ' .
+                        'no code, is stored in the database instead, under a new identifier, when the protocol ' .
+                        'cache does not confirm its write, so that logins go on while the cache is down.',
+                    ),
+                ),
+            ),
         );
     }
 
