@@ -107,7 +107,7 @@ abstract class AbstractDatabaseRepository
     /**
      * Whether authorization codes are kept in the protocol cache only. Tokens found in the database are then not
      * cached again on a lookup: a replay's revoked copy must not be overwritten by a lookup which read the row before
-     * it was revoked.
+     * it was revoked. Nor is a token issued for a code cached, or trusted from a copy (isCopyOfARowTrusted()).
      */
     protected function areAuthCodesCacheOnly(): bool
     {
@@ -124,6 +124,33 @@ abstract class AbstractDatabaseRepository
     protected function areAccessTokensCacheOnly(): bool
     {
         return $this->moduleConfig->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken);
+    }
+
+
+    /**
+     * Whether a cached copy of a token's row (an access or a refresh token's state, or the row itself) is trusted in
+     * place of the row, and so worth writing: not while access tokens are kept in the protocol cache only, and not,
+     * while authorization codes are, for a token issued for a code. A replay of the code revokes such a token's row
+     * (revokeAllByAuthCodeIdOnPrimary()), but its copy only if the cache takes the write, and the cache may be failing
+     * just then: the database fallback stores codes with a row while it fails. Since no unrevoked copy of such a token
+     * is written once codes are kept in the cache only, only copies cached before are passed over. A copy which does
+     * not say whether its token was issued for a code is not trusted.
+     */
+    protected function isCopyOfARowTrusted(array $copy): bool
+    {
+        if ($this->areAccessTokensCacheOnly()) {
+            return false;
+        }
+
+        if (!$this->areAuthCodesCacheOnly()) {
+            return true;
+        }
+
+        if (!array_key_exists('auth_code_id', $copy)) {
+            return false;
+        }
+
+        return $copy['auth_code_id'] === null || $copy['auth_code_id'] === '';
     }
 
 
@@ -226,17 +253,23 @@ abstract class AbstractDatabaseRepository
 
     /**
      * While authorization codes are kept in the protocol cache only, in a table of tokens issued for codes: revokes
-     * every row issued for the code with one UPDATE, then reads the rows from the primary database, which also has
-     * the rows a secondary may not have yet, and writes a revoked cached copy of each, read back (a failed read looks
-     * like a miss), whether or not a copy was cached, so that no reader trusts an unrevoked copy. While codes are kept
-     * in the cache only, a token read from the database is not cached again (findById()), so the revoked copy is not
-     * overwritten by a lookup which read the row before it was revoked. While access tokens are kept in the cache
-     * only, no reader trusts a copy of a row, and the UPDATE is all there is to do.
+     * every row issued for the code with one UPDATE, which is what revokes the tokens: no reader trusts a cached copy
+     * of a token issued for a code then (isCopyOfARowTrusted()). The rows are then read from the primary database,
+     * which also has the rows a secondary may not have yet, and a revoked cached copy of each is written, best effort:
+     * should codes be moved back to the database without the fresh cache namespace the switch needs, a copy cached
+     * before they were kept in the cache only is then not trusted again, unrevoked, unless that write failed. A token
+     * read from the database is not cached again meanwhile (findById()), so the revoked copy is not overwritten by a
+     * lookup which read the row before it was revoked. While access tokens are kept in the cache only, no reader
+     * trusts a copy of a row either way, and the UPDATE is all there is to do.
+     *
+     * Called with neither codes nor access tokens kept in the cache only (no caller does), when copies are trusted,
+     * each revoked copy is read back (a failed read looks like a miss), whether or not a copy was cached, so that no
+     * reader trusts an unrevoked copy.
      *
      * @param int $cachedCopyTtl Seconds; an upper bound of the time the tokens are accepted for, since stored expiries
      * can not be trusted for a TTL.
-     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the rows or a cached copy could not be
-     * revoked; every cached copy is attempted first.
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the rows could not be revoked, or,
+     * with copies trusted, a cached copy; every cached copy is attempted first.
      */
     protected function revokeAllByAuthCodeIdOnPrimary(string $authCodeId, int $cachedCopyTtl): void
     {
@@ -261,12 +294,19 @@ abstract class AbstractDatabaseRepository
             return;
         }
 
+        // Every token here was issued for the code, so its copy is trusted only with codes in the database.
+        $areCopiesTrusted = !$this->areAuthCodesCacheOnly();
+
         try {
             $rows = $this->database->readPrimary(
                 "SELECT * FROM $tableName WHERE auth_code_id = :auth_code_id",
                 ['auth_code_id' => $authCodeId],
             )->fetchAll(PDO::FETCH_ASSOC);
         } catch (Throwable $exception) {
+            if (!$areCopiesTrusted) {
+                return;
+            }
+
             throw OidcServerException::serverError(
                 'Could not read the revoked tokens issued for an authorization code: their cached copies may stay ' .
                 'valid for readers of the cache until they expire.',
@@ -280,10 +320,20 @@ abstract class AbstractDatabaseRepository
         foreach ($rows as $row) {
             try {
                 $row['is_revoked'] = true;
-                $this->protocolCache->setChecked($row, $cachedCopyTtl, $this->getCacheKey((string)$row['id']));
+                $cacheKey = $this->getCacheKey((string)$row['id']);
+
+                if ($areCopiesTrusted) {
+                    $this->protocolCache->setChecked($row, $cachedCopyTtl, $cacheKey);
+                } else {
+                    $this->protocolCache->set($row, $cachedCopyTtl, $cacheKey);
+                }
             } catch (Throwable) {
                 $failures++;
             }
+        }
+
+        if (!$areCopiesTrusted) {
+            return;
         }
 
         if ($failures > 0) {

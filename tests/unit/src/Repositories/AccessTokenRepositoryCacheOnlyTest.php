@@ -1477,10 +1477,11 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
 
     /**
-     * With authorization codes alone in the cache only, a cached copy of a token with a row (one cached before the
-     * switch: none is cached since) is trusted as before.
+     * With authorization codes alone in the cache only, a cached copy of a token issued for a code (one cached
+     * before the switch: none is cached since) is not trusted: the row is read, so that a replay of the code, which
+     * revokes the row whatever the cache does, is seen. Nothing is written to the cache.
      */
-    public function testTokenWithARowIsTrustedFromTheCacheWithCodesAloneKeptInTheCacheOnly(): void
+    public function testCopyOfATokenForACodeIsNotTrustedWithCodesAloneKeptInTheCacheOnly(): void
     {
         $codeId = $this->issueCodeWithARow();
         [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
@@ -1489,8 +1490,34 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
         $this->protocolCache->set($accessToken->getState(), 600, $sut->getCacheKey($tokenId));
+        $savedKeys = $this->cacheAdapter->savedKeys;
 
         $this->assertNotNull($this->rowOf($tokenId));
+        // The row and its cached copy disagree: the row is read.
+        $this->revokeRow($tokenId);
+
+        $found = $sut->findById($tokenId);
+
+        $this->assertInstanceOf(AccessTokenEntity::class, $found);
+        $this->assertTrue($found->isRevoked());
+        [$anotherRequest] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->assertTrue($anotherRequest->isAccessTokenRevoked($tokenId));
+        $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
+    }
+
+
+    /**
+     * With authorization codes alone in the cache only, a token issued for no code (the refresh grant's, for one) is
+     * cached when stored, and its copy is trusted, as before.
+     */
+    public function testCopyOfATokenForNoCodeIsTrustedWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        [$sut] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $accessToken = $this->newAccessToken(null);
+        $tokenId = $accessToken->getIdentifier();
+        $sut->persistNewAccessTokenInDatabase($accessToken);
+        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $tokenId));
+
         // The row and its cached copy disagree: the copy is trusted, as before.
         $this->revokeRow($tokenId);
 
@@ -1498,6 +1525,80 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
 
         $this->assertInstanceOf(AccessTokenEntity::class, $found);
         $this->assertFalse($found->isRevoked());
+    }
+
+
+    /**
+     * A copy which does not say whether its token was issued for a code is not trusted while codes are kept in the
+     * cache only: the row is read.
+     */
+    public function testCopyWithoutTheTokensCodeIsNotTrustedWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        [$sut] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $accessToken = $this->newAccessToken(null);
+        $tokenId = $accessToken->getIdentifier();
+        $sut->persistNewAccessTokenInDatabase($accessToken);
+        $copy = $accessToken->getState();
+        unset($copy['auth_code_id']);
+        $this->protocolCache->set($copy, 600, $sut->getCacheKey($tokenId));
+        $this->revokeRow($tokenId);
+
+        $found = $sut->findById($tokenId);
+
+        $this->assertInstanceOf(AccessTokenEntity::class, $found);
+        $this->assertTrue($found->isRevoked());
+    }
+
+
+    /**
+     * The revocation of a token issued for a code starts from its row, not from a copy which is not trusted: the
+     * copy's values (here, another expiry) are not written to the row.
+     */
+    public function testRevocationOfATokenForACodeReadsItsRowWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        $codeId = $this->issueCodeWithARow();
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $accessToken = $this->newAccessToken($codeId);
+        $tokenId = $accessToken->getIdentifier();
+        $sut->persistNewAccessToken($accessToken);
+        $expiresAt = $this->rowOf($tokenId)['expires_at'] ?? null;
+        $this->assertIsString($expiresAt);
+        $this->protocolCache->set(
+            ['expires_at' => '2099-01-01 00:00:00'] + $accessToken->getState(),
+            600,
+            $sut->getCacheKey($tokenId),
+        );
+
+        $sut->revokeAccessToken($tokenId);
+
+        $row = $this->rowOf($tokenId);
+        $this->assertTrue((bool)$row['is_revoked']);
+        $this->assertSame($expiresAt, $row['expires_at']);
+    }
+
+
+    /**
+     * The replay of a code with a row (one the database fallback stored while the cache was down, say), while the
+     * cache still fails: the revocation of the code's tokens needs no cache write, and another request finds the
+     * token revoked.
+     */
+    public function testReplayRevocationOfACodeWithARowNeedsNoCacheWithCodesAloneKeptInTheCacheOnly(): void
+    {
+        $codeId = $this->issueCodeWithARow();
+        [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->beginRedemption($authCodeRepository, $context, $codeId);
+        $accessToken = $this->newAccessToken($codeId);
+        $tokenId = $accessToken->getIdentifier();
+        $sut->persistNewAccessToken($accessToken);
+        $this->cacheAdapter->refuseWrites = true;
+
+        $sut->revokeAllByAuthCodeId($codeId);
+
+        $this->assertTrue((bool)$this->rowOf($tokenId)['is_revoked']);
+        $this->cacheAdapter->refuseWrites = false;
+        [$anotherRequest] = $this->cacheOnlyRequest(areAccessTokensCacheOnly: false);
+        $this->assertTrue($anotherRequest->isAccessTokenRevoked($tokenId));
     }
 
 

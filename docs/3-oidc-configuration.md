@@ -193,7 +193,7 @@ claim can be claimed again once that claim expires.
   out; only a protocol cache which never evicts prevents that (below), and a
   lock store of its own does not.
 - A replay of a code revokes the access and refresh tokens issued for it, in
-  the database and in the cache, for as long as the code's entry lasts: up to
+  the database, for as long as the code's entry lasts: up to
   the longest time an access token is accepted (and a margin) after the code
   expired. For a code kept in the cache only, only a replay which passes the
   checks of a redemption up to the code's use does: client authentication, the
@@ -215,10 +215,15 @@ claim can be claimed again once that claim expires.
   cache only after its entry is gone (expired, evicted, or not readable while
   the cache fails) is still refused, but without revoking the tokens: a
   refresh token issued for the code then stays usable.
-- Access and refresh tokens are still stored in the database and cached when
-  issued (unless `AccessToken` is in the list too, see below), but a token
-  found in the database on a cache miss is no longer cached again, so that a
-  lookup can not overwrite a revoked copy.
+- Access and refresh tokens are still stored in the database (unless
+  `AccessToken` is in the list too, see below). Those issued for a code are
+  no longer cached, and a copy of one cached before the switch is not
+  trusted: they are read from the primary database each time they are
+  checked or refreshed, so that a replay of their code revokes them with
+  their rows alone, also while the cache is down. Tokens issued for no code
+  (those of the refresh grant, for one) are cached when issued, as before,
+  but a token found in the database on a cache miss is no longer cached
+  again, so that a lookup can not overwrite a revoked copy.
 - When the cache evicts a code's entries before they expire (Memcached does
   when full, Redis does under an eviction policy), the code can no longer be
   redeemed, and the user has to log in again (for a pre-authorized code, the
@@ -278,7 +283,7 @@ claim can be claimed again once that claim expires.
   claimed the code first. Then the replay is recorded and the code's tokens
   are revoked, as for a replay (above). If the redemption fails after it spent
   the state, the state is given back only once the revocation of the code's
-  tokens, in the database and in the cache, is confirmed. When the failure
+  tokens in the database is confirmed. When the failure
   came at the consumption of a code kept in the cache only (a fault of the
   cache or the lock store, or another request's use of the code), the replay
   has to be recorded too: the code is then spent, and the wallet starts a new
@@ -309,9 +314,7 @@ client only; the refresh grant issues a refresh token with each access token,
 so its tokens are written to the database only (below). A token issued for a
 code with a database row (one issued before codes were kept in the cache only,
 or one the database fallback stored while the cache was down) is stored in the
-database, as before, but not cached: a replay of its code revokes its row, and
-a cached copy only if the cache takes the write, so an unrevoked copy could
-outlast a replay made while the cache was failing.
+database, as before.
 
 The access tokens of Verifiable Credential Issuance follow the same rule, in
 both of its flows. They get no refresh token, so they are written to the

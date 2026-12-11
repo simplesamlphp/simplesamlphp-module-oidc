@@ -10,6 +10,7 @@ use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use RuntimeException;
@@ -656,7 +657,9 @@ class AccessTokenRepositoryTest extends TestCase
 
     /**
      * A protocol cache over an adapter whose faults a test can switch on, with access tokens issued for the code
-     * stored in the database and cached, as an issuance stores them.
+     * stored as an issuance stores them: with the codes in the database (unless told otherwise), where copies of
+     * the rows are trusted, in the database and cached; with codes alone kept in the cache only, in the database
+     * only.
      *
      * @param string[] $tokenIds
      * @return array{
@@ -664,10 +667,16 @@ class AccessTokenRepositoryTest extends TestCase
      *     1: \SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter,
      * }
      */
-    protected function sutWithTokensFor(string $authCodeId, array $tokenIds, ?Database $database = null): array
-    {
+    protected function sutWithTokensFor(
+        string $authCodeId,
+        array $tokenIds,
+        ?Database $database = null,
+        bool $areCodesCacheOnly = false,
+    ): array {
         $adapter = new FaultyArrayAdapter();
-        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig = $areCodesCacheOnly ?
+        $this->moduleConfigWithCodesAloneKeptInTheCacheOnly() :
+        $this->createStub(ModuleConfig::class);
         $moduleConfig->method('getMaxAccessTokenAcceptanceSeconds')->willReturn(3720);
         $sut = $this->sut(
             moduleConfig: $moduleConfig,
@@ -843,6 +852,115 @@ class AccessTokenRepositoryTest extends TestCase
     }
 
 
+    protected function moduleConfigWithCodesAloneKeptInTheCacheOnly(): Stub&ModuleConfig
+    {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool => $artifact === ProtocolArtifactEnum::AuthorizationCode,
+        );
+
+        return $moduleConfig;
+    }
+
+
+    /**
+     * With codes alone kept in the cache only, no reader trusts a copy of a token issued for a code, and the UPDATE
+     * is what revokes the tokens: a revoked copy of each row is written unchecked, best effort, for the same time as
+     * a checked one.
+     */
+    public function testRevokeAllByAuthCodeIdWithCodesAloneKeptInTheCacheOnlyWritesEachRevokedCopyUnchecked(): void
+    {
+        $authCodeId = 'unchecked_' . bin2hex(random_bytes(8));
+        $this->sutWithTokensFor($authCodeId, ["$authCodeId-1"], areCodesCacheOnly: true);
+        $moduleConfig = $this->moduleConfigWithCodesAloneKeptInTheCacheOnly();
+        $moduleConfig->method('getMaxAccessTokenAcceptanceSeconds')->willReturn(3720);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->expects($this->never())->method('setChecked');
+        $protocolCache->expects($this->once())->method('set')->with(
+            $this->callback(fn(mixed $row): bool => is_array($row) && $row['id'] === "$authCodeId-1" &&
+                $row['is_revoked'] === true),
+            3720 + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS,
+            $this->sut()->getCacheKey("$authCodeId-1"),
+        );
+
+        $this->sut(moduleConfig: $moduleConfig, protocolCache: $protocolCache)->revokeAllByAuthCodeId($authCodeId);
+
+        $this->assertTrue($this->isRevokedOnThePrimary("$authCodeId-1"));
+    }
+
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function cacheFaultProvider(): array
+    {
+        return [
+            'writes refused' => ['refused'],
+            'writes dropped' => ['dropped'],
+            'writes throwing' => ['throwing'],
+            'reads missing' => ['missing'],
+        ];
+    }
+
+
+    /**
+     * With codes alone kept in the cache only, a code's tokens are revoked whatever the cache does, and nothing is
+     * reported: no reader trusts their copies. A revoked copy is still written when the cache takes it.
+     */
+    #[DataProvider('cacheFaultProvider')]
+    public function testRevokeAllByAuthCodeIdWithCodesAloneKeptInTheCacheOnlyNeedsNoCacheWrite(string $fault): void
+    {
+        $authCodeId = 'cache_down_' . bin2hex(random_bytes(8));
+        [$sut, $adapter] = $this->sutWithTokensFor(
+            $authCodeId,
+            ["$authCodeId-1", "$authCodeId-2"],
+            areCodesCacheOnly: true,
+        );
+        $this->assertSame([], $adapter->savedKeys);
+        match ($fault) {
+            'refused' => $adapter->refuseWrites = true,
+            'dropped' => $adapter->dropWrites = true,
+            'throwing' => $adapter->afterSave = function (): void {
+                throw new RuntimeException('the cache failed');
+            },
+            'missing' => $adapter->missReads = true,
+        };
+
+        $sut->revokeAllByAuthCodeId($authCodeId);
+
+        $this->assertTrue($this->isRevokedOnThePrimary("$authCodeId-1"));
+        $this->assertTrue($this->isRevokedOnThePrimary("$authCodeId-2"));
+        $adapter->missReads = false;
+        $copy = $this->protocolCacheOf($sut)->get(null, $sut->getCacheKey("$authCodeId-1"));
+        if (in_array($fault, ['refused', 'dropped'], true)) {
+            $this->assertNull($copy);
+        } else {
+            $this->assertIsArray($copy);
+            $this->assertTrue($copy['is_revoked']);
+        }
+    }
+
+
+    public function testRevokeAllByAuthCodeIdWithCodesAloneKeptInTheCacheOnlyIgnoresRowsItCanNotRead(): void
+    {
+        $database = $this->createMock(Database::class);
+        $database->method('applyPrefix')->willReturnArgument(0);
+        $database->expects($this->once())->method('write')->with(
+            $this->stringStartsWith('UPDATE oidc_access_token SET is_revoked'),
+        );
+        $database->method('readPrimary')->willThrowException(new RuntimeException('the database failed'));
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->expects($this->never())->method('set');
+        $protocolCache->expects($this->never())->method('setChecked');
+
+        $this->sut(
+            moduleConfig: $this->moduleConfigWithCodesAloneKeptInTheCacheOnly(),
+            database: $database,
+            protocolCache: $protocolCache,
+        )->revokeAllByAuthCodeId(self::AUTH_CODE_ID);
+    }
+
+
     /**
      * A cache hit is never written back, whatever mode the codes are kept in: it would overwrite a revocation
      * written in the meantime.
@@ -868,13 +986,19 @@ class AccessTokenRepositoryTest extends TestCase
             $artifact === ProtocolArtifactEnum::AuthorizationCode,
         );
         $protocolCache = $this->createMock(ProtocolCache::class);
-        $protocolCache->method('get')->willReturn($this->accessTokenState);
+        // A token without a row, which only the cache can answer; while codes are kept in the cache only, one issued
+        // for no code, since a copy of a token issued for a code is not trusted then.
+        $protocolCache->method('get')->willReturn([
+            'id' => 'access_token_in_the_cache_alone',
+            'auth_code_id' => $areCodesCacheOnly ? null : self::AUTH_CODE_ID,
+        ] + $this->accessTokenState);
         $protocolCache->expects($this->never())->method('set');
         $protocolCache->expects($this->never())->method('delete');
 
         $this->assertSame(
             $this->accessTokenEntityMock,
-            $this->sut(moduleConfig: $moduleConfig, protocolCache: $protocolCache)->findById(self::ACCESS_TOKEN_ID),
+            $this->sut(moduleConfig: $moduleConfig, protocolCache: $protocolCache)
+                ->findById('access_token_in_the_cache_alone'),
         );
     }
 

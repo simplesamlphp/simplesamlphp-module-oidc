@@ -27,11 +27,11 @@ interface AccessTokenRepositoryInterface extends OAuth2AccessTokenRepositoryInte
 
     /**
      * Revokes every access token issued for an authorization code, while authorization codes are kept in the
-     * protocol cache only: one UPDATE, then a revoked cached copy of each row, written and read back, so that no
-     * reader of the cache trusts an unrevoked copy.
+     * protocol cache only: one UPDATE, which revokes the tokens, since no reader trusts a cached copy of a token
+     * issued for a code then, and a revoked cached copy of each row, written best effort.
      *
-     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the rows or a cached copy could not be
-     * revoked; the outcome of what was not confirmed is unknown.
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the rows could not be revoked;
+     * the outcome is unknown.
      */
     public function revokeAllByAuthCodeId(string $authCodeId): void;
 

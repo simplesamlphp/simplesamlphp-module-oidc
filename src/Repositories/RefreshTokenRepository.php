@@ -59,7 +59,8 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * {@inheritdoc}
      *
      * While access tokens are kept in the protocol cache only, the refresh token's access token is given its database
-     * row first (AccessTokenRepository::ensureStoredInDatabase()), and the refresh token is not cached.
+     * row first (AccessTokenRepository::ensureStoredInDatabase()), and the refresh token is not cached. Nor, while
+     * authorization codes are kept in the cache only, is a refresh token issued for a code (isCopyOfARowTrusted()).
      *
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -79,15 +80,18 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
             $this->getTableName(),
         );
 
+        $state = $refreshTokenEntity->getState();
+
         $this->database->write(
             $stmt,
-            $this->preparePdoState($refreshTokenEntity->getState()),
+            $this->preparePdoState($state),
         );
 
-        // While access tokens are kept in the cache only, refresh tokens are not cached.
-        if (!$this->areAccessTokensCacheOnly()) {
+        // While access tokens are kept in the cache only, refresh tokens are not cached. Nor, while codes are, is a
+        // refresh token issued for a code: no reader would trust its copy (isCopyOfARowTrusted()).
+        if ($this->isCopyOfARowTrusted($state)) {
             $this->protocolCache?->set(
-                $refreshTokenEntity->getState(),
+                $state,
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
                     $refreshTokenEntity->getExpiryDateTime()->getTimestamp(),
                 ),
@@ -105,7 +109,9 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * for the token's remaining lifetime, so a stale one would outlast the lag. A cache hit is never written back, and
      * while authorization codes are kept in the protocol cache only, a row read here is not cached either: a replay's
      * revoked copy (revokeAllByAuthCodeId()) must not be overwritten by a lookup which read the row before it was
-     * revoked.
+     * revoked. Nor, while codes are kept in the cache only, is a copy of a refresh token issued for a code trusted
+     * (isCopyOfARowTrusted()): its row is read, and its access token is looked up the same way
+     * (AccessTokenRepository::findById()).
      *
      * While access tokens are kept in the protocol cache only, refresh tokens are read from the database, and so is
      * their access token (which always has a row): cached copies are no longer kept current, and nothing is deleted.
@@ -117,8 +123,13 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
     {
         $areAccessTokensCacheOnly = $this->areAccessTokensCacheOnly();
 
-        /** @var ?array $data */
+        /** @var mixed $data */
         $data = $areAccessTokensCacheOnly ? null : $this->protocolCache?->get(null, $this->getCacheKey($tokenId));
+
+        if (is_array($data) && !$this->isCopyOfARowTrusted($data)) {
+            $data = null;
+        }
+
         $isCacheHit = is_array($data);
 
         if (!is_array($data)) {

@@ -178,22 +178,18 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
      */
     protected function persistWithRow(AccessTokenEntity $accessTokenEntity): void
     {
-        $this->insert($accessTokenEntity);
+        $state = $accessTokenEntity->getState();
+
+        $this->insert($accessTokenEntity, $state);
 
         $this->cacheOnlyResidency[$accessTokenEntity->getIdentifier()] = false;
 
         // While access tokens are kept in the cache only, a token with a row is not cached. Nor, while codes are, is
-        // a token issued for a code, whose code has a row then (one issued before codes were kept in the cache only,
-        // or one the database fallback stored while the cache was down): a replay of the code revokes the token's
-        // row, but its cached copy only if the cache takes the write, and a code stored by the fallback is likely
-        // replayed while the cache still fails, so an unrevoked copy written here could be trusted once the cache is
-        // back. The token is read from its row (findById(), which does not cache it either).
-        if (
-            !$this->areAccessTokensCacheOnly() &&
-            !($this->areAuthCodesCacheOnly() && $this->isIssuedForACode($accessTokenEntity))
-        ) {
+        // a token issued for a code: no reader would trust its copy (isCopyOfARowTrusted()). The token is read from
+        // its row (findById(), which does not cache it either).
+        if ($this->isCopyOfARowTrusted($state)) {
             $this->protocolCache?->set(
-                $accessTokenEntity->getState(),
+                $state,
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
                     $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
                 ),
@@ -212,7 +208,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
      * A cache hit is never written back, and while authorization codes or access tokens are kept in the protocol
      * cache only, a row read here is not cached either: a replay's revoked copy (revokeAllByAuthCodeId()) must not
      * be overwritten by a lookup which read the row before it was revoked, and copies of rows are not trusted while
-     * access tokens are kept in the cache only.
+     * access tokens are kept in the cache only. Nor, while codes are, is a copy of a token issued for a code
+     * (isCopyOfARowTrusted()): its row is read.
      *
      * A token kept in the cache only is trusted from the cache, and found only while it is valid (see the class
      * description): a revoked one, one whose code was replayed or not consumed by the request which issued it, and
@@ -233,8 +230,9 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         $areAccessTokensCacheOnly = $this->areAccessTokensCacheOnly();
 
-        // While access tokens are kept in the cache only, a cached copy of a token with a row is not trusted.
-        if (is_array($data) && !$areAccessTokensCacheOnly) {
+        // While access tokens are kept in the cache only, a cached copy of a token with a row is not trusted, nor,
+        // while codes are, a copy of a token issued for a code.
+        if (is_array($data) && $this->isCopyOfARowTrusted($data)) {
             $accessTokenEntity = $this->hydrate($data);
 
             if (!$accessTokenEntity instanceof AccessTokenEntity) {
@@ -320,7 +318,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
             return;
         }
 
-        $accessToken = is_array($data) && !$this->areAccessTokensCacheOnly() ?
+        $accessToken = is_array($data) && $this->isCopyOfARowTrusted($data) ?
         $this->hydrate($data) :
         $this->findByIdInDatabase($tokenId);
 
@@ -711,9 +709,10 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
 
     /**
+     * @param array|null $state The token's state, when the caller has it already.
      * @throws \JsonException
      */
-    protected function insert(AccessTokenEntity $accessTokenEntity): void
+    protected function insert(AccessTokenEntity $accessTokenEntity, ?array $state = null): void
     {
         $stmt = sprintf(
             "INSERT INTO %s (
@@ -755,7 +754,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         $this->database->write(
             $stmt,
-            $this->preparePdoState($accessTokenEntity->getState()),
+            $this->preparePdoState($state ?? $accessTokenEntity->getState()),
         );
     }
 
