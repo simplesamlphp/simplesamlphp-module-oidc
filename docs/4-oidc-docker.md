@@ -183,7 +183,15 @@ Conformance tests are easier to run locally. See [Conformance](5-oidc-conformanc
 
 Docker Compose runs multiple containers to ease testing. It builds an
 image containing the OIDC module. You can remove `--build` to reuse an
-existing container. The SimpleSAMLphp base image defaults to the
+existing container. Run the commands below from the root of this
+repository.
+
+The containers join the conformance suite's Docker network,
+`conformance-suite_default`, so start the suite first (see
+[Conformance](5-oidc-conformance.md)). To run the OP without the suite,
+create the network with `docker network create conformance-suite_default`.
+
+The SimpleSAMLphp base image defaults to the
 `ssp-base:v2.5.3.1` built by `docker/build-ssp-base.sh`; set `SSP_IMAGE` to run
 against a different base:
 
@@ -198,7 +206,19 @@ OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml --project-director
 
 # Use a specific module version
 OIDC_VERSION=dev-master docker compose -f docker/docker-compose.yml --project-directory . up --build
+
+# Keep authorization codes and access tokens in the protocol cache only,
+# on a Memcached container which is also the lock store
+OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml \
+  -f docker/docker-compose.cache-only.yml --project-directory . up --build
 ```
+
+With `docker/docker-compose.cache-only.yml`, every later compose command
+takes it too. The Memcached container keeps its entries when the OP
+container is created anew, which starts the OP with a new database: create
+both anew (`--force-recreate` without a service name) to start from empty.
+The HAIP configuration (`OIDC_CONFORMANCE_VCI_HAIP=1`, see
+[Conformance](5-oidc-conformance.md)) uses a cache namespace of its own.
 
 Visit the OP and verify a few clients exist:
 

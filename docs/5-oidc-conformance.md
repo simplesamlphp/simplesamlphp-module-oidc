@@ -35,8 +35,19 @@ Next, run your SSP OIDC image.
 ### Run SSP
 
 Run SSP with OIDC on the same Docker network as the conformance tests so
-containers can communicate. See the "Docker Compose" section in
-[Using Docker](4-oidc-docker.md) for details.
+containers can communicate. See
+[Docker Compose](4-oidc-docker.md#docker-compose) for details.
+
+To test with authorization codes and access tokens kept in the protocol
+cache only, start SSP with `docker/docker-compose.cache-only.yml` as well
+(the same section shows the command), and give every later compose command
+that file too, the HAIP restart's below included. CI runs every plan in
+both modes. Since the plans pass in either mode, CI then checks the OP's
+database with `conformance-tests/check-protocol-storage.sh`: after a
+cache-only run, no authorization code reached the database, and no access
+token either, except those that back a refresh token. It checks once before
+the HAIP restart, which starts a new database, and once after the HAIP
+plans.
 
 The OP image is built on a SimpleSAMLphp base image, which has to be built
 locally first with `./docker/build-ssp-base.sh` — no published base image
@@ -124,7 +135,11 @@ kill %1
 
 # OpenID4VCI issuer HAIP (see "OpenID4VCI issuer HAIP plan" below): the OP container
 # created anew with OIDC_CONFORMANCE_VCI_HAIP=1 (=0 to go back to the default), and
-# the suite configurations written first
+# the suite configurations written first. For a cache-only run, add
+# -f ${OIDC_MODULE_FOLDER}/docker/docker-compose.cache-only.yml after the first -f;
+# going back to the default then needs the Memcached container created anew too,
+# since it still holds what the default configuration cached before (see Docker Compose
+# in Using Docker).
 OIDC_CONFORMANCE_VCI_HAIP=1 OIDC_VERSION=@dev docker compose \
   -f ${OIDC_MODULE_FOLDER}/docker/docker-compose.yml \
   --project-directory ${OIDC_MODULE_FOLDER} up -d --no-build --force-recreate oidc-op

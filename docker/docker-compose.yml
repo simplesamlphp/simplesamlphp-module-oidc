@@ -24,7 +24,8 @@ services:
       args:
         # Built by docker/build-ssp-base.sh, which has to be run first - see docs/4-oidc-docker.md.
         SSP_IMAGE: "${SSP_IMAGE:-ssp-base:v2.5.3.1}"
-        OIDC_VERSION: "${OIDC_VERSION}"
+        # Unset, the default of docker/Dockerfile: an empty build argument would override it.
+        OIDC_VERSION: "${OIDC_VERSION:-@dev}"
     environment:
       - STAGINGCOMPOSERREPOS=oidc
       - SSP_ADMIN_PASSWORD=secret1

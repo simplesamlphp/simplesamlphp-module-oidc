@@ -23,13 +23,24 @@ jobs:
           # and this leg is green, move it into php-versions above.
           - php-versions: "8.6"
             experimental: true
+    # Servers for the cache-only artifact tests which run against real backends (CacheOnlyBackendsTest).
+    services:
+      memcached:
+        image: memcached:1.6
+        ports:
+          - 11211:11211
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
 
     steps:
       - name: Setup PHP, with composer and extensions
         uses: shivammathur/setup-php@v2 #https://github.com/shivammathur/setup-php
         with:
           php-version: ${{ matrix.php-versions }}
-          # memcached and redis: the cache-only artifact tests build (but never connect) clients of both.
+          # memcached and redis: the cache-only artifact tests build clients of both, and the integration tests
+          # connect them to the servers above.
           extensions: mbstring, xml, memcached, redis
           tools: composer:v2
           coverage: pcov
@@ -78,6 +89,11 @@ jobs:
           ./vendor/bin/phpunit $NO_COVERAGE
 
       - name: Run integration tests
+        env:
+          OIDC_TEST_MEMCACHED_HOST: 127.0.0.1:11211
+          OIDC_TEST_REDIS_HOST: 127.0.0.1:6379
+          # Fail, rather than skip, the real-backend tests if a server is not given.
+          OIDC_TEST_BACKENDS_REQUIRED: "1"
         run: |
           echo $NO_COVERAGE
           ./vendor/bin/phpunit $NO_COVERAGE --no-configuration -c phpunit.integration.xml
@@ -247,6 +263,8 @@ jobs:
         run: php vendor/bin/psalm --show-info=true
 
   conformance-suite:
+    # Named, since the default name would list every matrix value, the compose file arguments included.
+    name: Conformance suite, SSP ${{ matrix.ssp-composer-version }}, ${{ matrix.protocol-storage }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -258,6 +276,14 @@ jobs:
         # as well: the base image is addressed as ssp-base:<this value> below, while the build script
         # replaces anything a tag may not hold, so a ref with a '/' in it would not be found here.
         ssp-composer-version: ["v2.5.3.1"]
+        # cache-only: authorization codes and access tokens, of every flow, kept in the protocol cache only, on
+        # Memcached. Every compose command below takes the entry's compose file arguments.
+        protocol-storage: ["database", "cache-only"]
+        include:
+          - protocol-storage: database
+            compose-files: -f docker/docker-compose.yml
+          - protocol-storage: cache-only
+            compose-files: -f docker/docker-compose.yml -f docker/docker-compose.cache-only.yml
     env:
       SUITE_BASE_URL: https://localhost.emobix.co.uk:8443
       VERSION: release-v5.3.4
@@ -310,7 +336,7 @@ jobs:
         working-directory: ./main
         # Must run after conformance suite since they share a docker network.
         run: |
-          SSP_IMAGE=ssp-base:${{ matrix.ssp-composer-version }} OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml --project-directory . up -d --build
+          SSP_IMAGE=ssp-base:${{ matrix.ssp-composer-version }} OIDC_VERSION=@dev docker compose ${{ matrix.compose-files }} --project-directory . up -d --build
           sleep 30
         # while ! curl -skfail https://op.local.stack-dev.cirrusidentity.com/.well-known/openid-configuration >/dev/null; do sleep 2; done
       - name: Run Basic conformance tests
@@ -376,14 +402,21 @@ jobs:
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-skips.json "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=issuer_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=pre_authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" ./main/conformance-tests/conformance-vci-issuer.json || STATUS=$?
           kill $DRIVER || true
           exit $STATUS
+      - name: Check where codes and access tokens were stored
+        working-directory: ./main
+        # Before the restart below, which starts a new database: this covers every plan above.
+        # See the script for what it counts.
+        run: ./conformance-tests/check-protocol-storage.sh ${{ matrix.protocol-storage }} ${{ matrix.compose-files }}
       - name: Restart SSP with HAIP on
         working-directory: ./main
         # The HAIP plan runs against the HAIP 1.0 configuration at the end of
         # docker/ssp/module_oidc.php, every plan above against the default one.
         # The container is created anew from the image built above, so its
-        # database and protocol cache start as they were built.
+        # database and protocol cache start as they were built. A cache-only
+        # run's protocol cache is on the Memcached container, so the HAIP
+        # configuration takes a namespace of its own there.
         run: |
-          SSP_IMAGE=ssp-base:${{ matrix.ssp-composer-version }} OIDC_VERSION=@dev OIDC_CONFORMANCE_VCI_HAIP=1 docker compose -f docker/docker-compose.yml --project-directory . up -d --no-build --force-recreate oidc-op
+          SSP_IMAGE=ssp-base:${{ matrix.ssp-composer-version }} OIDC_VERSION=@dev OIDC_CONFORMANCE_VCI_HAIP=1 docker compose ${{ matrix.compose-files }} --project-directory . up -d --no-build --force-recreate oidc-op
           sleep 30
       - name: Run VCI issuer HAIP conformance tests
         # The OpenID4VCI 1.0 issuer HAIP test plan, through which the foundation
@@ -423,6 +456,10 @@ jobs:
         timeout-minutes: 30
         run: |
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-haip-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-haip-skips.json "oid4vci-1_0-issuer-haip-test-plan[credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=wallet_initiated]" ./main/conformance-tests/conformance-vci-issuer-haip-attestation.json
+      - name: Check where codes and access tokens were stored (HAIP)
+        working-directory: ./main
+        # The HAIP plans, in the database the restart above started.
+        run: ./conformance-tests/check-protocol-storage.sh ${{ matrix.protocol-storage }} ${{ matrix.compose-files }}
       - name: Dump OP logs
         if: failure()
         working-directory: ./main
@@ -431,11 +468,11 @@ jobs:
         # failed check anywhere. The reason is in the OP's log, which otherwise leaves with the container.
         # Same compose invocation as "Start SSP docker", so this addresses the project that step created.
         run: |
-          docker compose -f docker/docker-compose.yml --project-directory . logs --no-color --tail 2000 oidc-op || true
+          docker compose ${{ matrix.compose-files }} --project-directory . logs --no-color --tail 2000 oidc-op || true
       - name: Stop SSP
         working-directory: ./main
         run: |
-          docker compose -f docker/docker-compose.yml down
+          docker compose ${{ matrix.compose-files }} --project-directory . down
       - name: Stop Conformance Suite
         working-directory: ./conformance-suite
         # cleaning up errors out on removing the network, so add "|| true" to prevent that from breaking the build

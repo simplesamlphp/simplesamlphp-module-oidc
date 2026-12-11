@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Codebooks\StatusListKeyProfileEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciIssuerIdentifierModeEnum;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -348,4 +349,22 @@ if (getenv('OIDC_CONFORMANCE_VCI_HAIP') === '1') {
     // Status List Tokens carrying the signing key's certificate chain, which the suite verifies under HAIP.
     $config[ModuleConfig::OPTION_VCI_STATUS_LIST_POOLS]['conformance'][StatusListPool::KEY_KEY_PROFILE] =
         StatusListKeyProfileEnum::X509->value;
+}
+
+// Set by docker/docker-compose.cache-only.yml: authorization codes and access tokens, of every flow, kept in the
+// protocol cache only, on this Memcached server ("host:port"), which is the lock store too. The HAIP configuration
+// above gets a namespace of its own: the container is created anew for it, with a new database, while the Memcached
+// container keeps what the plans before it cached.
+$cacheOnlyMemcached = getenv('OIDC_CONFORMANCE_MEMCACHED');
+if (is_string($cacheOnlyMemcached) && $cacheOnlyMemcached !== '') {
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER] = \Symfony\Component\Cache\Adapter\MemcachedAdapter::class;
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER_ARGUMENTS] = [
+        \Symfony\Component\Cache\Adapter\MemcachedAdapter::createConnection("memcached://$cacheOnlyMemcached"),
+        getenv('OIDC_CONFORMANCE_VCI_HAIP') === '1' ? 'oidcConformanceHaip' : 'oidcConformance',
+    ];
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS] = [
+        ProtocolArtifactEnum::AuthorizationCode,
+        ProtocolArtifactEnum::AccessToken,
+    ];
+    $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE] = "memcached://$cacheOnlyMemcached";
 }
