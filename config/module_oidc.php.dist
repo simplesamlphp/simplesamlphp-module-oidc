@@ -770,6 +770,8 @@ $config = [
      * codes kept in the cache only get no database row. Access tokens kept in
      * the cache only as well get none either, unless a refresh token is
      * issued for them; AccessToken requires AuthorizationCode in the list.
+     * Pushed authorization requests (PushedAuthorizationRequest) can be kept
+     * in the cache only on their own.
      *
      * Requires the protocol cache adapter above to be MemcachedAdapter or
      * RedisAdapter, and a lock store (next option). The codes and access
@@ -785,12 +787,14 @@ $config = [
     ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AuthorizationCode,
 //        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::AccessToken,
+//        \SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum::PushedAuthorizationRequest,
     ],
 
     /**
      * Lock store which lets an authorization code kept in the cache only be
-     * redeemed once: a DSN, from which the module builds a client of its
-     * own (memcached:, redis:, rediss:, valkey: or valkeys:), or a client
+     * redeemed once, and a pushed authorization request kept there be used
+     * once: a DSN, from which the module builds a client of its own
+     * (memcached:, redis:, rediss:, valkey: or valkeys:), or a client
      * object (Memcached, Redis, RedisCluster, RedisArray, a Relay or a
      * Predis client). Only used when the option above is not empty. The
      * documentation explains the trade-offs of each choice.
@@ -810,10 +814,10 @@ $config = [
 //    })(),
 
     /**
-     * Whether a new authorization code kept in the cache only, or an access
-     * token issued for no code, is stored in the database instead when the
-     * protocol cache does not confirm its write, so that logins go on while
-     * the cache is down. It is stored under a new identifier, so that a copy
+     * Whether a new authorization code or pushed authorization request kept
+     * in the cache only, or an access token issued for no code, is stored in
+     * the database instead when the protocol cache does not confirm its
+     * write, so that logins go on while the cache is down. It is stored under a new identifier, so that a copy
      * which reached the cache anyway is never handed out. Only used while an
      * artifact is kept in the cache only. On by default; off, such a login
      * fails with server_error.

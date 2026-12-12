@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 #
-# Checks where the conformance OP stored authorization codes and access tokens. The plans pass in either mode, so
-# they can not tell a cache-only run which fell back to the database. A code or access token kept in the cache only
-# never gets a database row; one stored in the database always does. Access tokens that back a refresh token are
-# written to the database in both modes, so only the others are counted. Users are written in both modes (the seeded
-# database has none), which shows the queries read the OP's database.
+# Checks where the conformance OP stored authorization codes, access tokens and pushed authorization requests. The
+# plans pass in either mode, so they can not tell a cache-only run which fell back to the database. A code, access
+# token or pushed request kept in the cache only never gets a database row; one stored in the database always does.
+# Each check covers plans which push their authorization requests (the OpenID4VCI issuer plans). Access tokens that
+# back a refresh token are written to the database in both modes, so only the others are counted. Users are written in
+# both modes (the seeded database has none), which shows the queries read the OP's database.
 #
 # The OP container's database is the one it was created with, so a check covers the plans run since the container
 # was last created.
@@ -32,13 +33,17 @@ users=$(count oidc_user)
 codes=$(count oidc_auth_code)
 tokens=$(count "oidc_access_token a WHERE NOT EXISTS
     (SELECT 1 FROM oidc_refresh_token r WHERE r.access_token_id = a.id)")
-echo "User rows: $users, authorization code rows: $codes, access token rows without a refresh token: $tokens"
+pars=$(count oidc_par)
+echo "User rows: $users, authorization code rows: $codes, access token rows without a refresh token: $tokens," \
+    "pushed authorization request rows: $pars"
 
 [ "$users" -gt 0 ] || { echo "::error::No user in the database: the check does not read the OP's."; exit 1; }
 if [ "$storage" = "cache-only" ]; then
     [ "$codes" = "0" ] || { echo "::error::Codes reached the database in a cache-only run."; exit 1; }
     [ "$tokens" = "0" ] || { echo "::error::Access tokens reached the database in a cache-only run."; exit 1; }
+    [ "$pars" = "0" ] || { echo "::error::Pushed requests reached the database in a cache-only run."; exit 1; }
 else
     [ "$codes" -gt 0 ] || { echo "::error::No code reached the database in a database run."; exit 1; }
     [ "$tokens" -gt 0 ] || { echo "::error::No access token reached the database in a database run."; exit 1; }
+    [ "$pars" -gt 0 ] || { echo "::error::No pushed request reached the database in a database run."; exit 1; }
 fi

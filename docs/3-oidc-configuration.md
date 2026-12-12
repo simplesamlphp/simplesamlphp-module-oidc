@@ -98,7 +98,11 @@ access tokens of every flow are kept in the cache only too, except those for
 which a refresh token is issued (see
 [Access tokens in the cache only](#access-tokens-in-the-cache-only)).
 `AccessToken` requires `AuthorizationCode`, since such a token depends on its
-code's cache entries. The option is off by default.
+code's cache entries. With `ProtocolArtifactEnum::PushedAuthorizationRequest`
+in the list, pushed authorization requests (RFC 9126) are kept in the cache
+only too, independently of the other cases (see
+[Pushed authorization requests in the cache only](#pushed-authorization-requests-in-the-cache-only)).
+The option is off by default.
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -114,7 +118,10 @@ configuration error):
 - with a Memcached lock store, an authorization code lifetime
   (`authCodeDuration`) of over 30 days, as an upper bound plus a minute, does
   not reach past 2038-01-19: Memcached keeps a longer TTL as a date, and no
-  later one.
+  later one. With `PushedAuthorizationRequest` in the list, the same holds,
+  for a Memcached lock store or protocol cache adapter, for the request URI
+  lifetime (`par_request_uri_ttl`) with SimpleSAMLphp's
+  `session.state.timeout` and a minute.
 
 Not checked, but required: every node uses the same cache servers with the
 same distribution, prefix and database settings, and the same lock store, so
@@ -171,7 +178,8 @@ Everything else is your choice, with these trade-offs:
   redemption when it is the one holding the lock store's check of the server's
   clock (the key `symfony_check_support_time`), which runs before each claim.
 
-A code is redeemed once even when two requests race for it, except in the
+A code is redeemed once even when two requests race for it, and a pushed
+authorization request yields one authorization response, except in the
 windows above, or when the backend itself loses a key (a Redis failover which
 drops recent writes, a Memcached server lost from the pool), the limit of any
 lock on these backends. A Memcached lock store which reports a failure as a
@@ -370,6 +378,44 @@ What else changes:
   check until it expires. The UserInfo and credential endpoints refuse it, and
   introspection reports it inactive, once the user's cached copy is gone too.
 
+#### Pushed authorization requests in the cache only
+
+With `ProtocolArtifactEnum::PushedAuthorizationRequest` in the list, the PAR
+endpoint writes a pushed request to the cache only, and reads the write back:
+each pushed request saves the database an INSERT and an UPDATE. It needs
+neither of the other cases.
+
+- An authorization started before the request URI's expiry may complete
+  until the request's completion deadline: that expiry plus SimpleSAMLphp's
+  `session.state.timeout`, as configured when the request was pushed (after a
+  login or a consent page, for instance). The cache keeps the request a minute
+  longer, a retention margin no authorization can use. A completion after the
+  deadline is refused (HTTP 400, "Pushed authorization
+  request has already been used."): SimpleSAMLphp renews a saved state's
+  timeout each time it saves it, so a long chain of pages can outlive the
+  deadline. The database mode refuses such a completion too, once the cleaner
+  has removed the row.
+- A request is bound to the registration of the client which pushed it: once
+  that client is deleted, or deleted and registered again under the same ID,
+  the request can neither start nor complete an authorization, within the
+  limits a code has (see [What changes](#what-changes)): a client created
+  again within the same second as the old one, and a cached copy of the
+  deleted client, which lets the request through while it lasts. A request
+  stored in the database, in the database mode or by the fallback below, is
+  bound to its client ID only, as before: MySQL and PostgreSQL delete it with
+  its client.
+- A request URI yields one authorization response, through the lock store, as
+  a code is redeemed once, with the same limits (above). Its consumption is
+  written to the cache and read back before the response is sent; when that
+  can not be confirmed, no response is sent (`server_error`).
+- When the request's entry is lost (evicted, or gone with a flush of the
+  cache or a restart which does not keep its data), the authorization can not
+  start or complete, and the client pushes the request again.
+- While the cache is down, the PAR endpoint stores the request in the database
+  instead, under a new request URI, unless the database fallback is off (see
+  [While the cache is down](#while-the-cache-is-down)). The database's cleaner
+  removes such rows as before.
+
 #### Switching it on or off, and changing lifetimes
 
 Switching, either way, is a coordinated change: drain traffic on every node,
@@ -386,6 +432,8 @@ keeps in the protocol cache, too:
 
 - the codes kept in the cache only, so the logins in progress are cancelled,
   and so are the pre-authorized Credential Offers not yet redeemed;
+- the pushed authorization requests kept in the cache only, so the
+  authorizations started with them can not complete;
 - the access tokens kept in the cache only, whose clients need new ones;
 - the DPoP proofs, Wallet Attestation PoPs and client assertions already used,
   whose replay checks start over. Keep the traffic which presents them paused
@@ -403,8 +451,10 @@ keeps in the protocol cache, too:
   first;
 - the state of the Status List rate limit.
 
-Change `authCodeDuration`, `accessTokenDuration`, `vci_access_token_ttl` or
-`timestamp_validation_leeway` the same way, drained and on every node: the
+Change `authCodeDuration`, `accessTokenDuration`, `vci_access_token_ttl`,
+`timestamp_validation_leeway`, or (with pushed authorization requests in the
+list) `par_request_uri_ttl` and `session.state.timeout`, the same way, drained
+and on every node: the
 cache entries take their TTLs from the values set when they are written.
 Raising `accessTokenDuration` or `vci_access_token_ttl` can give a token kept
 in the cache only, issued for a code issued before the change, a longer life
@@ -423,9 +473,9 @@ expired under the new one.
 
 #### While the cache is down
 
-A new code, or an access token issued for no code, whose cache write is not
-confirmed (refused, failed, or not read back) is stored in the database
-instead, with no cached copy, and the module logs a warning. The rest of the
+A new code, an access token issued for no code, or a pushed authorization
+request, whose cache write is not confirmed (refused, failed, or not read back)
+is stored in the database instead, with no cached copy, and the module logs a warning. The rest of the
 request stores its new codes, or its new access tokens issued for no code, in
 the database too, without trying the cache again. While the cache is down,
 the codes kept in the cache only can not be redeemed, so the access tokens
@@ -492,8 +542,10 @@ the checks which need a protocol cache do not. With the fallback off, logins
 with the authorization code flow, of OpenID Connect, OAuth 2.0 and Verifiable
 Credential Issuance alike, and pre-authorized Credential Offers, fail while
 the cache is down, since codes kept in the cache only can then neither be
-issued nor redeemed. Either way codes kept in the cache only can not be
-redeemed while the lock store is down, and a configuration which connects to
+issued nor redeemed; so do pushes to the PAR endpoint, with
+`PushedAuthorizationRequest` in the list. Either way codes and pushed
+authorization requests kept in the cache only can not be used while the
+cache or the lock store is down, and a configuration which connects to
 the cache or the lock store when it is read fails every request while its
 backend is down (step 1). With `AccessToken` in the list, the access tokens
 kept in the cache only are refused (HTTP 401) while the cache is down. For a
@@ -524,9 +576,10 @@ alone, and come back:
    alternative. The same applies to a cache restored from a snapshot, or after
    a Redis failover which may have dropped recent writes.
 
-Codes and access tokens kept in the cache only before the outage are lost:
-their users log in again, and their clients need new access tokens (a wallet,
-a new Credential Offer or a new authorization, as above).
+Codes, access tokens and pushed authorization requests kept in the cache
+only before the outage are lost: their users log in again, and their clients
+need new access tokens (a wallet, a new Credential Offer or a new
+authorization, as above) and push their requests again.
 
 ## Relying Party (RP) administration
 
@@ -1342,7 +1395,8 @@ of this.
 ### Storage and cleanup
 
 Pushed authorization requests are stored in the `oidc_par` database table
-(created by the DB migrations). Expired entries are removed by the SimpleSAMLphp
+(created by the DB migrations), or in the protocol cache only (see
+[Pushed authorization requests in the cache only](#pushed-authorization-requests-in-the-cache-only)). Expired entries are removed by the SimpleSAMLphp
 [cron](https://simplesamlphp.org/docs/stable/cron/cron.html) integration, the
 same way expired tokens are purged.
 

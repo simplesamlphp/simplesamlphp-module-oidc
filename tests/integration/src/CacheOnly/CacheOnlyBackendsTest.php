@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\integration\CacheOnly;
 
+use DateInterval;
 use DateTimeImmutable;
 use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use Memcached;
@@ -16,14 +17,17 @@ use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
+use SimpleSAML\Module\oidc\Entities\PushedAuthorizationRequestEntity;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Factories\CacheFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\AuthCodeEntityFactory;
+use SimpleSAML\Module\oidc\Factories\Entities\PushedAuthorizationRequestEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ScopeEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\ClassInstanceBuilder;
@@ -53,6 +57,7 @@ use Throwable;
 #[CoversClass(ConsumptionGate::class)]
 #[CoversClass(CacheFactory::class)]
 #[CoversClass(AuthCodeRepository::class)]
+#[CoversClass(PushedAuthorizationRequestRepository::class)]
 class CacheOnlyBackendsTest extends TestCase
 {
     /**
@@ -545,6 +550,87 @@ class CacheOnlyBackendsTest extends TestCase
     }
 
 
+    #[DataProvider('backendProvider')]
+    public function testAPushedRequestIsConsumedOnceAcrossRequests(string $backend, bool $binaryProtocol): void
+    {
+        $namespace = $this->newNamespace();
+        $client = $this->clientEntity();
+        $entity = $this->pushedRequest();
+        $requestUri = $entity->getRequestUri();
+
+        $this->parRepository($client, $this->protocolCache($backend, $binaryProtocol, $namespace))
+            ->persist($entity, $client);
+
+        // Found from another request, for the registration of the client which pushed it.
+        $found = $this->parRepository($client, $this->protocolCache($backend, $binaryProtocol, $namespace))
+            ->findValid($requestUri);
+        $this->assertInstanceOf(PushedAuthorizationRequestEntity::class, $found);
+        $this->assertSame($entity->getParameters(), $found->getParameters());
+
+        $winner = $this->parRepository(
+            $client,
+            $this->protocolCache($backend, $binaryProtocol, $namespace),
+            $this->consumptionGate($this->lockStore($backend, $binaryProtocol)),
+        );
+        $loser = $this->parRepository(
+            $client,
+            $this->protocolCache($backend, $binaryProtocol, $namespace),
+            $this->consumptionGate($this->lockStore($backend, $binaryProtocol)),
+        );
+
+        $this->assertTrue($winner->consume($requestUri));
+        $this->assertFalse($loser->consume($requestUri));
+
+        // Seen as used from another request, and kept in the cache only.
+        $this->assertNull(
+            $this->parRepository($client, $this->protocolCache($backend, $binaryProtocol, $namespace))
+                ->findValid($requestUri),
+        );
+        $this->assertFalse(
+            Database::getInstance()->readPrimary(
+                "SELECT 1 FROM {$winner->getTableName()} WHERE request_uri = :request_uri",
+                ['request_uri' => $requestUri],
+            )->fetch(),
+        );
+    }
+
+
+    #[DataProvider('unreachableBackendProvider')]
+    public function testAPushedRequestTheCacheCanNotKeepIsStoredInTheDatabase(string $backend): void
+    {
+        $this->extensionOrSkip($backend);
+        $client = $this->clientEntity();
+        $repository = $this->parRepository(
+            $client,
+            $this->protocolCache($backend, true, $this->newNamespace(), self::UNREACHABLE_HOST),
+            isDatabaseFallbackEnabled: true,
+        );
+        $refused = $this->pushedRequest();
+        $stored = $this->pushedRequest();
+
+        try {
+            $repository->persist($refused, $client);
+            $this->fail('The pushed request was taken although the cache could not keep it.');
+        } catch (UniqueTokenIdentifierConstraintViolationException) {
+            // Refused, for the PAR endpoint to push it again under a new request URI.
+        }
+
+        $repository->persist($stored, $client);
+
+        $this->assertSame(
+            [$stored->getRequestUri()],
+            array_column(
+                Database::getInstance()->readPrimary(
+                    "SELECT request_uri FROM {$repository->getTableName()} " .
+                    'WHERE request_uri IN (:refused, :stored)',
+                    ['refused' => $refused->getRequestUri(), 'stored' => $stored->getRequestUri()],
+                )->fetchAll(),
+                'request_uri',
+            ),
+        );
+    }
+
+
     protected function clientEntity(): ClientEntity
     {
         $client = $this->createStub(ClientEntity::class);
@@ -564,6 +650,55 @@ class CacheOnlyBackendsTest extends TestCase
             new DateTimeImmutable('+10 minutes'),
             'user-id',
             'https://rp.example.org/callback',
+        );
+    }
+
+
+    protected function parModuleConfig(bool $isDatabaseFallbackEnabled = false): ModuleConfig
+    {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool => $artifact === ProtocolArtifactEnum::PushedAuthorizationRequest,
+        );
+        $moduleConfig->method('getParRequestUriTtl')->willReturn(new DateInterval('PT10M'));
+        $moduleConfig->method('getSessionStateTimeout')->willReturn(3600);
+        $moduleConfig->method('isProtocolCacheOnlyDatabaseFallbackEnabled')->willReturn($isDatabaseFallbackEnabled);
+
+        return $moduleConfig;
+    }
+
+
+    protected function pushedRequest(): PushedAuthorizationRequestEntity
+    {
+        return (new PushedAuthorizationRequestEntityFactory($this->parModuleConfig(), new Helpers()))->fromData(
+            self::CLIENT_ID,
+            ['client_id' => self::CLIENT_ID, 'response_type' => 'code', 'scope' => 'openid'],
+        );
+    }
+
+
+    /**
+     * A repository as one request on one node has it, pushed authorization requests alone kept in the cache only.
+     */
+    protected function parRepository(
+        ClientEntity $client,
+        ProtocolCache $protocolCache,
+        ?ConsumptionGate $consumptionGate = null,
+        bool $isDatabaseFallbackEnabled = false,
+    ): PushedAuthorizationRequestRepository {
+        $moduleConfig = $this->parModuleConfig($isDatabaseFallbackEnabled);
+        $clientRepository = $this->createStub(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($client);
+        $helpers = new Helpers();
+
+        return new PushedAuthorizationRequestRepository(
+            $moduleConfig,
+            Database::getInstance(),
+            $protocolCache,
+            new PushedAuthorizationRequestEntityFactory($moduleConfig, $helpers),
+            $helpers,
+            $clientRepository,
+            $consumptionGate,
         );
     }
 

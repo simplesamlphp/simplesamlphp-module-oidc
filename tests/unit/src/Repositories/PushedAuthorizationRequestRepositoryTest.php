@@ -61,6 +61,7 @@ class PushedAuthorizationRequestRepositoryTest extends TestCase
     {
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getParRequestUriTtl')->willReturn(new DateInterval('PT5M'));
+        $this->moduleConfigMock->method('getSessionStateTimeout')->willReturn(3600);
         $this->moduleConfigMock->method('sspConfig')
             ->willReturn(Configuration::loadFromArray(['session.state.timeout' => 3600]));
         $this->helpers = new Helpers();

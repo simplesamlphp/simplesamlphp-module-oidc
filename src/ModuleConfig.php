@@ -823,34 +823,82 @@ class ModuleConfig
         $this->lockStoreResolver->validate($lockStore);
 
         // Only a Memcached store is refused for a lock TTL it can not keep (CacheFactory cuts a Redis store's), so the
-        // authorization code lifetime is read for one only: a malformed lifetime then fails the requests which use
-        // it, not every page.
-        if ($this->lockStoreResolver->isMemcached($lockStore)) {
+        // authorization code lifetime is read for one only, and only with codes in the list: a malformed lifetime
+        // then fails the requests which use it, not every page.
+        if (
+            in_array(ProtocolArtifactEnum::AuthorizationCode, $artifacts, true) &&
+            $this->lockStoreResolver->isMemcached($lockStore)
+        ) {
             $this->validateProtocolCacheOnlyLockTtl($lockStore, $this->getProtocolCacheOnlyLockTtl());
+        }
+
+        // A pushed authorization request's claim and entry are both kept for its horizon, so it is checked against
+        // either store which is Memcached, and read for one only, as the code lifetime is.
+        if (
+            in_array(ProtocolArtifactEnum::PushedAuthorizationRequest, $artifacts, true) &&
+            ($this->lockStoreResolver->isMemcached($lockStore) || is_a($adapterClass, MemcachedAdapter::class, true))
+        ) {
+            $horizon = $this->getProtocolCacheOnlyPushedAuthorizationRequestTtl();
+            $setBy = sprintf(
+                'the request URI lifetime (%s) with SimpleSAMLphp\'s session.state.timeout',
+                self::OPTION_PAR_REQUEST_URI_TTL,
+            );
+            $this->validateProtocolCacheOnlyLockTtl($lockStore, $horizon, $setBy);
+            $this->validateProtocolCacheOnlyEntryTtl($adapterClass, $horizon, $setBy);
         }
     }
 
 
     /**
      * Refuses a lock TTL the lock store can not keep. A Memcached store turns a TTL above 30 days into a Unix
-     * timestamp, which it caps at the largest 32-bit one: a claim would expire before a code which lives past it.
+     * timestamp, which it caps at the largest 32-bit one: a claim would expire before an artifact which lives past it.
      * Public for the configuration overview, which checks a lock store that is not used yet.
      *
+     * @param string $setBy What makes the TTL this long, for the message.
      * @throws \SimpleSAML\Error\ConfigurationError
      */
-    public function validateProtocolCacheOnlyLockTtl(#[SensitiveParameter] mixed $lockStore, int $lockTtl): void
-    {
+    public function validateProtocolCacheOnlyLockTtl(
+        #[SensitiveParameter] mixed $lockStore,
+        int $lockTtl,
+        string $setBy = 'the authorization code lifetime (' . self::OPTION_TOKEN_AUTHORIZATION_CODE_TTL . ')',
+    ): void {
         if (
             $this->lockStoreResolver->isMemcached($lockStore) &&
             $lockTtl > self::MEMCACHED_MAX_RELATIVE_TTL_SECONDS &&
             time() + $lockTtl > self::MEMCACHED_MAX_EXPIRATION_TIMESTAMP
         ) {
             throw new ConfigurationError(sprintf(
-                'Config option %s: the authorization code lifetime (%s) makes the lock TTL %d seconds, past the ' .
-                'latest expiry a Memcached lock store can keep (2038-01-19).',
+                'Config option %s: %s makes the lock TTL %d seconds, past the latest expiry a Memcached lock store ' .
+                'can keep (2038-01-19).',
                 self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
-                self::OPTION_TOKEN_AUTHORIZATION_CODE_TTL,
+                $setBy,
                 $lockTtl,
+            ));
+        }
+    }
+
+
+    /**
+     * Refuses an entry TTL a Memcached protocol cache can not keep: the adapter turns a TTL above 30 days into a Unix
+     * timestamp, which Memcached keeps no later than the largest 32-bit one.
+     *
+     * @param string $setBy What makes the TTL this long, for the message.
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function validateProtocolCacheOnlyEntryTtl(?string $adapterClass, int $entryTtl, string $setBy): void
+    {
+        if (
+            $adapterClass !== null &&
+            is_a($adapterClass, MemcachedAdapter::class, true) &&
+            $entryTtl > self::MEMCACHED_MAX_RELATIVE_TTL_SECONDS &&
+            time() + $entryTtl > self::MEMCACHED_MAX_EXPIRATION_TIMESTAMP
+        ) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s: %s makes a protocol cache entry\'s TTL %d seconds, past the latest expiry ' .
+                'Memcached can keep (2038-01-19).',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                $setBy,
+                $entryTtl,
             ));
         }
     }
@@ -1749,9 +1797,9 @@ class ModuleConfig
 
 
     /**
-     * Whether a new authorization code kept in the protocol cache only, or an access token issued for no code, is
-     * stored in the database instead when the cache does not confirm its write, so that logins go on while the cache
-     * is down. On when unset.
+     * Whether a new authorization code or pushed authorization request kept in the protocol cache only, or an access
+     * token issued for no code, is stored in the database instead when the cache does not confirm its write, so that
+     * logins go on while the cache is down. On when unset.
      */
     public function isProtocolCacheOnlyDatabaseFallbackEnabled(): bool
     {
@@ -1794,7 +1842,8 @@ class ModuleConfig
 
 
     /**
-     * The lock store consuming authorization codes kept in the protocol cache only: a DSN or a client object.
+     * The lock store consuming authorization codes and pushed authorization requests kept in the protocol cache only:
+     * a DSN or a client object.
      */
     public function getProtocolCacheOnlyLockStore(): mixed
     {
@@ -1815,6 +1864,34 @@ class ModuleConfig
     {
         return (new DateTimeHelper())->getMaxSecondsOf($this->getAuthCodeDuration()) +
         self::CACHE_ONLY_TTL_MARGIN_SECONDS;
+    }
+
+
+    /**
+     * The longest TTL, in seconds, of a pushed authorization request's cache entry and claim, for a request pushed
+     * under the configured lifetime: an upper bound of the request URI lifetime, SimpleSAMLphp's
+     * session.state.timeout, within which an authorization started in time may still complete, and the margin. Each
+     * request takes its own from the completion deadline stored with it.
+     *
+     * @throws \Exception
+     */
+    public function getProtocolCacheOnlyPushedAuthorizationRequestTtl(): int
+    {
+        return (new DateTimeHelper())->getMaxSecondsOf($this->getParRequestUriTtl()) +
+        $this->getSessionStateTimeout() +
+        self::CACHE_ONLY_TTL_MARGIN_SECONDS;
+    }
+
+
+    /**
+     * SimpleSAMLphp's session.state.timeout, in seconds: how long a saved authentication state is kept after each
+     * save. A negative value counts as none.
+     *
+     * @throws \Exception
+     */
+    public function getSessionStateTimeout(): int
+    {
+        return max(0, $this->sspConfig()->getOptionalInteger('session.state.timeout', 60 * 60));
     }
 
 

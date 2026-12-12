@@ -38,14 +38,15 @@ Run SSP with OIDC on the same Docker network as the conformance tests so
 containers can communicate. See
 [Docker Compose](4-oidc-docker.md#docker-compose) for details.
 
-To test with authorization codes and access tokens kept in the protocol
-cache only, start SSP with `docker/docker-compose.cache-only.yml` as well
+To test with authorization codes, access tokens and pushed authorization
+requests kept in the protocol cache only, start SSP with `docker/docker-compose.cache-only.yml` as well
 (the same section shows the command), and give every later compose command
 that file too, the HAIP restart's below included. CI runs every plan in
 both modes. Since the plans pass in either mode, CI then checks the OP's
 database with `conformance-tests/check-protocol-storage.sh`: after a
-cache-only run, no authorization code reached the database, and no access
-token either, except those that back a refresh token. It checks once before
+cache-only run, no authorization code or pushed authorization request
+reached the database, and no access token either, except those that back a
+refresh token; after a database run, each of them did. It checks once before
 the HAIP restart, which starts a new database, and once after the HAIP
 plans.
 

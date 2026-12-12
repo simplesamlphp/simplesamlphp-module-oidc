@@ -637,6 +637,8 @@ class AuthenticationService
      * @throws \SimpleSAML\Error\UserAborted when the state holds no redirect to answer the client at, so that
      * SimpleSAMLphp shows the cancel as it would have
      * @throws \SimpleSAML\Error\BadRequest when the pushed request has had its response already
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException when the consumption of a pushed request
+     * kept in the protocol cache only can not be confirmed
      */
     protected function answerCancelledAuthentication(array $state, UserAborted $exception): OidcServerException
     {

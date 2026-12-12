@@ -5,31 +5,37 @@ declare(strict_types=1);
 namespace SimpleSAML\Module\oidc\Utils;
 
 use Closure;
+use LogicException;
 use Redis;
 use RedisArray;
 use RedisCluster;
 use Relay\Cluster;
 use Relay\Relay;
 use RuntimeException;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use Symfony\Component\Lock\Exception\LockConflictedException;
 use Symfony\Component\Lock\Key;
+use Symfony\Component\Lock\PersistingStoreInterface;
 use Throwable;
 
 /**
- * Lets one request, and only one, claim an authorization code kept in the protocol cache only. A claim is a key
- * saved in the lock store, which nothing releases: it expires with the TTL the claim is given, which covers what is
- * left of the code's own lifetime, so another request can not claim a code which could still be redeemed, even one
- * issued under a longer lifetime than the one configured now. A store keeps a claim only as long as it can: a Redis
- * store is built with the TTL cut at CacheFactory::MAX_REDIS_LOCK_TTL_SECONDS, about 24.8 days, and Memcached keeps
- * no expiry past 2038-01-19, so a code redeemable for longer can be claimed again once its claim expires. Whoever
- * records a code's use must not rely on the claim outliving the code. The store is called directly, never through a
- * Lock, which would wait for, refresh or release the key.
+ * Lets one request, and only one, claim an artifact kept in the protocol cache only: an authorization code, or a
+ * pushed authorization request. A claim is a key saved in the lock store, which nothing releases: it expires with the
+ * TTL the claim is given, which covers what is left of the artifact's own lifetime, so another request can not claim
+ * an artifact which could still be used, even one issued under a longer lifetime than the one configured now. A store
+ * keeps a claim only as long as it can: a Redis store is built with the TTL cut at
+ * CacheFactory::MAX_REDIS_LOCK_TTL_SECONDS, about 24.8 days, and Memcached keeps no expiry past 2038-01-19, so an
+ * artifact usable for longer can be claimed again once its claim expires. Whoever records an artifact's use must not
+ * rely on the claim outliving the artifact. The store is called directly, never through a Lock, which would wait for,
+ * refresh or release the key.
  */
 class ConsumptionGate
 {
     final public const string RESOURCE_PREFIX = 'oidc_auth_code_claim_';
+
+    final public const string PUSHED_AUTHORIZATION_REQUEST_RESOURCE_PREFIX = 'oidc_par_claim_';
 
 
     /**
@@ -44,36 +50,86 @@ class ConsumptionGate
     }
 
 
-    public static function resourceFor(string $codeId): string
-    {
-        return self::RESOURCE_PREFIX . hash('sha256', $codeId);
+    public static function resourceFor(
+        string $id,
+        ProtocolArtifactEnum $artifact = ProtocolArtifactEnum::AuthorizationCode,
+    ): string {
+        $prefix = match ($artifact) {
+            ProtocolArtifactEnum::AuthorizationCode => self::RESOURCE_PREFIX,
+            ProtocolArtifactEnum::PushedAuthorizationRequest => self::PUSHED_AUTHORIZATION_REQUEST_RESOURCE_PREFIX,
+            ProtocolArtifactEnum::AccessToken => throw new LogicException('Access tokens are never claimed.'),
+        };
+
+        return $prefix . hash('sha256', $id);
     }
 
 
     /**
-     * Answers true when this request claimed the code, false when another request had claimed it. A Memcached store
-     * reports a backend failure, and a full instance refusing the write, as a claim by another request too: the
+     * Answers true when this request claimed the artifact, false when another request had claimed it. A Memcached
+     * store reports a backend failure, and a full instance refusing the write, as a claim by another request too: the
      * caller treats either as a replay, which fails closed.
      *
-     * @param int $expiresAt The code's own expiry, as a Unix timestamp.
+     * A save which answers a conflict, or fails, is tried once more with the same key, while the key has not expired:
+     * both stores accept a key's own token again (Redis's save script re-adds a token the key holds; the Memcached
+     * store falls back to comparing the stored token), so a success proves this request holds the claim, whether or
+     * not the first save landed, and a claim whose reply was lost is not left held by no request. A second conflict
+     * answers false. After a first conflict, a retry which fails, or a key which expired, answers false as the
+     * conflict did, so that the caller still treats the artifact as claimed by another request (for a code, its
+     * replay cleanup runs); after a first failure, either is a server error. A real race costs the losing request one
+     * more round trip.
+     *
+     * @param int $expiresAt The moment until which the artifact can be used, as a Unix timestamp.
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the claim's outcome is unknown.
      */
-    public function claim(string $codeId, int $expiresAt): bool
-    {
-        $resource = self::resourceFor($codeId);
+    public function claim(
+        string $id,
+        int $expiresAt,
+        ProtocolArtifactEnum $artifact = ProtocolArtifactEnum::AuthorizationCode,
+    ): bool {
+        $resource = self::resourceFor($id, $artifact);
+        $name = self::nameOf($artifact);
 
-        $this->assertClientCanClaim($resource);
+        $this->assertClientCanClaim($resource, $name);
 
         try {
-            // Building the store, or anything it throws, fails like saving the claim.
-            ($this->storeFor)($this->ttlFor($expiresAt))->save(new Key($resource));
-        } catch (LockConflictedException) {
-            return false;
+            /** @var mixed $store */
+            $store = ($this->storeFor)($this->ttlFor($expiresAt));
         } catch (Throwable $exception) {
+            throw $this->storeFailure($name, $exception);
+        }
+
+        if (!$store instanceof PersistingStoreInterface) {
+            throw $this->storeFailure($name, new RuntimeException('The lock store builder built no lock store.'));
+        }
+
+        $key = new Key($resource);
+
+        try {
+            $store->save($key);
+            return true;
+        } catch (Throwable $exception) {
+            // A conflict, or a failure which leaves the outcome unknown: tried once more below.
+            $isConflict = $exception instanceof LockConflictedException;
+        }
+
+        if ($key->isExpired()) {
+            if ($isConflict) {
+                return false;
+            }
+
             throw OidcServerException::serverError(
-                'Could not claim the authorization code: the lock store failed.',
-                $this->withheldCause($exception),
+                sprintf('Could not claim the %s: the lock store did not answer within the claim\'s lifetime.', $name),
             );
+        }
+
+        try {
+            $store->save($key);
+        } catch (Throwable $exception) {
+            if ($isConflict || $exception instanceof LockConflictedException) {
+                return false;
+            }
+
+            throw $this->storeFailure($name, $exception);
         }
 
         return true;
@@ -81,12 +137,34 @@ class ConsumptionGate
 
 
     /**
-     * Seconds a claim of a code expiring at the given moment is kept: until the code expires, and the cache-only
-     * margin past it. A code which has expired already gets the margin only.
+     * Seconds a claim of an artifact usable until the given moment is kept: until then, and the cache-only margin
+     * past it. An artifact past that moment already gets the margin only.
      */
     public function ttlFor(int $expiresAt): int
     {
         return max($expiresAt - time(), 0) + ModuleConfig::CACHE_ONLY_TTL_MARGIN_SECONDS;
+    }
+
+
+    /**
+     * The artifact's name, for messages.
+     */
+    protected static function nameOf(ProtocolArtifactEnum $artifact): string
+    {
+        return match ($artifact) {
+            ProtocolArtifactEnum::AuthorizationCode => 'authorization code',
+            ProtocolArtifactEnum::PushedAuthorizationRequest => 'pushed authorization request',
+            ProtocolArtifactEnum::AccessToken => 'access token',
+        };
+    }
+
+
+    protected function storeFailure(string $name, Throwable $exception): OidcServerException
+    {
+        return OidcServerException::serverError(
+            sprintf('Could not claim the %s: the lock store failed.', $name),
+            $this->withheldCause($exception),
+        );
     }
 
 
@@ -120,7 +198,7 @@ class ConsumptionGate
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    protected function assertClientCanClaim(string $resource): void
+    protected function assertClientCanClaim(string $resource, string $name): void
     {
         $client = $this->client;
 
@@ -129,7 +207,7 @@ class ConsumptionGate
         }
 
         if ($client instanceof RedisArray) {
-            $this->assertRedisArrayCanClaim($client, $resource);
+            $this->assertRedisArrayCanClaim($client, $resource, $name);
             return;
         }
 
@@ -138,15 +216,15 @@ class ConsumptionGate
                 /** @var mixed $mode */
                 $mode = $client->getMode();
             } catch (Throwable $exception) {
-                throw $this->clientFailure($exception);
+                throw $this->clientFailure($name, $exception);
             }
 
-            $this->assertAtomicMode($mode, Redis::MULTI | Redis::PIPELINE);
+            $this->assertAtomicMode($mode, Redis::MULTI | Redis::PIPELINE, $name);
             return;
         }
 
         if ($this->isRelayClient($client)) {
-            $this->assertRelayClientCanClaim($client);
+            $this->assertRelayClientCanClaim($client, $name);
         }
     }
 
@@ -154,7 +232,7 @@ class ConsumptionGate
     /**
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    protected function assertRedisArrayCanClaim(RedisArray $client, string $resource): void
+    protected function assertRedisArrayCanClaim(RedisArray $client, string $resource, string $name): void
     {
         // Each shard as whether it is a phpredis client, and its mode if it is one.
         $shards = [];
@@ -174,23 +252,23 @@ class ConsumptionGate
                 }
             }
         } catch (Throwable $exception) {
-            throw $this->clientFailure($exception);
+            throw $this->clientFailure($name, $exception);
         }
 
         if (!is_array($hosts) || !in_array($target, $hosts, true)) {
             throw OidcServerException::serverError(
-                'Could not claim the authorization code: the lock store has no shard for it.',
+                sprintf('Could not claim the %s: the lock store has no shard for it.', $name),
             );
         }
 
         foreach ($shards as [$isRedis, $mode]) {
             if (!$isRedis) {
                 throw OidcServerException::serverError(
-                    'Could not claim the authorization code: a lock store shard can not be reached.',
+                    sprintf('Could not claim the %s: a lock store shard can not be reached.', $name),
                 );
             }
 
-            $this->assertAtomicMode($mode, Redis::MULTI | Redis::PIPELINE);
+            $this->assertAtomicMode($mode, Redis::MULTI | Redis::PIPELINE, $name);
         }
     }
 
@@ -201,7 +279,7 @@ class ConsumptionGate
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    protected function assertRelayClientCanClaim(object $client): void
+    protected function assertRelayClientCanClaim(object $client, string $name): void
     {
         $throwOnError = $this->relayConstant('OPT_THROW_ON_ERROR');
         $phpredisCompatibility = $this->relayConstant('OPT_PHPREDIS_COMPATIBILITY');
@@ -225,32 +303,35 @@ class ConsumptionGate
                 $mode = $client->getMode();
             }
         } catch (Throwable $exception) {
-            throw $this->clientFailure($exception);
+            throw $this->clientFailure($name, $exception);
         }
 
         if ($throwsOnError) {
             throw OidcServerException::serverError(
-                'Could not claim the authorization code: the Relay lock store client throws on errors.',
+                sprintf('Could not claim the %s: the Relay lock store client throws on errors.', $name),
             );
         }
 
         if ($lacksPhpredisCompatibility) {
             throw OidcServerException::serverError(
-                'Could not claim the authorization code: the Relay lock store client has phpredis ' .
-                'compatibility off, so it throws on errors.',
+                sprintf(
+                    'Could not claim the %s: the Relay lock store client has phpredis compatibility off, so it ' .
+                    'throws on errors.',
+                    $name,
+                ),
             );
         }
 
         if ($nonAtomicModes !== null) {
-            $this->assertAtomicMode($mode, $nonAtomicModes);
+            $this->assertAtomicMode($mode, $nonAtomicModes, $name);
         }
     }
 
 
-    protected function clientFailure(Throwable $exception): OidcServerException
+    protected function clientFailure(string $name, Throwable $exception): OidcServerException
     {
         return OidcServerException::serverError(
-            'Could not claim the authorization code: the lock store client failed.',
+            sprintf('Could not claim the %s: the lock store client failed.', $name),
             $this->withheldCause($exception),
         );
     }
@@ -290,11 +371,11 @@ class ConsumptionGate
     /**
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    protected function assertAtomicMode(mixed $mode, int $nonAtomicModes): void
+    protected function assertAtomicMode(mixed $mode, int $nonAtomicModes, string $name): void
     {
         if (!is_int($mode) || ($mode & $nonAtomicModes) !== 0) {
             throw OidcServerException::serverError(
-                'Could not claim the authorization code: the lock store client is in a transaction or a pipeline.',
+                sprintf('Could not claim the %s: the lock store client is in a transaction or a pipeline.', $name),
             );
         }
     }

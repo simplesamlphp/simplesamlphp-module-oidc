@@ -7,6 +7,7 @@ namespace SimpleSAML\Module\oidc\Controllers;
 use DateInterval;
 use League\OAuth2\Server\Entities\ScopeEntityInterface;
 use League\OAuth2\Server\Exception\OAuthServerException;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Bridges\PsrHttpBridge;
@@ -57,6 +58,11 @@ class PushedAuthorizationController
      * pushed request again when the user comes back from logging in.
      */
     public const string VCI_HAIP_REQUEST_URI_MAX_TTL = 'PT5M';
+
+    /**
+     * Request URIs tried for one pushed request: the first, and those the database fallback asks for.
+     */
+    protected const int MAX_REQUEST_URI_ATTEMPTS = 3;
 
 
     public function __construct(
@@ -217,13 +223,28 @@ class PushedAuthorizationController
         $parameters = $this->resolveParametersToPersist($resultBag, $bodyParams, $client->getIdentifier());
         $parameters = $this->withProvenDpopKey($parameters, $resultBag, $verifiedDpopProof);
 
-        $parEntity = $this->pushedAuthorizationRequestEntityFactory->fromData(
-            $client->getIdentifier(),
-            $parameters,
-            maxTtl: $isVciHaipIssuanceRequest ? new DateInterval(self::VCI_HAIP_REQUEST_URI_MAX_TTL) : null,
-        );
+        // A request the protocol cache did not keep, while requests are kept there only, is refused for a new request
+        // URI, which the database then stores (PushedAuthorizationRequestRepository::persist()).
+        $attemptsLeft = self::MAX_REQUEST_URI_ATTEMPTS;
+        while (true) {
+            $parEntity = $this->pushedAuthorizationRequestEntityFactory->fromData(
+                $client->getIdentifier(),
+                $parameters,
+                maxTtl: $isVciHaipIssuanceRequest ? new DateInterval(self::VCI_HAIP_REQUEST_URI_MAX_TTL) : null,
+            );
 
-        $this->pushedAuthorizationRequestRepository->persist($parEntity);
+            try {
+                $this->pushedAuthorizationRequestRepository->persist($parEntity, $client);
+                break;
+            } catch (UniqueTokenIdentifierConstraintViolationException $exception) {
+                if (--$attemptsLeft === 0) {
+                    throw OidcServerException::serverError(
+                        'The pushed authorization request could not be stored.',
+                        $exception,
+                    );
+                }
+            }
+        }
 
         $responseBody = json_encode(
             [

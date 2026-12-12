@@ -351,8 +351,9 @@ if (getenv('OIDC_CONFORMANCE_VCI_HAIP') === '1') {
         StatusListKeyProfileEnum::X509->value;
 }
 
-// Set by docker/docker-compose.cache-only.yml: authorization codes and access tokens, of every flow, kept in the
-// protocol cache only, on this Memcached server ("host:port"), which is the lock store too. The HAIP configuration
+// Set by docker/docker-compose.cache-only.yml: authorization codes and access tokens, of every flow, and pushed
+// authorization requests, kept in the protocol cache only, on this Memcached server ("host:port"), which is the lock
+// store too. The HAIP configuration
 // above gets a namespace of its own: the container is created anew for it, with a new database, while the Memcached
 // container keeps what the plans before it cached.
 $cacheOnlyMemcached = getenv('OIDC_CONFORMANCE_MEMCACHED');
@@ -365,6 +366,7 @@ if (is_string($cacheOnlyMemcached) && $cacheOnlyMemcached !== '') {
     $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS] = [
         ProtocolArtifactEnum::AuthorizationCode,
         ProtocolArtifactEnum::AccessToken,
+        ProtocolArtifactEnum::PushedAuthorizationRequest,
     ];
     $config[ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE] = "memcached://$cacheOnlyMemcached";
 }

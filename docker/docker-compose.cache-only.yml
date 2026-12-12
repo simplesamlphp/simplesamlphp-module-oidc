@@ -1,5 +1,5 @@
-# Used on top of docker-compose.yml: the OP keeps authorization codes and access tokens in the protocol cache only,
-# on a Memcached server which is its lock store too (docker/ssp/module_oidc.php reads OIDC_CONFORMANCE_MEMCACHED).
+# Used on top of docker-compose.yml: the OP keeps authorization codes, access tokens and pushed authorization requests
+# in the protocol cache only, on a Memcached server which is its lock store too (docker/ssp/module_oidc.php reads OIDC_CONFORMANCE_MEMCACHED).
 #   docker compose -f docker/docker-compose.yml -f docker/docker-compose.cache-only.yml --project-directory . up
 services:
   oidc-memcached:

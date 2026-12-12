@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Utils;
 
+use LogicException;
 use Memcached;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -14,6 +15,7 @@ use RedisArray;
 use RedisCluster;
 use RedisException;
 use RuntimeException;
+use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Utils\ConsumptionGate;
 use stdClass;
@@ -582,5 +584,205 @@ class ConsumptionGateTest extends TestCase
         $gate = $this->gateWithRelayClient(new InMemoryStore(), $this->relayClient([105 => false, 104 => true], 1));
 
         $this->assertTrue($gate->claim('code-1', $this->expiresAt()));
+    }
+
+
+    /**
+     * A store over an in-memory one whose first saves fail as given, after keeping the key or not.
+     *
+     * @param list<array{0: \Throwable, 1: bool}> $failures Each first save's failure, and whether the key was kept.
+     * @param list<\Symfony\Component\Lock\Key> $keys The keys saved, in order.
+     */
+    protected function storeFailingFirst(array $failures, InMemoryStore $inner, array &$keys): PersistingStoreInterface
+    {
+        $store = $this->createStub(PersistingStoreInterface::class);
+        $store->method('save')->willReturnCallback(
+            function (Key $key) use (&$failures, $inner, &$keys): void {
+                $keys[] = $key;
+                $failure = array_shift($failures);
+
+                if ($failure === null) {
+                    $inner->save($key);
+                    return;
+                }
+
+                if ($failure[1]) {
+                    $inner->save($key);
+                }
+
+                throw $failure[0];
+            },
+        );
+
+        return $store;
+    }
+
+
+    public static function lostReplyProvider(): array
+    {
+        return [
+            'a conflict' => [new LockConflictedException()],
+            'a storage failure' => [new LockStorageException('reply lost')],
+        ];
+    }
+
+
+    #[DataProvider('lostReplyProvider')]
+    public function testASaveWhichLandedIsConfirmedByTheRetryWithTheSameKey(Throwable $failure): void
+    {
+        $keys = [];
+        $inner = new InMemoryStore();
+        $store = $this->storeFailingFirst([[$failure, true]], $inner, $keys);
+
+        $this->assertTrue($this->gate($store)->claim('code-1', $this->expiresAt()));
+        $this->assertCount(2, $keys);
+        $this->assertSame($keys[0], $keys[1]);
+        $this->assertFalse($this->gate($inner)->claim('code-1', $this->expiresAt()));
+    }
+
+
+    #[DataProvider('lostReplyProvider')]
+    public function testASaveWhichDidNotLandIsMadeByTheRetry(Throwable $failure): void
+    {
+        $keys = [];
+        $inner = new InMemoryStore();
+        $store = $this->storeFailingFirst([[$failure, false]], $inner, $keys);
+
+        $this->assertTrue($this->gate($store)->claim('code-1', $this->expiresAt()));
+        $this->assertCount(2, $keys);
+        $this->assertFalse($this->gate($inner)->claim('code-1', $this->expiresAt()));
+    }
+
+
+    #[DataProvider('lostReplyProvider')]
+    public function testAConflictOnTheRetryIsAClaimByAnotherRequest(Throwable $failure): void
+    {
+        $keys = [];
+        $store = $this->storeFailingFirst(
+            [[$failure, false], [new LockConflictedException(), false]],
+            new InMemoryStore(),
+            $keys,
+        );
+
+        $this->assertFalse($this->gate($store)->claim('code-1', $this->expiresAt()));
+        $this->assertCount(2, $keys);
+    }
+
+
+    public function testAClaimHeldByAnotherRequestIsTriedOnceMore(): void
+    {
+        $inner = new InMemoryStore();
+        $this->assertTrue($this->gate($inner)->claim('code-1', $this->expiresAt()));
+
+        $keys = [];
+        $store = $this->storeFailingFirst([], $inner, $keys);
+
+        $this->assertFalse($this->gate($store)->claim('code-1', $this->expiresAt()));
+        $this->assertCount(2, $keys);
+    }
+
+
+    public function testAFailureOnTheRetryOfAFailureIsAServerError(): void
+    {
+        $keys = [];
+        $store = $this->storeFailingFirst(
+            [[new LockStorageException('down'), false], [new LockStorageException('down'), false]],
+            new InMemoryStore(),
+            $keys,
+        );
+
+        $this->expectException(OidcServerException::class);
+        $this->expectExceptionMessage('the lock store failed');
+
+        $this->gate($store)->claim('code-1', $this->expiresAt());
+    }
+
+
+    /**
+     * A conflict stays the answer unless the retry proves this request holds the claim: the caller then still treats
+     * the artifact as claimed by another request, and runs the replay cleanup of a code.
+     */
+    public function testAFailureOnTheRetryOfAConflictAnswersTheConflict(): void
+    {
+        $keys = [];
+        $store = $this->storeFailingFirst(
+            [[new LockConflictedException(), false], [new LockStorageException('down'), false]],
+            new InMemoryStore(),
+            $keys,
+        );
+
+        $this->assertFalse($this->gate($store)->claim('code-1', $this->expiresAt()));
+        $this->assertCount(2, $keys);
+    }
+
+
+    public function testAConflictWhoseKeyExpiredAnswersTheConflict(): void
+    {
+        $store = $this->createMock(PersistingStoreInterface::class);
+        $store->expects($this->once())->method('save')->willReturnCallback(
+            function (Key $key): void {
+                $key->reduceLifetime(0);
+                throw new LockConflictedException();
+            },
+        );
+
+        $this->assertFalse($this->gate($store)->claim('code-1', $this->expiresAt()));
+    }
+
+
+    public function testAKeyWhichExpiredIsNotTriedAgain(): void
+    {
+        $store = $this->createMock(PersistingStoreInterface::class);
+        $store->expects($this->once())->method('save')->willReturnCallback(
+            function (Key $key): void {
+                $key->reduceLifetime(0);
+                throw new LockStorageException('reply after the deadline');
+            },
+        );
+
+        $this->expectException(OidcServerException::class);
+        $this->expectExceptionMessage('did not answer within the claim\'s lifetime');
+
+        $this->gate($store)->claim('code-1', $this->expiresAt());
+    }
+
+
+    public function testPushedAuthorizationRequestsHaveAResourcePrefixOfTheirOwn(): void
+    {
+        $this->assertSame(
+            'oidc_par_claim_' . hash('sha256', 'urn:x'),
+            ConsumptionGate::resourceFor('urn:x', ProtocolArtifactEnum::PushedAuthorizationRequest),
+        );
+        $this->assertSame(
+            ConsumptionGate::resourceFor('urn:x'),
+            ConsumptionGate::resourceFor('urn:x', ProtocolArtifactEnum::AuthorizationCode),
+        );
+
+        $gate = $this->gate(new InMemoryStore());
+        $this->assertTrue($gate->claim('urn:x', $this->expiresAt()));
+        $this->assertTrue($gate->claim('urn:x', $this->expiresAt(), ProtocolArtifactEnum::PushedAuthorizationRequest));
+        $this->assertFalse(
+            $gate->claim('urn:x', $this->expiresAt(), ProtocolArtifactEnum::PushedAuthorizationRequest),
+        );
+    }
+
+
+    public function testAccessTokensAreNeverClaimed(): void
+    {
+        $this->expectException(LogicException::class);
+
+        ConsumptionGate::resourceFor('token-1', ProtocolArtifactEnum::AccessToken);
+    }
+
+
+    public function testAFailureNamesTheArtifact(): void
+    {
+        $store = $this->createStub(PersistingStoreInterface::class);
+        $store->method('save')->willThrowException(new LockStorageException('down'));
+
+        $this->expectException(OidcServerException::class);
+        $this->expectExceptionMessage('Could not claim the pushed authorization request: the lock store failed.');
+
+        $this->gate($store)->claim('urn:x', $this->expiresAt(), ProtocolArtifactEnum::PushedAuthorizationRequest);
     }
 }

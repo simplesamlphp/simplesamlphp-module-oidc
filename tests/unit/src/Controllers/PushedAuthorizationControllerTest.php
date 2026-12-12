@@ -8,6 +8,7 @@ use DateInterval;
 use DateTimeImmutable;
 use DateTimeZone;
 use League\OAuth2\Server\Exception\OAuthServerException;
+use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -296,6 +297,84 @@ class PushedAuthorizationControllerTest extends TestCase
 
         $response = $this->sut()->__invoke($this->serverRequestMock);
         $this->assertSame($this->responseMock, $response);
+    }
+
+
+    protected function prepareValidPush(): void
+    {
+        $this->serverRequestMock->method('getMethod')->willReturn('POST');
+        $this->prepareAuthenticatedClient();
+        $this->serverRequestMock->method('getParsedBody')->willReturn([
+            'client_id' => 'client123',
+            'redirect_uri' => 'https://localhost/callback',
+            'response_type' => 'code',
+            'scope' => 'openid',
+        ]);
+    }
+
+
+    /**
+     * While requests are kept in the protocol cache only, the repository refuses a request the cache did not keep,
+     * and the database stores it under a new request URI: the one in the response.
+     */
+    public function testPushesTheRequestAgainUnderANewRequestUriWhenTheCacheDidNotKeepIt(): void
+    {
+        $this->prepareValidPush();
+
+        $refused = $this->createStub(PushedAuthorizationRequestEntity::class);
+        $refused->method('getRequestUri')
+            ->willReturn(PushedAuthorizationRequestEntityFactory::REQUEST_URI_PREFIX . 'refused');
+        $this->pushedAuthorizationRequestEntityFactoryMock->expects($this->exactly(2))->method('fromData')
+            ->willReturnOnConsecutiveCalls($refused, $this->parEntityMock);
+
+        $persisted = [];
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->exactly(2))->method('persist')
+            ->willReturnCallback(
+                function (
+                    PushedAuthorizationRequestEntity $entity,
+                    ?ClientEntityInterface $client,
+                ) use (
+                    &$persisted,
+                    $refused,
+                ): void {
+                    $persisted[] = [$entity, $client];
+
+                    if ($entity === $refused) {
+                        throw UniqueTokenIdentifierConstraintViolationException::create();
+                    }
+                },
+            );
+
+        $this->responseMock->method('withStatus')->willReturn($this->responseMock);
+        $this->streamMock->expects($this->once())->method('write')->with($this->callback(
+            static fn(string $body): bool => str_contains($body, 'abc123') && !str_contains($body, 'refused'),
+        ));
+
+        $this->sut()->__invoke($this->serverRequestMock);
+
+        $this->assertSame([[$refused, $this->clientMock], [$this->parEntityMock, $this->clientMock]], $persisted);
+    }
+
+
+    public function testGivesUpAfterThreeRequestUrisWereRefused(): void
+    {
+        $this->prepareValidPush();
+
+        $this->pushedAuthorizationRequestEntityFactoryMock->expects($this->exactly(3))->method('fromData')
+            ->willReturn($this->parEntityMock);
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->exactly(3))->method('persist')
+            ->willThrowException(UniqueTokenIdentifierConstraintViolationException::create());
+
+        try {
+            $this->sut()->__invoke($this->serverRequestMock);
+            $this->fail('A request which could not be stored was answered.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+            $this->assertInstanceOf(
+                UniqueTokenIdentifierConstraintViolationException::class,
+                $exception->getPrevious(),
+            );
+        }
     }
 
 

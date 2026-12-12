@@ -1074,8 +1074,9 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
                         ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE,
                         $isUsed ?
                         Translate::noop(
-                            'Lets only one request consume each authorization code kept in the protocol cache ' .
-                            'only. Shown by its DSN scheme or its client class, since a DSN can carry credentials.',
+                            'Lets only one request consume each authorization code, or pushed authorization ' .
+                            'request, kept in the protocol cache only. Shown by its DSN scheme or its client ' .
+                            'class, since a DSN can carry credentials.',
                         ) :
                         Translate::noop(
                             'Not used, since no protocol artifact is kept in the cache only. A lock store is ' .
@@ -1096,9 +1097,10 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
                     $this->moduleConfig->getProtocolCacheOnlyArtifacts() === [] ?
                     Translate::noop('Not used, since no protocol artifact is kept in the cache only.') :
                     Translate::noop(
-                        'Whether a new authorization code kept in the cache only, or an access token issued for ' .
-                        'no code, is stored in the database instead, under a new identifier, when the protocol ' .
-                        'cache does not confirm its write, so that logins go on while the cache is down.',
+                        'Whether a new authorization code or pushed authorization request kept in the cache ' .
+                        'only, or an access token issued for no code, is stored in the database instead, under a ' .
+                        'new identifier, when the protocol cache does not confirm its write, so that logins go on ' .
+                        'while the cache is down.',
                     ),
                 ),
             ),

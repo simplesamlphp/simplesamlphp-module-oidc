@@ -13,4 +13,5 @@ enum ProtocolArtifactEnum: string
 {
     case AuthorizationCode = 'authorization_code';
     case AccessToken = 'access_token';
+    case PushedAuthorizationRequest = 'pushed_authorization_request';
 }

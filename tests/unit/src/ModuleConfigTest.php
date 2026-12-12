@@ -28,6 +28,7 @@ use SimpleSAML\Module\oidc\Codebooks\StatusListKeyProfileEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciCredentialBindingPolicyEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciIssuerIdentifierModeEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum;
+use SimpleSAML\Module\oidc\Helpers\DateTime as DateTimeHelper;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
@@ -7665,6 +7666,149 @@ class ModuleConfigTest extends TestCase
         $this->sut()->validateProtocolCacheOnlyLockTtl($lockStore, $lockTtl);
 
         $this->addToAssertionCount(1);
+    }
+
+
+    /**
+     * An SSP configuration whose session.state.timeout is the one given.
+     */
+    protected function sspConfigWithStateTimeout(int $stateTimeout): Configuration
+    {
+        $sspConfig = $this->createStub(Configuration::class);
+        $sspConfig->method('getOptionalInteger')->willReturnCallback(
+            static fn(string $name, ?int $default): ?int =>
+                $name === 'session.state.timeout' ? $stateTimeout : $default,
+        );
+
+        return $sspConfig;
+    }
+
+
+    public function testPushedAuthorizationRequestTtlIsTheRequestUriLifetimeTheStateTimeoutAndTheMargin(): void
+    {
+        $sut = $this->sut(
+            overrides: [ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'PT5M'],
+            sspConfig: $this->sspConfigWithStateTimeout(1800),
+        );
+
+        $this->assertSame(1800, $sut->getSessionStateTimeout());
+        $this->assertSame(300 + 1800 + 60, $sut->getProtocolCacheOnlyPushedAuthorizationRequestTtl());
+    }
+
+
+    public function testANegativeStateTimeoutCountsAsNone(): void
+    {
+        $sut = $this->sut(
+            overrides: [ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'PT5M'],
+            sspConfig: $this->sspConfigWithStateTimeout(-5),
+        );
+
+        $this->assertSame(0, $sut->getSessionStateTimeout());
+        $this->assertSame(300 + 60, $sut->getProtocolCacheOnlyPushedAuthorizationRequestTtl());
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testCanKeepPushedAuthorizationRequestsInTheCacheOnlyOnTheirOwn(): void
+    {
+        $sut = $this->sut(
+            overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                ],
+                // Not read, with no code kept in the cache only.
+                ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'P15Y',
+            ]),
+            sspConfig: $this->sspConfigWithStateTimeout(3600),
+        );
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::PushedAuthorizationRequest));
+        $this->assertFalse($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AuthorizationCode));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testRefusesAPushedAuthorizationRequestHorizonPast2038OnAMemcachedLockStore(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'the request URI lifetime (par_request_uri_ttl) with SimpleSAMLphp\'s session.state.timeout makes the ' .
+            'lock TTL',
+        );
+
+        $this->sut(
+            overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                ],
+                ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'P15Y',
+            ]),
+            sspConfig: $this->sspConfigWithStateTimeout(3600),
+        );
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    #[RequiresPhpExtension('redis')]
+    public function testRefusesAPushedAuthorizationRequestHorizonPast2038OnAMemcachedProtocolCache(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('makes a protocol cache entry\'s TTL');
+
+        $this->sut(
+            overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                ],
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+                ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'P15Y',
+            ]),
+            sspConfig: $this->sspConfigWithStateTimeout(3600),
+        );
+    }
+
+
+    /**
+     * Neither store is Memcached, so the request URI lifetime is not read while the configuration is checked.
+     */
+    #[RequiresPhpExtension('redis')]
+    public function testLeavesThePushedAuthorizationRequestHorizonUncheckedOnRedis(): void
+    {
+        $sut = $this->sut(
+            overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                ],
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisAdapter::class,
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+                ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'not-an-interval',
+            ]),
+            sspConfig: $this->sspConfigWithStateTimeout(3600),
+        );
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::PushedAuthorizationRequest));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsAPushedAuthorizationRequestHorizonOfOver30DaysBefore2038OnMemcached(): void
+    {
+        $sut = $this->sut(
+            overrides: $this->cacheOnlyOverrides([
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::AuthorizationCode,
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                ],
+                ModuleConfig::OPTION_PAR_REQUEST_URI_TTL => 'P40D',
+            ]),
+            sspConfig: $this->sspConfigWithStateTimeout(3600),
+        );
+
+        // A lifetime in days takes the daylight-saving margin.
+        $this->assertSame(
+            40 * 86400 + DateTimeHelper::DAYLIGHT_SAVING_MARGIN_SECONDS + 3600 + 60,
+            $sut->getProtocolCacheOnlyPushedAuthorizationRequestTtl(),
+        );
     }
 
 
