@@ -6,9 +6,9 @@ namespace SimpleSAML\Module\oidc\Server\RequestRules\Rules;
 
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Entities\IssuerStateEntity;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
-use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Server\RequestRules\Interfaces\ResultBagInterface;
 use SimpleSAML\Module\oidc\Server\RequestRules\Result;
@@ -45,7 +45,6 @@ class OfferedCredentialsRule extends AbstractRule
     public function __construct(
         RequestParamsResolver $requestParamsResolver,
         Helpers $helpers,
-        protected readonly IssuerStateRepository $issuerStateRepository,
         protected readonly ModuleConfig $moduleConfig,
     ) {
         parent::__construct($requestParamsResolver, $helpers);
@@ -72,14 +71,15 @@ class OfferedCredentialsRule extends AbstractRule
             $this->refuseARequestWhichNamesNoCredential($currentResultBag, $loggerService, $responseMode);
         }
 
-        $issuerStateValue = $currentResultBag->get(IssuerStateRule::class)?->getValue();
+        // The state IssuerStateRule found redeemable, as it read it: not read again, so that the configurations
+        // checked here are those of the state the code is issued for.
+        $offeredState = $currentResultBag->get(IssuerStateRule::class)?->getValue();
 
-        if (!is_string($issuerStateValue)) {
+        if (!$offeredState instanceof IssuerStateEntity) {
             return new Result($this->getKey(), null);
         }
 
-        // IssuerStateRule has just found it redeemable. One gone since offers nothing.
-        $offered = $this->issuerStateRepository->find($issuerStateValue)?->getCredentialConfigurationIds() ?? [];
+        $offered = $offeredState->getCredentialConfigurationIds();
 
         $redirectUri = $currentResultBag->getOrFail(ClientRedirectUriRule::class)->getValue();
         $state = $currentResultBag->getOrFail(StateRule::class)->getValue();

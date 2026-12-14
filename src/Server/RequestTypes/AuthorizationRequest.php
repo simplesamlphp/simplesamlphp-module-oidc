@@ -92,6 +92,12 @@ class AuthorizationRequest extends OAuth2AuthorizationRequest
     protected ?string $issuerState = null;
 
     /**
+     * The Credential Offer the issuer state was made for, as IssuerStateRule found it, which the authorization code
+     * carries.
+     */
+    protected ?string $offerId = null;
+
+    /**
      * The Pushed Authorization Request URI (urn form) the request was made with, if any. It travels with the
      * request through the login and the authproc round trips, so that the PAR can be consumed when the
      * authorization response is issued rather than when the request is first validated.
@@ -374,6 +380,18 @@ class AuthorizationRequest extends OAuth2AuthorizationRequest
     public function setIssuerState(?string $issuerState): void
     {
         $this->issuerState = $issuerState;
+    }
+
+
+    public function getOfferId(): ?string
+    {
+        return $this->offerId;
+    }
+
+
+    public function setOfferId(?string $offerId): void
+    {
+        $this->offerId = $offerId;
     }
 
 

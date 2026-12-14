@@ -33,9 +33,11 @@ class AuthCodeEntity implements AuthCodeEntityInterface, MementoInterface
      * (CredentialOfferUriFactory::buildPreAuthorized()), which the credentials it buys are issued from; null for
      * any other code, and for a pre-authorized one stored before codes carried them. An empty array is an offer
      * made with no attributes, not the absence of one.
-     * @param string|null $offerId The Credential Offer a pre-authorized code was made for
-     * (CredentialOfferUriFactory::buildPreAuthorized()), copied to the access token the code buys; null for any other
-     * code, and for a pre-authorized one stored before codes named their offer.
+     * @param string|null $offerId The Credential Offer the code was made for: a pre-authorized code's
+     * (CredentialOfferUriFactory::buildPreAuthorized()), copied to the access token the code buys, or the one whose
+     * issuer state the authorization request of an issuance flow followed (IssuerStateRule), which tells a state found
+     * nowhere apart at the token endpoint while states are kept in the cache only; null for any other code, and for
+     * one stored before codes named their offer.
      */
     public function __construct(
         string $id,

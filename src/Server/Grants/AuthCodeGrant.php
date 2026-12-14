@@ -384,6 +384,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                     boundClientId: $authorizationRequest->getBoundClientId(),
                     boundRedirectUri: $authorizationRequest->getBoundRedirectUri(),
                     dpopJkt: $authorizationRequest->getDpopJkt(),
+                    offerId: $authorizationRequest->getOfferId(),
                 );
                 $this->authCodeRepository->persistNewAuthCode($authCode);
 
@@ -917,12 +918,18 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             $this->allowedTokenHttpMethods,
         )->get(AuthorizationDetailsRule::class)?->getValue();
 
+        // The issuer state of the Credential Offer the code followed, read once, before anything is spent or minted,
+        // for both the configurations the offer offered and the offer the state redeems. A state found nowhere is left
+        // to its spending below.
+        $issuerState = $storedAuthCodeEntity->getIssuerState();
+        $offeredState = $issuerState !== null ? $this->issuerStateRepository->find($issuerState) : null;
+
         [$scopes, $authorizationDetails] = $this->authorizationDetailsForToken(
             is_array($requestedAuthorizationDetails) ? $requestedAuthorizationDetails : null,
             $storedAuthCodeEntity->getAuthorizationDetails(),
             $scopes,
             $storedAuthCodeEntity->getFlowTypeEnum(),
-            $storedAuthCodeEntity->getIssuerState(),
+            $offeredState?->getCredentialConfigurationIds(),
         );
 
         /** @var array $claims */
@@ -935,7 +942,6 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         // credential endpoint, so that the access token serves as many credential requests as its lifetime
         // allows (OpenID4VCI 1.0 section 14.3), and only after every other check of this request, so that one
         // which fails them does not use the offer up.
-        $issuerState = $storedAuthCodeEntity->getIssuerState();
         $spentIssuerState = null;
         $offerId = null;
         if (
@@ -945,8 +951,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             // The offer the state redeems, read before the state is spent, since spending it answers only whether
             // it was spent. A state which names no offer was stored before states did (VCI never shipped one), and
             // nothing it buys could be listed under its offer, so it buys nothing: refused before it is spent. A
-            // state which is not found is left to the spending below to refuse.
-            $offeredState = $this->issuerStateRepository->find($issuerState);
+            // state which this read did not find is not spent, even should it be found by now, since the offer and
+            // the configurations come from this read: the repository answers it by the offer the code names.
             if ($offeredState instanceof IssuerStateEntity && $offeredState->getOfferId() === null) {
                 $this->loggerService->error(
                     'Token request rejected: the issuer state the authorization code carries names no Credential ' .
@@ -957,7 +963,11 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             }
             $offerId = $offeredState?->getOfferId();
 
-            if (!$this->issuerStateRepository->consume($issuerState)) {
+            $isSpent = $offeredState instanceof IssuerStateEntity ?
+            $this->issuerStateRepository->consume($issuerState, $storedAuthCodeEntity->getOfferId() ?? $offerId) :
+            $this->issuerStateRepository->answerAStateNotFound($issuerState, $storedAuthCodeEntity->getOfferId());
+
+            if (!$isSpent) {
                 $this->loggerService->warning(
                     'Token request rejected: the issuer state the authorization code carries was already ' .
                     'redeemed or has expired. Consuming the code and revoking its access and refresh tokens.',
@@ -1234,7 +1244,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
      * though one of its scopes be named as one: a configuration added after the code was issued, say. Nor does a
      * code which followed a Credential Offer grant one the offer did not offer (OfferedCredentialsRule holds the
      * authorization request to the offer): one of its scopes named as such a configuration is dropped from the
-     * token. An offer no longer found restricts nothing here: spending it refuses the request.
+     * token. A state no longer found restricts nothing here: spending it refuses the request.
      *
      * Without them the token keeps what the authorization request asked for. A code whose authorization request
      * used authorization_details gets one for every configuration the token grants (section 6.2), those asked for
@@ -1250,7 +1260,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
      * @param mixed[]|null $storedAuthorizationDetails As the authorization request stored them with the code.
      * @param \League\OAuth2\Server\Entities\ScopeEntityInterface[] $scopes What the code grants, finalized.
      * @param \SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum|null $flowType The flow the code was issued for.
-     * @param string|null $issuerState The issuer state of the Credential Offer the code followed, if any.
+     * @param string[]|null $offeredConfigurationIds The configurations the Credential Offer the code followed
+     * offered, as its issuer state was found; null for a code which followed none, or whose state was not found.
      * @return array{0: \League\OAuth2\Server\Entities\ScopeEntityInterface[], 1: mixed[]|null}
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
@@ -1259,12 +1270,9 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         ?array $storedAuthorizationDetails,
         array $scopes,
         ?FlowTypeEnum $flowType,
-        ?string $issuerState,
+        ?array $offeredConfigurationIds,
     ): array {
         $configurationIds = $this->moduleConfig->getVciCredentialConfigurationIdsSupported();
-        $offeredConfigurationIds = $issuerState !== null ?
-        $this->issuerStateRepository->find($issuerState)?->getCredentialConfigurationIds() :
-        null;
         $grantedConfigurationIds = $flowType?->isVciFlow() === true ?
         array_values(array_filter(
             array_map(fn(ScopeEntityInterface $scope): string => $scope->getIdentifier(), $scopes),
@@ -2184,12 +2192,16 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         $this->loggerService->debug('AuthCodeGrant: FlowType: ', ['flowType' => $flowType]);
         $authorizationRequest->setFlowType($flowType);
 
-        $issuerState = $resultBag->get(IssuerStateRule::class)?->getValue();
+        $offeredState = $resultBag->get(IssuerStateRule::class)?->getValue();
+        $offeredState = $offeredState instanceof IssuerStateEntity ? $offeredState : null;
         $this->loggerService->debug(
             'AuthCodeGrant: Issuer state present: ',
-            ['issuerStatePresent' => $issuerState !== null],
+            ['issuerStatePresent' => $offeredState !== null],
         );
-        $authorizationRequest->setIssuerState($issuerState);
+        $authorizationRequest->setIssuerState($offeredState?->getValue());
+        // The offer of the state found redeemable, which the code carries: a state kept in the cache only and found
+        // nowhere at the token endpoint is told apart by it (IssuerStateRepository::consume()).
+        $authorizationRequest->setOfferId($offeredState?->getOfferId());
 
         $authorizationDetails = $resultBag->get(AuthorizationDetailsRule::class)?->getValue();
         $this->loggerService->debug(

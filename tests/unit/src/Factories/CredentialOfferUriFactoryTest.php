@@ -351,6 +351,30 @@ class CredentialOfferUriFactoryTest extends TestCase
     }
 
 
+    /**
+     * The repository asks for a new value when the protocol cache failed to keep the state and the database fallback
+     * is on: the next attempt is stored in the database, and the retry is no failure to warn about.
+     */
+    public function testRetriesTheIssuerStateWithoutAWarningWhenTheRepositoryAsksForANewValue(): void
+    {
+        $this->issuerStateEntityFactoryMock = $this->createMock(IssuerStateEntityFactory::class);
+        $this->issuerStateEntityFactoryMock->expects($this->exactly(2))->method('buildNew')
+            ->willReturnOnConsecutiveCalls($this->issuerState('state-1'), $this->issuerState('state-2'));
+        $this->issuerStateRepositoryMock->expects($this->exactly(2))->method('persist')
+            ->willReturnCallback(function (IssuerStateEntity $issuerState): void {
+                if ($issuerState->getValue() === 'state-1') {
+                    throw UniqueTokenIdentifierConstraintViolationException::create();
+                }
+            });
+
+        $offer = $this->decodeOffer($this->sut()->buildForAuthorization(['credential-configuration'])->getUri());
+
+        $this->assertSame('state-2', $offer['grants']['authorization_code']['issuer_state']);
+        $this->assertSame([], $this->logged('warning'));
+        $this->assertSame([], $this->logged('error'));
+    }
+
+
     public function testGivesUpOnTheIssuerStateAfterThreeFailedAttempts(): void
     {
         $this->issuerStateEntityFactoryMock = $this->createMock(IssuerStateEntityFactory::class);

@@ -6,6 +6,7 @@ namespace SimpleSAML\Module\oidc\Server\RequestRules\Rules;
 
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
+use SimpleSAML\Module\oidc\Entities\IssuerStateEntity;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\Repositories\CredentialOfferRepository;
 use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
@@ -31,7 +32,10 @@ use Throwable;
  * no offer, and the parameter means nothing to it: it is ignored, as any unknown parameter is (RFC 6749 section
  * 3.1).
  *
- * @extends \SimpleSAML\Module\oidc\Server\RequestRules\Rules\AbstractRule<string|null>
+ * The result is the state found redeemable, read once: OfferedCredentialsRule takes the offered configurations from
+ * it, and the authorization code the offer it was made for (AuthCodeGrant).
+ *
+ * @extends \SimpleSAML\Module\oidc\Server\RequestRules\Rules\AbstractRule<\SimpleSAML\Module\oidc\Entities\IssuerStateEntity|null>
  */
 class IssuerStateRule extends AbstractRule
 {
@@ -76,8 +80,11 @@ class IssuerStateRule extends AbstractRule
 
         $offeredState = $this->issuerStateRepository->findValid($issuerState);
 
-        if ($offeredState !== null && !$this->isOfferWithdrawn($offeredState->getOfferId(), $loggerService)) {
-            return new Result($this->getKey(), $issuerState);
+        if (
+            $offeredState instanceof IssuerStateEntity &&
+            !$this->isOfferWithdrawn($offeredState->getOfferId(), $loggerService)
+        ) {
+            return new Result($this->getKey(), $offeredState);
         }
 
         $client = $currentResultBag->getOrFail(ClientRule::class)->getValue();

@@ -553,9 +553,9 @@ a legitimately large federation.
 serve plain OAuth 2.0 authorization code requests, ones without the `openid`
 scope (default `false`).
 - `ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_DATABASE_FALLBACK` - optional,
-store a new code or pushed authorization request kept in the protocol cache
-only, or an access token issued for no code, in the database instead when the
-cache does not confirm its write (default `true`; see the protocol cache entry
+store a new code, pushed authorization request or issuer state kept in the
+protocol cache only, or an access token issued for no code, in the database
+instead when the cache does not confirm its write (default `true`; see the protocol cache entry
 below).
 - Several new options for OpenID4VCI support.
 

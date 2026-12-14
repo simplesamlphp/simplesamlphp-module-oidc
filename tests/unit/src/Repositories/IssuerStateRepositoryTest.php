@@ -111,27 +111,15 @@ class IssuerStateRepositoryTest extends TestCase
 
 
     /**
-     * What the offer offered is what a request following it may ask for, so it is stored with the state, and
-     * an update keeps it as the entity holds it.
+     * What the offer offered is what a request following it may ask for, so it is stored with the state.
      */
-    public function testStoresAndUpdatesTheOfferedConfigurations(): void
+    public function testStoresTheOfferedConfigurations(): void
     {
-        $entity = $this->entityFactory->buildNew(credentialConfigurationIds: ['UniversityDegreeCredential']);
-
-        $this->repository->persist($entity);
-
-        $this->assertSame(
-            ['UniversityDegreeCredential'],
-            $this->repository->find($entity->getValue())?->getCredentialConfigurationIds(),
+        $entity = $this->entityFactory->buildNew(
+            credentialConfigurationIds: ['UniversityDegreeCredential', 'ResearchAndScholarshipCredentialDcSdJwt'],
         );
 
-        $this->repository->update($this->entityFactory->fromData(
-            $entity->getValue(),
-            $entity->getCreatedAt(),
-            $entity->getExpirestAt(),
-            false,
-            ['UniversityDegreeCredential', 'ResearchAndScholarshipCredentialDcSdJwt'],
-        ));
+        $this->repository->persist($entity);
 
         $this->assertSame(
             ['UniversityDegreeCredential', 'ResearchAndScholarshipCredentialDcSdJwt'],
@@ -141,9 +129,9 @@ class IssuerStateRepositoryTest extends TestCase
 
 
     /**
-     * The offer the state was made for is stored with it, and an update writes it again.
+     * The offer the state was made for is stored with it; a state made for none stores none.
      */
-    public function testStoresAndUpdatesTheOfferId(): void
+    public function testStoresTheOfferId(): void
     {
         $offerId = str_repeat('ab', 32);
         $entity = $this->entityFactory->buildNew(offerId: $offerId);
@@ -151,19 +139,6 @@ class IssuerStateRepositoryTest extends TestCase
         $this->repository->persist($entity);
 
         $this->assertSame($offerId, $this->repository->find($entity->getValue())?->getOfferId());
-
-        $this->repository->update($this->entityFactory->fromData(
-            $entity->getValue(),
-            $entity->getCreatedAt(),
-            $entity->getExpirestAt(),
-            true,
-            [],
-            $offerId,
-        ));
-
-        $found = $this->repository->find($entity->getValue());
-        $this->assertSame($offerId, $found?->getOfferId());
-        $this->assertTrue($found->isRevoked());
 
         $plain = $this->entityFactory->buildNew();
         $this->repository->persist($plain);

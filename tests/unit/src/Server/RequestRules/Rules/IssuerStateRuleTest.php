@@ -69,6 +69,11 @@ class IssuerStateRuleTest extends TestCase
     /** @var array<int,array{level:string,message:string,context:array}> */
     protected array $logRecords = [];
 
+    /**
+     * The state the repository finds redeemable, which the rule's result is to be.
+     */
+    protected ?IssuerStateEntity $foundState = null;
+
 
     protected function setUp(): void
     {
@@ -136,9 +141,10 @@ class IssuerStateRuleTest extends TestCase
 
     protected function offerCanBeRedeemed(bool $canBeRedeemed): void
     {
+        $this->foundState = $canBeRedeemed ? $this->createStub(IssuerStateEntity::class) : null;
         $this->issuerStateRepositoryMock->method('findValid')
             ->with(self::ISSUER_STATE)
-            ->willReturn($canBeRedeemed ? $this->createStub(IssuerStateEntity::class) : null);
+            ->willReturn($this->foundState);
     }
 
 
@@ -146,6 +152,7 @@ class IssuerStateRuleTest extends TestCase
     {
         $state = $this->createStub(IssuerStateEntity::class);
         $state->method('getOfferId')->willReturn($offerId);
+        $this->foundState = $state;
         $this->issuerStateRepositoryMock->method('findValid')
             ->with(self::ISSUER_STATE)
             ->willReturn($state);
@@ -202,7 +209,7 @@ class IssuerStateRuleTest extends TestCase
 
         $this->assertInstanceOf(Result::class, $result);
         $this->assertSame(IssuerStateRule::class, $result->getKey());
-        $this->assertSame(self::ISSUER_STATE, $result->getValue());
+        $this->assertSame($this->foundState, $result->getValue());
     }
 
 
@@ -216,7 +223,7 @@ class IssuerStateRuleTest extends TestCase
 
         $result = $this->sut()->checkRule($this->requestMock, $this->resultBag(), $this->loggerServiceMock);
 
-        $this->assertSame(self::ISSUER_STATE, $result?->getValue());
+        $this->assertSame($this->foundState, $result?->getValue());
     }
 
 
@@ -402,7 +409,7 @@ class IssuerStateRuleTest extends TestCase
 
         $result = $this->sut()->checkRule($this->requestMock, $this->resultBag(), $this->loggerServiceMock);
 
-        $this->assertSame(self::ISSUER_STATE, $result?->getValue());
+        $this->assertSame($this->foundState, $result?->getValue());
     }
 
 
@@ -420,7 +427,7 @@ class IssuerStateRuleTest extends TestCase
 
         $result = $this->sut()->checkRule($this->requestMock, $this->resultBag(), $this->loggerServiceMock);
 
-        $this->assertSame(self::ISSUER_STATE, $result?->getValue());
+        $this->assertSame($this->foundState, $result?->getValue());
     }
 
 
@@ -435,7 +442,7 @@ class IssuerStateRuleTest extends TestCase
 
         $result = $this->sut()->checkRule($this->requestMock, $this->resultBag(), $this->loggerServiceMock);
 
-        $this->assertSame(self::ISSUER_STATE, $result?->getValue());
+        $this->assertSame($this->foundState, $result?->getValue());
     }
 
 

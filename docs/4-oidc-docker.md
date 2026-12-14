@@ -207,9 +207,9 @@ OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml --project-director
 # Use a specific module version
 OIDC_VERSION=dev-master docker compose -f docker/docker-compose.yml --project-directory . up --build
 
-# Keep authorization codes, access tokens and pushed authorization requests
-# in the protocol cache only, on a Memcached container which is also the lock
-# store
+# Keep authorization codes, access tokens, pushed authorization requests and
+# issuer states in the protocol cache only, on a Memcached container which is
+# also the lock store
 OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml \
   -f docker/docker-compose.cache-only.yml --project-directory . up --build
 ```

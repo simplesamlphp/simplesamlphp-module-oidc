@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Server\RequestRules\Rules;
 
+use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -15,7 +16,6 @@ use SimpleSAML\Module\oidc\Entities\IssuerStateEntity;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
-use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Server\RequestRules\Result;
 use SimpleSAML\Module\oidc\Server\RequestRules\ResultBag;
@@ -58,8 +58,6 @@ class OfferedCredentialsRuleTest extends TestCase
     protected const string NOT_OFFERED = 'ResearchAndScholarshipCredentialDcSdJwt';
 
 
-    protected MockObject $issuerStateRepositoryMock;
-
     protected MockObject $moduleConfigMock;
 
     protected MockObject $loggerServiceMock;
@@ -74,13 +72,19 @@ class OfferedCredentialsRuleTest extends TestCase
      */
     protected bool $isVciRequest = true;
 
+    /**
+     * The configurations the offer IssuerStateRule validated offered.
+     *
+     * @var string[]
+     */
+    protected array $offeredConfigurationIds = [];
+
     /** @var array<int,array{level:string,message:string,context:array}> */
     protected array $logRecords = [];
 
 
     protected function setUp(): void
     {
-        $this->issuerStateRepositoryMock = $this->createMock(IssuerStateRepository::class);
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getVciCredentialConfigurationIdsSupported')
             ->willReturn([self::OFFERED, self::NOT_OFFERED]);
@@ -110,7 +114,6 @@ class OfferedCredentialsRuleTest extends TestCase
         return new OfferedCredentialsRule(
             $requestParamsResolver,
             new Helpers(),
-            $this->issuerStateRepositoryMock,
             $this->moduleConfigMock,
         );
     }
@@ -132,7 +135,17 @@ class OfferedCredentialsRuleTest extends TestCase
         $resultBag->add(new Result(ClientRule::class, $this->clientMock));
         $resultBag->add(new Result(ClientRedirectUriRule::class, self::REDIRECT_URI));
         $resultBag->add(new Result(StateRule::class, self::STATE));
-        $resultBag->add(new Result(IssuerStateRule::class, $issuerState));
+        $resultBag->add(new Result(
+            IssuerStateRule::class,
+            $issuerState === null ? null : new IssuerStateEntity(
+                $issuerState,
+                new DateTimeImmutable(),
+                new DateTimeImmutable('+1 hour'),
+                false,
+                $this->offeredConfigurationIds,
+                str_repeat('ab', 32),
+            ),
+        ));
         $resultBag->add(new Result(
             ScopeRule::class,
             array_map(fn(string $scope): ScopeEntity => new ScopeEntity($scope), $scopes),
@@ -150,9 +163,7 @@ class OfferedCredentialsRuleTest extends TestCase
      */
     protected function theOfferOffered(array $credentialConfigurationIds): void
     {
-        $issuerState = $this->createStub(IssuerStateEntity::class);
-        $issuerState->method('getCredentialConfigurationIds')->willReturn($credentialConfigurationIds);
-        $this->issuerStateRepositoryMock->method('find')->with(self::ISSUER_STATE)->willReturn($issuerState);
+        $this->offeredConfigurationIds = $credentialConfigurationIds;
     }
 
 
@@ -185,14 +196,12 @@ class OfferedCredentialsRuleTest extends TestCase
 
     /**
      * A request which follows no offer, or one IssuerStateRule ignored the issuer_state of (not an OpenID4VCI one),
-     * is not this rule's to judge: nothing is looked up, and nothing refused.
+     * is not this rule's to judge: nothing is refused.
      *
      * @throws \Throwable
      */
     public function testAsksNothingOfARequestWhichFollowsNoOffer(): void
     {
-        $this->issuerStateRepositoryMock->expects($this->never())->method('find');
-
         $result = $this->sut()->checkRule(
             $this->requestMock,
             $this->resultBag(issuerState: null, scopes: [self::NOT_OFFERED]),
@@ -359,31 +368,14 @@ class OfferedCredentialsRuleTest extends TestCase
 
 
     /**
-     * An issuer state stored before the offered configurations were recorded offers none, and so does one which
-     * is gone by the time this rule looks for it: nothing can be asked for after either, rather than anything.
+     * An issuer state stored before the offered configurations were recorded offers none: nothing can be asked for
+     * after it, rather than anything.
      *
-     * @return array<string,array{bool}>
-     */
-    public static function offersOfNothingProvider(): array
-    {
-        return [
-            'an issuer state which recorded nothing' => [true],
-            'an issuer state gone since IssuerStateRule found it' => [false],
-        ];
-    }
-
-
-    /**
      * @throws \Throwable
      */
-    #[DataProvider('offersOfNothingProvider')]
-    public function testAnOfferOfNothingAdmitsNoConfiguration(bool $isFound): void
+    public function testAnOfferOfNothingAdmitsNoConfiguration(): void
     {
-        if ($isFound) {
-            $this->theOfferOffered([]);
-        } else {
-            $this->issuerStateRepositoryMock->method('find')->with(self::ISSUER_STATE)->willReturn(null);
-        }
+        $this->theOfferOffered([]);
 
         $this->assertSame(
             'invalid_scope',

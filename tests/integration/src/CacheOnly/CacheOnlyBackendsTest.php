@@ -17,16 +17,20 @@ use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
+use SimpleSAML\Module\oidc\Entities\IssuerStateEntity;
 use SimpleSAML\Module\oidc\Entities\PushedAuthorizationRequestEntity;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Factories\CacheFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\AuthCodeEntityFactory;
+use SimpleSAML\Module\oidc\Factories\Entities\IssuerStateEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\PushedAuthorizationRequestEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ScopeEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Repositories\CredentialOfferRepository;
+use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
 use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Services\LoggerService;
@@ -58,6 +62,7 @@ use Throwable;
 #[CoversClass(CacheFactory::class)]
 #[CoversClass(AuthCodeRepository::class)]
 #[CoversClass(PushedAuthorizationRequestRepository::class)]
+#[CoversClass(IssuerStateRepository::class)]
 class CacheOnlyBackendsTest extends TestCase
 {
     /**
@@ -631,6 +636,84 @@ class CacheOnlyBackendsTest extends TestCase
     }
 
 
+    /**
+     * A state is spent once across requests on separate clients; given back by the request which spent it, it is
+     * published under a new generation, which a later request then spends.
+     */
+    #[DataProvider('backendProvider')]
+    public function testAnIssuerStateIsSpentOnceAndCanBeGivenBackAcrossRequests(
+        string $backend,
+        bool $binaryProtocol,
+    ): void {
+        $namespace = $this->newNamespace();
+        $state = $this->issuerState();
+        $value = $state->getValue();
+        $request = fn(): IssuerStateRepository => $this->issuerStateRepository(
+            $this->protocolCache($backend, $binaryProtocol, $namespace),
+            $this->consumptionGate($this->lockStore($backend, $binaryProtocol)),
+        );
+
+        $request()->persist($state);
+
+        $found = $request()->findValid($value);
+        $this->assertInstanceOf(IssuerStateEntity::class, $found);
+        $this->assertSame($state->getCredentialConfigurationIds(), $found->getCredentialConfigurationIds());
+        $this->assertSame($state->getOfferId(), $found->getOfferId());
+
+        $spender = $request();
+        $this->assertTrue($spender->consume($value, $state->getOfferId()));
+        $this->assertFalse($request()->consume($value, $state->getOfferId()));
+        $this->assertNull($request()->findValid($value));
+
+        // Given back by the request which spent it, then spent again by another one, once.
+        $spender->release($value);
+        $this->assertInstanceOf(IssuerStateEntity::class, $request()->findValid($value));
+        $this->assertTrue($request()->consume($value, $state->getOfferId()));
+        $this->assertFalse($request()->consume($value, $state->getOfferId()));
+
+        // Kept in the cache only.
+        $this->assertFalse(
+            Database::getInstance()->readPrimary(
+                "SELECT 1 FROM {$spender->getTableName()} WHERE value = :value",
+                ['value' => $value],
+            )->fetch(),
+        );
+    }
+
+
+    #[DataProvider('unreachableBackendProvider')]
+    public function testAnIssuerStateTheCacheCanNotKeepIsStoredInTheDatabase(string $backend): void
+    {
+        $this->extensionOrSkip($backend);
+        $repository = $this->issuerStateRepository(
+            $this->protocolCache($backend, true, $this->newNamespace(), self::UNREACHABLE_HOST),
+            isDatabaseFallbackEnabled: true,
+        );
+        $refused = $this->issuerState();
+        $stored = $this->issuerState();
+
+        try {
+            $repository->persist($refused);
+            $this->fail('The issuer state was taken although the cache could not keep it.');
+        } catch (UniqueTokenIdentifierConstraintViolationException) {
+            // Refused, for the credential offer to be made again under a new state.
+        }
+
+        $repository->persist($stored);
+
+        $this->assertSame(
+            [$stored->getValue()],
+            array_column(
+                Database::getInstance()->readPrimary(
+                    "SELECT value FROM {$repository->getTableName()} WHERE value IN (:refused, :stored)",
+                    ['refused' => $refused->getValue(), 'stored' => $stored->getValue()],
+                )->fetchAll(),
+                'value',
+            ),
+        );
+    }
+
+
     protected function clientEntity(): ClientEntity
     {
         $client = $this->createStub(ClientEntity::class);
@@ -673,6 +756,50 @@ class CacheOnlyBackendsTest extends TestCase
         return (new PushedAuthorizationRequestEntityFactory($this->parModuleConfig(), new Helpers()))->fromData(
             self::CLIENT_ID,
             ['client_id' => self::CLIENT_ID, 'response_type' => 'code', 'scope' => 'openid'],
+        );
+    }
+
+
+    protected function issuerState(): IssuerStateEntity
+    {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('getVciIssuerStateDuration')->willReturn(new DateInterval('PT10M'));
+
+        return (new IssuerStateEntityFactory($moduleConfig, new Helpers()))->buildNew(
+            credentialConfigurationIds: ['UniversityDegreeCredential'],
+            offerId: bin2hex(random_bytes(32)),
+        );
+    }
+
+
+    /**
+     * A repository as one request on one node has it, codes and issuer states kept in the cache only.
+     */
+    protected function issuerStateRepository(
+        ProtocolCache $protocolCache,
+        ?ConsumptionGate $consumptionGate = null,
+        bool $isDatabaseFallbackEnabled = false,
+    ): IssuerStateRepository {
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $moduleConfig->method('isProtocolArtifactCacheOnly')->willReturnCallback(
+            fn(ProtocolArtifactEnum $artifact): bool => in_array(
+                $artifact,
+                [ProtocolArtifactEnum::AuthorizationCode, ProtocolArtifactEnum::IssuerState],
+                true,
+            ),
+        );
+        $moduleConfig->method('getVciIssuerStateDuration')->willReturn(new DateInterval('PT10M'));
+        $moduleConfig->method('isProtocolCacheOnlyDatabaseFallbackEnabled')->willReturn($isDatabaseFallbackEnabled);
+        $helpers = new Helpers();
+
+        return new IssuerStateRepository(
+            $moduleConfig,
+            Database::getInstance(),
+            $protocolCache,
+            new IssuerStateEntityFactory($moduleConfig, $helpers),
+            $helpers,
+            $this->createStub(CredentialOfferRepository::class),
+            $consumptionGate,
         );
     }
 

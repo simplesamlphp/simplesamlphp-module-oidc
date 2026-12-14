@@ -276,8 +276,9 @@ jobs:
         # as well: the base image is addressed as ssp-base:<this value> below, while the build script
         # replaces anything a tag may not hold, so a ref with a '/' in it would not be found here.
         ssp-composer-version: ["v2.5.3.1"]
-        # cache-only: authorization codes and access tokens, of every flow, and pushed authorization requests,
-        # kept in the protocol cache only, on Memcached. Every compose command below takes the entry's compose file arguments.
+        # cache-only: authorization codes and access tokens, of every flow, pushed authorization requests and
+        # issuer states, kept in the protocol cache only, on Memcached. Every compose command below takes the
+        # entry's compose file arguments.
         protocol-storage: ["database", "cache-only"]
         include:
           - protocol-storage: database
@@ -402,7 +403,7 @@ jobs:
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-skips.json "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=issuer_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=pre_authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" ./main/conformance-tests/conformance-vci-issuer.json || STATUS=$?
           kill $DRIVER || true
           exit $STATUS
-      - name: Check where codes, access tokens and pushed requests were stored
+      - name: Check where codes, access tokens, pushed requests and issuer states were stored
         working-directory: ./main
         # Before the restart below, which starts a new database: this covers every plan above.
         # See the script for what it counts.
@@ -456,7 +457,7 @@ jobs:
         timeout-minutes: 30
         run: |
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-haip-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-haip-skips.json "oid4vci-1_0-issuer-haip-test-plan[credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=wallet_initiated]" ./main/conformance-tests/conformance-vci-issuer-haip-attestation.json
-      - name: Check where codes, access tokens and pushed requests were stored (HAIP)
+      - name: Check where codes, access tokens, pushed requests and issuer states were stored (HAIP)
         working-directory: ./main
         # The HAIP plans, in the database the restart above started.
         run: ./conformance-tests/check-protocol-storage.sh ${{ matrix.protocol-storage }} ${{ matrix.compose-files }}

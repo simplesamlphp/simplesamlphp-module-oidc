@@ -7482,6 +7482,15 @@ class ModuleConfigTest extends TestCase
             'access tokens without codes' => [[
                 ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::AccessToken],
             ]],
+            'issuer states without codes' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::IssuerState],
+            ]],
+            'issuer states with pushed requests but no codes' => [[
+                ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                    ProtocolArtifactEnum::PushedAuthorizationRequest,
+                    ProtocolArtifactEnum::IssuerState,
+                ],
+            ]],
             'no adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => null]],
             'array adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => ArrayAdapter::class]],
             'null adapter' => [[ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => NullAdapter::class]],
@@ -7808,6 +7817,127 @@ class ModuleConfigTest extends TestCase
         $this->assertSame(
             40 * 86400 + DateTimeHelper::DAYLIGHT_SAVING_MARGIN_SECONDS + 3600 + 60,
             $sut->getProtocolCacheOnlyPushedAuthorizationRequestTtl(),
+        );
+    }
+
+
+    public function testIssuerStateTtlIsTheIssuerStateLifetimeAndTheMargin(): void
+    {
+        $this->assertSame(
+            300 + 60,
+            $this->sut(overrides: [ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'PT5M'])
+                ->getProtocolCacheOnlyIssuerStateTtl(),
+        );
+        // Unset, the lifetime is the authorization code's.
+        $this->assertSame(
+            600 + 60,
+            $this->sut(overrides: [ModuleConfig::OPTION_TOKEN_AUTHORIZATION_CODE_TTL => 'PT10M'])
+                ->getProtocolCacheOnlyIssuerStateTtl(),
+        );
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testCanKeepIssuerStatesInTheCacheOnlyWithCodes(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::IssuerState,
+            ],
+        ]));
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::IssuerState));
+        $this->assertFalse($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::AccessToken));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testRefusesAnIssuerStateHorizonPast2038OnAMemcachedLockStore(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('the issuer state lifetime (vci_issuer_state_ttl) makes the lock TTL');
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::IssuerState,
+            ],
+            ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'P15Y',
+        ]));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    #[RequiresPhpExtension('redis')]
+    public function testRefusesAnIssuerStateHorizonPast2038OnAMemcachedProtocolCache(): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'the issuer state lifetime (vci_issuer_state_ttl) makes a protocol cache entry\'s TTL',
+        );
+
+        $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::IssuerState,
+            ],
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+            ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'P15Y',
+        ]));
+    }
+
+
+    /**
+     * Neither store is Memcached, so the issuer state lifetime is not read while the configuration is checked.
+     */
+    #[RequiresPhpExtension('redis')]
+    public function testLeavesTheIssuerStateHorizonUncheckedOnRedis(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::IssuerState,
+            ],
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => RedisAdapter::class,
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE => 'redis://10.255.255.1:6379',
+            ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'not-an-interval',
+        ]));
+
+        $this->assertTrue($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::IssuerState));
+    }
+
+
+    /**
+     * Without issuer states in the list, their lifetime is not read while the configuration is checked.
+     */
+    #[RequiresPhpExtension('memcached')]
+    public function testLeavesTheIssuerStateLifetimeUnreadWithoutIssuerStatesInTheList(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [ProtocolArtifactEnum::AuthorizationCode],
+            ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'not-an-interval',
+        ]));
+
+        $this->assertFalse($sut->isProtocolArtifactCacheOnly(ProtocolArtifactEnum::IssuerState));
+    }
+
+
+    #[RequiresPhpExtension('memcached')]
+    public function testAcceptsAnIssuerStateHorizonOfOver30DaysBefore2038OnMemcached(): void
+    {
+        $sut = $this->sut(overrides: $this->cacheOnlyOverrides([
+            ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS => [
+                ProtocolArtifactEnum::AuthorizationCode,
+                ProtocolArtifactEnum::IssuerState,
+            ],
+            ModuleConfig::OPTION_VCI_ISSUER_STATE_TTL => 'P40D',
+        ]));
+
+        // A lifetime in days takes the daylight-saving margin.
+        $this->assertSame(
+            40 * 86400 + DateTimeHelper::DAYLIGHT_SAVING_MARGIN_SECONDS + 60,
+            $sut->getProtocolCacheOnlyIssuerStateTtl(),
         );
     }
 

@@ -775,6 +775,37 @@ class ConsumptionGateTest extends TestCase
     }
 
 
+    /**
+     * A claim of an issuer state names the state and its generation, under a prefix of its own, so it never collides
+     * with a code or a pushed request of the same identifier.
+     */
+    public function testIssuerStatesHaveAResourcePrefixOfTheirOwn(): void
+    {
+        $this->assertSame(
+            'oidc_issuer_state_claim_' . hash('sha256', 'state:generation'),
+            ConsumptionGate::resourceFor('state:generation', ProtocolArtifactEnum::IssuerState),
+        );
+
+        $gate = $this->gate(new InMemoryStore());
+        $this->assertTrue($gate->claim('x', $this->expiresAt()));
+        $this->assertTrue($gate->claim('x', $this->expiresAt(), ProtocolArtifactEnum::PushedAuthorizationRequest));
+        $this->assertTrue($gate->claim('x', $this->expiresAt(), ProtocolArtifactEnum::IssuerState));
+        $this->assertFalse($gate->claim('x', $this->expiresAt(), ProtocolArtifactEnum::IssuerState));
+    }
+
+
+    public function testAFailureOfAnIssuerStateClaimNamesTheIssuerState(): void
+    {
+        $store = $this->createStub(PersistingStoreInterface::class);
+        $store->method('save')->willThrowException(new LockStorageException('down'));
+
+        $this->expectException(OidcServerException::class);
+        $this->expectExceptionMessage('Could not claim the issuer state: the lock store failed.');
+
+        $this->gate($store)->claim('x', $this->expiresAt(), ProtocolArtifactEnum::IssuerState);
+    }
+
+
     public function testAFailureNamesTheArtifact(): void
     {
         $store = $this->createStub(PersistingStoreInterface::class);

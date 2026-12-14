@@ -126,7 +126,13 @@ class CredentialOfferUriFactory
                     throw new OpenIdException('Failed to generate issuer state.', previous: $e);
                 }
 
-                $this->loggerService->warning('Failed to generate Issuer State: ' . $e->getMessage());
+                // The repository asks for a new value this way once the protocol cache failed to keep the state,
+                // and has logged that warning itself (AbstractDatabaseRepository::fallBackToTheDatabase()).
+                if ($e instanceof UniqueTokenIdentifierConstraintViolationException) {
+                    $this->loggerService->debug('Issuer State value refused; trying again under a new one.');
+                } else {
+                    $this->loggerService->warning('Failed to generate Issuer State: ' . $e->getMessage());
+                }
             }
         }
 

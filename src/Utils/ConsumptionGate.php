@@ -21,11 +21,12 @@ use Symfony\Component\Lock\PersistingStoreInterface;
 use Throwable;
 
 /**
- * Lets one request, and only one, claim an artifact kept in the protocol cache only: an authorization code, or a
- * pushed authorization request. A claim is a key saved in the lock store, which nothing releases: it expires with the
- * TTL the claim is given, which covers what is left of the artifact's own lifetime, so another request can not claim
- * an artifact which could still be used, even one issued under a longer lifetime than the one configured now. A store
- * keeps a claim only as long as it can: a Redis store is built with the TTL cut at
+ * Lets one request, and only one, claim an artifact kept in the protocol cache only: an authorization code, a
+ * pushed authorization request, or a generation of an issuer state. A claim is a key saved in the lock store, which
+ * nothing releases: it expires with the TTL the claim is given, which covers what is left of the artifact's own
+ * lifetime, so another request can not claim an artifact which could still be used, even one issued under a longer
+ * lifetime than the one configured now. A store keeps a claim only as long as it can: a Redis store is built with the
+ * TTL cut at
  * CacheFactory::MAX_REDIS_LOCK_TTL_SECONDS, about 24.8 days, and Memcached keeps no expiry past 2038-01-19, so an
  * artifact usable for longer can be claimed again once its claim expires. Whoever records an artifact's use must not
  * rely on the claim outliving the artifact. The store is called directly, never through a Lock, which would wait for,
@@ -36,6 +37,8 @@ class ConsumptionGate
     final public const string RESOURCE_PREFIX = 'oidc_auth_code_claim_';
 
     final public const string PUSHED_AUTHORIZATION_REQUEST_RESOURCE_PREFIX = 'oidc_par_claim_';
+
+    final public const string ISSUER_STATE_RESOURCE_PREFIX = 'oidc_issuer_state_claim_';
 
 
     /**
@@ -57,6 +60,7 @@ class ConsumptionGate
         $prefix = match ($artifact) {
             ProtocolArtifactEnum::AuthorizationCode => self::RESOURCE_PREFIX,
             ProtocolArtifactEnum::PushedAuthorizationRequest => self::PUSHED_AUTHORIZATION_REQUEST_RESOURCE_PREFIX,
+            ProtocolArtifactEnum::IssuerState => self::ISSUER_STATE_RESOURCE_PREFIX,
             ProtocolArtifactEnum::AccessToken => throw new LogicException('Access tokens are never claimed.'),
         };
 
@@ -154,6 +158,7 @@ class ConsumptionGate
         return match ($artifact) {
             ProtocolArtifactEnum::AuthorizationCode => 'authorization code',
             ProtocolArtifactEnum::PushedAuthorizationRequest => 'pushed authorization request',
+            ProtocolArtifactEnum::IssuerState => 'issuer state',
             ProtocolArtifactEnum::AccessToken => 'access token',
         };
     }

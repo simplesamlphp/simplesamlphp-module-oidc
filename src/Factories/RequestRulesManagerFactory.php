@@ -210,7 +210,6 @@ class RequestRulesManagerFactory
             new OfferedCredentialsRule(
                 $this->requestParamsResolver,
                 $this->helpers,
-                $this->issuerStateRepository,
                 $this->moduleConfig,
             ),
             new PreAuthorizedCodeClientRule(

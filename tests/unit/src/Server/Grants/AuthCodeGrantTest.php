@@ -28,6 +28,8 @@ use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
+use ReflectionMethod;
+use ReflectionParameter;
 use RuntimeException;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Codebooks\AuthCodeSealOutcomeEnum;
@@ -247,6 +249,9 @@ class AuthCodeGrantTest extends TestCase
     /** Whether the issuer state repository finds the issuer state of the code's Credential Offer. */
     private bool $offerIsFound = true;
 
+    /** How many times the grant read the issuer state. */
+    private int $issuerStateReads = 0;
+
     /** Whether the issuer state of the code's Credential Offer names its offer, as a state stored later does. */
     private bool $issuerStateNamesItsOffer = true;
 
@@ -301,14 +306,18 @@ class AuthCodeGrantTest extends TestCase
         $this->issuerStateRepositoryMock = $this->createMock(IssuerStateRepository::class);
         // The state of the code's Credential Offer names its offer, whose redemption is recorded.
         $this->issuerStateRepositoryMock->method('find')->willReturnCallback(
-            fn(): ?IssuerStateEntity => $this->offerIsFound ? new IssuerStateEntity(
-                self::ISSUER_STATE,
-                new DateTimeImmutable(),
-                new DateTimeImmutable('+5 minutes'),
-                false,
-                $this->offeredCredentialConfigurationIds,
-                $this->issuerStateNamesItsOffer ? self::OFFER_ID : null,
-            ) : null,
+            function (): ?IssuerStateEntity {
+                $this->issuerStateReads++;
+
+                return $this->offerIsFound ? new IssuerStateEntity(
+                    self::ISSUER_STATE,
+                    new DateTimeImmutable(),
+                    new DateTimeImmutable('+5 minutes'),
+                    false,
+                    $this->offeredCredentialConfigurationIds,
+                    $this->issuerStateNamesItsOffer ? self::OFFER_ID : null,
+                ) : null;
+            },
         );
         $this->credentialOfferRepositoryMock = $this->createMock(CredentialOfferRepository::class);
         $this->credentialOfferRepositoryMock->method('recordRedemption')->willReturnCallback(
@@ -970,6 +979,49 @@ class AuthCodeGrantTest extends TestCase
 
         // The double receives the factory's arguments by position, and the issuer state is the thirteenth.
         $this->assertSame(self::ISSUER_STATE, $this->accessTokenFactoryArguments[12]);
+    }
+
+
+    /**
+     * The state is read once, before anything is spent, for both the offered configurations and the offer it
+     * redeems; it is spent with the offer the code names, which tells a state found nowhere apart while states are
+     * kept in the cache only.
+     */
+    public function testReadsTheIssuerStateOnceAndSpendsItWithTheOfferTheCodeNames(): void
+    {
+        // Another ID than the one the state read names, so that the test tells which of the two is passed.
+        $codeOfferId = str_repeat('cd', 32);
+        $this->storedAuthCode(
+            issuerState: self::ISSUER_STATE,
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            offerId: $codeOfferId,
+        );
+        $this->expectAccessTokenToBeIssued();
+        $this->issuerStateRepositoryMock->expects($this->once())
+            ->method('consume')
+            ->with(self::ISSUER_STATE, $codeOfferId)
+            ->willReturn(true);
+
+        $this->sut()->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
+
+        $this->assertSame(1, $this->issuerStateReads);
+    }
+
+
+    /**
+     * A code issued before codes named their offer spends its state with the offer the state read names, so that
+     * an entry lost before the spending is still told apart by the offer's record.
+     */
+    public function testSpendsTheIssuerStateWithTheOfferItNamesForACodeWhichNamesNone(): void
+    {
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->expectAccessTokenToBeIssued();
+        $this->issuerStateRepositoryMock->expects($this->once())
+            ->method('consume')
+            ->with(self::ISSUER_STATE, self::OFFER_ID)
+            ->willReturn(true);
+
+        $this->sut()->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
     }
 
 
@@ -1890,17 +1942,51 @@ class AuthCodeGrantTest extends TestCase
 
 
     /**
-     * An offer no longer found restricts nothing when the token's configurations are worked out: spending it
-     * then refuses the request, as for any code whose offer is gone.
+     * An offer no longer found restricts nothing when the token's configurations are worked out: the state is then
+     * not spent, even should it be found by now, but answered by the offer the code names, which refuses the
+     * request, as for any code whose offer is gone.
      */
-    public function testLeavesAnOfferNoLongerFoundToBeRefusedWhenItIsSpent(): void
+    public function testLeavesAnOfferNoLongerFoundToBeRefusedWithoutSpendingIt(): void
     {
-        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->storedAuthCode(
+            issuerState: self::ISSUER_STATE,
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            offerId: self::OFFER_ID,
+        );
         $this->offerIsFound = false;
-        $this->issuerStateRepositoryMock->method('consume')->willReturn(false);
+        $this->issuerStateRepositoryMock->expects($this->never())->method('consume');
+        $this->issuerStateRepositoryMock->expects($this->once())
+            ->method('answerAStateNotFound')
+            ->with(self::ISSUER_STATE, self::OFFER_ID)
+            ->willReturn(false);
         $this->requestedAuthorizationDetails = [self::detail('pid')];
 
         $this->assertRejects('invalid_grant', $this->requestFor($this->payload(['scopes' => ['pid']])));
+    }
+
+
+    /**
+     * A state not found whose offer can still be redeemed is a fault (its entry lost, or its read failed while
+     * states are kept in the cache only): nothing is issued, and the code is not settled, so the wallet can retry.
+     */
+    public function testIssuesNothingAndKeepsTheCodeWhenAStateNotFoundIsAFault(): void
+    {
+        $this->storedAuthCode(
+            issuerState: self::ISSUER_STATE,
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            offerId: self::OFFER_ID,
+        );
+        $this->offerIsFound = false;
+        $this->issuerStateRepositoryMock->expects($this->never())->method('consume');
+        $this->issuerStateRepositoryMock->method('answerAStateNotFound')
+            ->willThrowException(OidcServerException::serverError('The issuer state could not be read.'));
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+        $calls = $this->recordRecoveryCalls();
+        $this->recordConsumedAuthCodes($calls);
+
+        $this->assertRejects('server_error', $this->request());
+
+        $this->assertSame([], $calls->getArrayCopy());
     }
 
 
@@ -2323,7 +2409,12 @@ class AuthCodeGrantTest extends TestCase
                 UiLocalesRule::class => 'hr en',
                 LoginHintRule::class => 'user@example.org',
                 IdTokenHintRule::class => $idTokenHint,
-                IssuerStateRule::class => 'issuer-state-value',
+                IssuerStateRule::class => new IssuerStateEntity(
+                    'issuer-state-value',
+                    new DateTimeImmutable(),
+                    new DateTimeImmutable('+1 hour'),
+                    offerId: str_repeat('cd', 32),
+                ),
             ],
         );
 
@@ -2335,6 +2426,8 @@ class AuthCodeGrantTest extends TestCase
         $this->assertSame('user@example.org', $request->getLoginHint());
         $this->assertSame('the-subject', $request->getIdTokenHintSubject());
         $this->assertSame('issuer-state-value', $request->getIssuerState());
+        // The offer the validated state was made for, which the code carries.
+        $this->assertSame(str_repeat('cd', 32), $request->getOfferId());
     }
 
 
@@ -2393,8 +2486,17 @@ class AuthCodeGrantTest extends TestCase
     public function testDoesNotLogTheIssuerStateValue(): void
     {
         // The issuer state is what lets a wallet redeem a Credential Offer, so only its presence may be recorded.
-        $this->validatedAuthorizationRequest(ruleResults: [IssuerStateRule::class => self::ISSUER_STATE]);
+        $request = $this->validatedAuthorizationRequest(ruleResults: [
+            IssuerStateRule::class => new IssuerStateEntity(
+                self::ISSUER_STATE,
+                new DateTimeImmutable(),
+                new DateTimeImmutable('+1 hour'),
+                offerId: self::OFFER_ID,
+            ),
+        ]);
 
+        // The state was taken onto the request, so the path which could log it ran.
+        $this->assertSame(self::ISSUER_STATE, $request->getIssuerState());
         $this->assertSecretsWereNotLogged(self::ISSUER_STATE);
     }
 
@@ -2782,6 +2884,41 @@ class AuthCodeGrantTest extends TestCase
             $identifiers[1],
             'A collision must be retried with a freshly generated identifier, not the one that collided.',
         );
+    }
+
+
+    /**
+     * The code of a request which followed a Credential Offer names the offer its validated issuer state was made
+     * for (AuthorizationRequest::getOfferId(), set from IssuerStateRule's result), and a code of any other request
+     * names none.
+     */
+    public function testTheCodeNamesTheOfferOfTheValidatedIssuerState(): void
+    {
+        $offerIdPosition = array_search(
+            'offerId',
+            array_map(
+                fn(ReflectionParameter $parameter): string => $parameter->getName(),
+                (new ReflectionMethod(AuthCodeEntityFactory::class, 'fromData'))->getParameters(),
+            ),
+            true,
+        );
+        $this->assertIsInt($offerIdPosition);
+
+        $offerIds = [];
+        $this->authCodeEntityFactoryMock->method('fromData')
+            ->willReturnCallback(function () use (&$offerIds, $offerIdPosition): AuthCodeEntity {
+                $offerIds[] = func_get_args()[$offerIdPosition] ?? null;
+
+                return $this->authCodeEntity();
+            });
+
+        $followingAnOffer = $this->approvedAuthorizationRequest();
+        $followingAnOffer->setIssuerState(self::ISSUER_STATE);
+        $followingAnOffer->setOfferId(self::OFFER_ID);
+        $this->sut()->completeOidcAuthorizationRequest($followingAnOffer);
+        $this->sut()->completeOidcAuthorizationRequest($this->approvedAuthorizationRequest());
+
+        $this->assertSame([self::OFFER_ID, null], $offerIds);
     }
 
 
@@ -4645,6 +4782,7 @@ class AuthCodeGrantTest extends TestCase
         bool $dpopBoundAccessTokens = false,
         ?array $authorizationDetails = null,
         ?DateTimeImmutable $clientCreatedAt = null,
+        ?string $offerId = null,
     ): AuthCodeEntity {
         $client = $this->createMock(ClientEntity::class);
         $client->method('getIdentifier')->willReturn(self::CLIENT_ID);
@@ -4667,6 +4805,7 @@ class AuthCodeGrantTest extends TestCase
             authorizationDetails: $authorizationDetails,
             issuerState: $issuerState,
             dpopJkt: $dpopJkt,
+            offerId: $offerId,
         );
 
         $this->authCodeRepositoryMock->method('findById')->willReturn($authCode);

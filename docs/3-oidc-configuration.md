@@ -102,7 +102,11 @@ code's cache entries. With `ProtocolArtifactEnum::PushedAuthorizationRequest`
 in the list, pushed authorization requests (RFC 9126) are kept in the cache
 only too, independently of the other cases (see
 [Pushed authorization requests in the cache only](#pushed-authorization-requests-in-the-cache-only)).
-The option is off by default.
+With `ProtocolArtifactEnum::IssuerState` in the list, the issuer states of
+Credential Offers made for the authorization code grant are kept in the
+cache only too (see
+[Issuer states in the cache only](#issuer-states-in-the-cache-only)).
+`IssuerState` requires `AuthorizationCode`. The option is off by default.
 
 Requirements, checked on every request (otherwise every page shows a
 configuration error):
@@ -121,7 +125,9 @@ configuration error):
   later one. With `PushedAuthorizationRequest` in the list, the same holds,
   for a Memcached lock store or protocol cache adapter, for the request URI
   lifetime (`par_request_uri_ttl`) with SimpleSAMLphp's
-  `session.state.timeout` and a minute.
+  `session.state.timeout` and a minute, and with `IssuerState` in the list,
+  for the issuer state lifetime (`vci_issuer_state_ttl`, by default the
+  authorization code lifetime) and a minute.
 
 Not checked, but required: every node uses the same cache servers with the
 same distribution, prefix and database settings, and the same lock store, so
@@ -178,13 +184,14 @@ Everything else is your choice, with these trade-offs:
   redemption when it is the one holding the lock store's check of the server's
   clock (the key `symfony_check_support_time`), which runs before each claim.
 
-A code is redeemed once even when two requests race for it, and a pushed
-authorization request yields one authorization response, except in the
-windows above, or when the backend itself loses a key (a Redis failover which
+A code is redeemed once even when two requests race for it, a pushed
+authorization request yields one authorization response, and an issuer state
+is spent once, except in the windows above, or when the backend itself loses a key (a Redis failover which
 drops recent writes, a Memcached server lost from the pool), the limit of any
 lock on these backends. A Memcached lock store which reports a failure as a
-conflict refuses redemptions as replays (`invalid_grant`); its other failures,
-and those of a Redis one, answer `server_error`. A Redis
+conflict refuses redemptions as replays (`invalid_grant`), except that of an
+issuer state whose entry still shows it unspent, which answers `server_error`;
+its other failures, and those of a Redis one, answer `server_error`. A Redis
 lock store keeps a claim for at most 2,147,483 seconds (just under 25 days);
 with a longer `authCodeDuration`, a code whose redemption failed after its
 claim can be claimed again once that claim expires.
@@ -416,6 +423,57 @@ neither of the other cases.
   [While the cache is down](#while-the-cache-is-down)). The database's cleaner
   removes such rows as before.
 
+#### Issuer states in the cache only
+
+With `ProtocolArtifactEnum::IssuerState` in the list, the issuer state of a
+Credential Offer made for the authorization code grant is written to the
+cache only, and the write read back: each such offer saves the database the
+state's INSERT and UPDATE. The offer's own record stays in the database, where
+the API lists, withdraws and reports offers. `IssuerState` requires
+`AuthorizationCode`: a state spent for tokens which were then not issued is
+given back only once the revocation of those tokens is confirmed, which only a
+code kept in the cache only confirms.
+
+- A state is kept until its expiry (`vci_issuer_state_ttl`), and a minute
+  longer, a retention margin no redemption can use.
+- A state is spent once, through the lock store, when the code carrying it is
+  redeemed, as a code is redeemed once, with the same limits (above). Its
+  spending is written to the cache and read back before any token is issued;
+  when that can not be confirmed, none is (`server_error`), and the wallet may
+  present its code again.
+- A state spent for tokens which could then not be issued is given back, as in
+  the database mode: it is published unspent under a new generation, which the
+  wallet's next redemption of its code claims, since the claim of the
+  generation spent can not be undone while that generation is current. Every
+  claim is kept until it expires, one per generation claimed, so a protocol
+  cache which rolls back to an entry showing a generation already claimed (a
+  Redis failover, say) can not let that generation be spent again.
+- A state which is no longer found (its entry evicted, or gone with a flush of
+  the cache or a restart which does not keep its data) refuses a new
+  authorization with it (`invalid_request`). At the token endpoint, a code
+  carrying it is told apart by its offer's record: when the offer is past its
+  redeemable time, withdrawn, or not recorded, the redemption is refused as for
+  a spent state (`invalid_grant`). Otherwise the state was lost, and the
+  redemption answers `server_error` until the offer expires: withdraw it and
+  make a new one.
+- A state can be left unusable when a give-back fails, a write of its
+  spending which timed out lands after the give-back, the lock store fails
+  twice on a claim (leaving its outcome unknown), or the process ends between
+  the claim and the spending (a fatal error, `max_execution_time`, a worker
+  stopped). Should the spending not have been written, the claimed
+  generation stays unspent with nobody to give it back: the offer's wallets
+  then log in, and their redemption answers `server_error` until the state
+  expires, or its claim does (a Redis lock store keeps one for just under 25
+  days), when it can be redeemed again. Should it have been written, the state
+  stays spent, as in the database mode: a new authorization with it is refused
+  (`invalid_request`), and so is a code carrying it (`invalid_grant`). Either
+  way, withdraw the offer and make a new one.
+- While the cache is down, the credential offer API stores a new state in the
+  database instead, under a new value, unless the database fallback is off
+  (see [While the cache is down](#while-the-cache-is-down)). Such a state is
+  spent and given back as in the database mode, and the database's cleaner
+  removes it as before.
+
 #### Switching it on or off, and changing lifetimes
 
 Switching, either way, is a coordinated change: drain traffic on every node,
@@ -434,6 +492,11 @@ keeps in the protocol cache, too:
   and so are the pre-authorized Credential Offers not yet redeemed;
 - the pushed authorization requests kept in the cache only, so the
   authorizations started with them can not complete;
+- the issuer states kept in the cache only, so the Credential Offers made for
+  the authorization code grant can no longer be redeemed: a wallet starting
+  from one is refused at the authorization endpoint (`invalid_request`) for as
+  long as the offer lives, which may take days (`vci_issuer_state_ttl`).
+  Withdraw those offers and make new ones, or let them expire, first;
 - the access tokens kept in the cache only, whose clients need new ones;
 - the DPoP proofs, Wallet Attestation PoPs and client assertions already used,
   whose replay checks start over. Keep the traffic which presents them paused
@@ -452,10 +515,11 @@ keeps in the protocol cache, too:
 - the state of the Status List rate limit.
 
 Change `authCodeDuration`, `accessTokenDuration`, `vci_access_token_ttl`,
-`timestamp_validation_leeway`, or (with pushed authorization requests in the
-list) `par_request_uri_ttl` and `session.state.timeout`, the same way, drained
-and on every node: the
-cache entries take their TTLs from the values set when they are written.
+`timestamp_validation_leeway`, (with pushed authorization requests in the
+list) `par_request_uri_ttl` and `session.state.timeout`, or (with issuer
+states in the list) `vci_issuer_state_ttl`, the same way, drained and on every
+node: the cache entries take their TTLs from the values set when they are
+written.
 Raising `accessTokenDuration` or `vci_access_token_ttl` can give a token kept
 in the cache only, issued for a code issued before the change, a longer life
 than the code's entry recording that no replay was seen, which was written for
@@ -473,10 +537,10 @@ expired under the new one.
 
 #### While the cache is down
 
-A new code, an access token issued for no code, or a pushed authorization
-request, whose cache write is not confirmed (refused, failed, or not read back)
-is stored in the database instead, with no cached copy, and the module logs a warning. The rest of the
-request stores its new codes, or its new access tokens issued for no code, in
+A new code, an access token issued for no code, a pushed authorization
+request or an issuer state, whose cache write is not confirmed (refused,
+failed, or not read back) is stored in the database instead, with no cached
+copy, and the module logs a warning. The rest of the request stores its new codes, or its new access tokens issued for no code, in
 the database too, without trying the cache again. While the cache is down,
 the codes kept in the cache only can not be redeemed, so the access tokens
 issued for codes are those of codes stored in the database, which get rows
@@ -543,9 +607,10 @@ with the authorization code flow, of OpenID Connect, OAuth 2.0 and Verifiable
 Credential Issuance alike, and pre-authorized Credential Offers, fail while
 the cache is down, since codes kept in the cache only can then neither be
 issued nor redeemed; so do pushes to the PAR endpoint, with
-`PushedAuthorizationRequest` in the list. Either way codes and pushed
-authorization requests kept in the cache only can not be used while the
-cache or the lock store is down, and a configuration which connects to
+`PushedAuthorizationRequest` in the list, and Credential Offers for the
+authorization code grant, with `IssuerState` in it. Either way codes, pushed
+authorization requests and issuer states kept in the cache only can not be
+used while the cache or the lock store is down, and a configuration which connects to
 the cache or the lock store when it is read fails every request while its
 backend is down (step 1). With `AccessToken` in the list, the access tokens
 kept in the cache only are refused (HTTP 401) while the cache is down. For a
@@ -579,7 +644,10 @@ alone, and come back:
 Codes, access tokens and pushed authorization requests kept in the cache
 only before the outage are lost: their users log in again, and their clients
 need new access tokens (a wallet, a new Credential Offer or a new
-authorization, as above) and push their requests again.
+authorization, as above) and push their requests again. The issuer states
+kept there are lost too: withdraw the Credential Offers made for the
+authorization code grant before the outage which can still be redeemed, and
+make new ones.
 
 ## Relying Party (RP) administration
 

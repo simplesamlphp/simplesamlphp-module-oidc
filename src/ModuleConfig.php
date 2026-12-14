@@ -800,6 +800,20 @@ class ModuleConfig
             ));
         }
 
+        if (
+            in_array(ProtocolArtifactEnum::IssuerState, $artifacts, true) &&
+            !in_array(ProtocolArtifactEnum::AuthorizationCode, $artifacts, true)
+        ) {
+            throw new ConfigurationError(sprintf(
+                'Config option %s: %s requires %s, since an issuer state kept in the cache only is given back only ' .
+                'once the revocation of the tokens issued for its code is confirmed, which only a code kept in the ' .
+                'cache only confirms.',
+                self::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS,
+                ProtocolArtifactEnum::IssuerState->name,
+                ProtocolArtifactEnum::AuthorizationCode->name,
+            ));
+        }
+
         $adapterClass = $this->getProtocolCacheAdapterClass();
 
         // Stricter than isProtocolCacheKeptAcrossRequests(). Subclasses are accepted on trust that they keep their
@@ -843,6 +857,17 @@ class ModuleConfig
                 'the request URI lifetime (%s) with SimpleSAMLphp\'s session.state.timeout',
                 self::OPTION_PAR_REQUEST_URI_TTL,
             );
+            $this->validateProtocolCacheOnlyLockTtl($lockStore, $horizon, $setBy);
+            $this->validateProtocolCacheOnlyEntryTtl($adapterClass, $horizon, $setBy);
+        }
+
+        // An issuer state's claim and entry are both kept for its lifetime, so it is checked as a pushed request is.
+        if (
+            in_array(ProtocolArtifactEnum::IssuerState, $artifacts, true) &&
+            ($this->lockStoreResolver->isMemcached($lockStore) || is_a($adapterClass, MemcachedAdapter::class, true))
+        ) {
+            $horizon = $this->getProtocolCacheOnlyIssuerStateTtl();
+            $setBy = sprintf('the issuer state lifetime (%s)', self::OPTION_VCI_ISSUER_STATE_TTL);
             $this->validateProtocolCacheOnlyLockTtl($lockStore, $horizon, $setBy);
             $this->validateProtocolCacheOnlyEntryTtl($adapterClass, $horizon, $setBy);
         }
@@ -1797,9 +1822,9 @@ class ModuleConfig
 
 
     /**
-     * Whether a new authorization code or pushed authorization request kept in the protocol cache only, or an access
-     * token issued for no code, is stored in the database instead when the cache does not confirm its write, so that
-     * logins go on while the cache is down. On when unset.
+     * Whether a new authorization code, pushed authorization request or issuer state kept in the protocol cache only,
+     * or an access token issued for no code, is stored in the database instead when the cache does not confirm its
+     * write, so that logins go on while the cache is down. On when unset.
      */
     public function isProtocolCacheOnlyDatabaseFallbackEnabled(): bool
     {
@@ -1842,8 +1867,8 @@ class ModuleConfig
 
 
     /**
-     * The lock store consuming authorization codes and pushed authorization requests kept in the protocol cache only:
-     * a DSN or a client object.
+     * The lock store consuming authorization codes, pushed authorization requests and issuer states kept in the
+     * protocol cache only: a DSN or a client object.
      */
     public function getProtocolCacheOnlyLockStore(): mixed
     {
@@ -1879,6 +1904,20 @@ class ModuleConfig
     {
         return (new DateTimeHelper())->getMaxSecondsOf($this->getParRequestUriTtl()) +
         $this->getSessionStateTimeout() +
+        self::CACHE_ONLY_TTL_MARGIN_SECONDS;
+    }
+
+
+    /**
+     * The longest TTL, in seconds, of an issuer state's cache entry and claim, for a state made under the configured
+     * lifetime: an upper bound of that lifetime, and the margin. Each state takes its own from the expiry stored with
+     * it.
+     *
+     * @throws \Exception
+     */
+    public function getProtocolCacheOnlyIssuerStateTtl(): int
+    {
+        return (new DateTimeHelper())->getMaxSecondsOf($this->getVciIssuerStateDuration()) +
         self::CACHE_ONLY_TTL_MARGIN_SECONDS;
     }
 
