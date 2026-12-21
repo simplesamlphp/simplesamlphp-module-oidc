@@ -101,6 +101,7 @@ use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
 use SimpleSAML\OpenID\Codebooks\ClientAuthenticationMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
 use SimpleSAML\OpenID\Codebooks\ResponseModesEnum;
@@ -132,6 +133,7 @@ use Throwable;
 #[UsesClass(Arr::class)]
 #[UsesClass(QueryResponseMode::class)]
 #[UsesClass(ResponseModeResolver::class)]
+#[UsesClass(CredentialOfferRecord::class)]
 #[AllowMockObjectsWithoutExpectations]
 class AuthCodeGrantTest extends TestCase
 {
@@ -255,6 +257,12 @@ class AuthCodeGrantTest extends TestCase
     /** Whether the issuer state of the code's Credential Offer names its offer, as a state stored later does. */
     private bool $issuerStateNamesItsOffer = true;
 
+    /** When the issuer state of the code's Credential Offer expires, as a DateTimeImmutable takes it. */
+    private string $issuerStateExpiry = '+5 minutes';
+
+    /** Whether the issuer state of the code's Credential Offer reads as spent. */
+    private bool $issuerStateIsSpent = false;
+
     /** What recording the redemption of the offer answers, or the throwable it throws instead. */
     private CredentialOfferRedemptionEnum|Throwable $offerRedemptionOutcome = CredentialOfferRedemptionEnum::Recorded;
 
@@ -312,8 +320,8 @@ class AuthCodeGrantTest extends TestCase
                 return $this->offerIsFound ? new IssuerStateEntity(
                     self::ISSUER_STATE,
                     new DateTimeImmutable(),
-                    new DateTimeImmutable('+5 minutes'),
-                    false,
+                    new DateTimeImmutable($this->issuerStateExpiry),
+                    $this->issuerStateIsSpent,
                     $this->offeredCredentialConfigurationIds,
                     $this->issuerStateNamesItsOffer ? self::OFFER_ID : null,
                 ) : null;
@@ -1415,14 +1423,17 @@ class AuthCodeGrantTest extends TestCase
 
 
     /**
-     * An offer its maker withdrew after the code was issued is not redeemed: the wallet is answered invalid_grant,
-     * the token, which never reached it, is revoked and the issuer state given back, as for any other failure once
-     * the offer was spent, and the code is not consumed. The refusal is logged with the offer it concerns.
+     * An offer its maker withdrew while the token was being minted, after the grant read the offer, is not redeemed:
+     * the wallet is answered invalid_grant, the token, which never reached it, is revoked and the issuer state given
+     * back, as for any other failure once the offer was spent, and the code is not consumed. The refusal is logged
+     * with the offer it concerns.
      */
     public function testRefusesTheCodeOfAWithdrawnOfferAndGivesItsStateBack(): void
     {
         $this->offerRedemptionOutcome = CredentialOfferRedemptionEnum::Withdrawn;
         $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('find')->with(self::OFFER_ID)
+            ->willReturn($this->recordedOffer());
         $this->issuerStateRepositoryMock->method('consume')->willReturn(true);
         $this->issueTokenRecordingEvents(new ArrayObject(), new DateTimeImmutable('+5 minutes'));
         $calls = $this->recordRecoveryCalls();
@@ -1447,14 +1458,232 @@ class AuthCodeGrantTest extends TestCase
 
 
     /**
-     * A code of the plain OpenID Connect flow follows no offer: no issuer state is read for it, no redemption is
-     * recorded, and its token names no offer.
+     * The code of an offer withdrawn before it is presented is settled and refused before the issuer state is spent:
+     * the code is consumed (or, kept in the cache only, sealed) and its tokens revoked as for a replay, in every
+     * storage mode, the wallet is answered invalid_grant, and nothing is spent, minted or given back. That holds
+     * however the state reads (unspent, spent or expired) and whether the offer was redeemed before its withdrawal,
+     * since the state as read does not tell what another request presenting the code spent it for. The offer read
+     * is the one the issuer state names, not the one the code names, the state is read once, and the refusal is
+     * logged with the offer.
+     *
+     * @param list<list<string>> $expectedCalls The calls made, a guard's without the deadline the test adds.
+     */
+    #[DataProvider('settlementsOfAWithdrawnOfferProvider')]
+    public function testSettlesAndRefusesTheCodeOfAWithdrawnOfferBeforeItsStateIsSpent(
+        bool $codesAreCacheOnly,
+        bool $codeIsKeptInCacheOnly,
+        string $stateExpiry,
+        bool $isStateSpent,
+        bool $wasRedeemed,
+        array $expectedCalls,
+    ): void {
+        $deadline = time() + 300;
+        $this->codesAreCacheOnly = $codesAreCacheOnly;
+        $this->codeIsKeptInCacheOnly = $codeIsKeptInCacheOnly;
+        $this->issuerStateExpiry = $stateExpiry;
+        $this->issuerStateIsSpent = $isStateSpent;
+        // Another ID than the one the state read names, so that the test tells which of the two is read.
+        $this->storedAuthCode(
+            issuerState: self::ISSUER_STATE,
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            offerId: str_repeat('cd', 32),
+        );
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('find')->with(self::OFFER_ID)
+            ->willReturn($this->recordedOffer(
+                withdrawnAt: new DateTimeImmutable('-1 minute'),
+                redeemedAt: $wasRedeemed ? new DateTimeImmutable('-2 minutes') : null,
+            ));
+        $this->issuerStateRepositoryMock->expects($this->never())->method('consume');
+        $this->issuerStateRepositoryMock->expects($this->never())->method('answerAStateNotFound');
+        $this->issuerStateRepositoryMock->expects($this->never())->method('release');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+        $this->credentialOfferRepositoryMock->expects($this->never())->method('recordRedemption');
+        $calls = $this->recordCheckedRecoveryCalls();
+        $this->recordConsumedAuthCodes($calls);
+        $this->recordSeals($calls, new AuthCodeSeal(AuthCodeSealOutcomeEnum::Sealed));
+
+        $this->assertRejectsWithHint(
+            'invalid_grant',
+            'The Credential Offer has been withdrawn.',
+            $this->requestFor($this->payload(['expire_time' => $deadline])),
+        );
+
+        $this->assertSame(
+            array_map(
+                fn(array $call): array => $call[0] === 'guard' ? [...$call, $deadline] : $call,
+                $expectedCalls,
+            ),
+            $calls->getArrayCopy(),
+        );
+        $this->assertSame(1, $this->issuerStateReads);
+        $this->assertLogged(
+            'notice',
+            'Token request rejected before its issuer state was spent: the Credential Offer the code was issued for ' .
+            'has been withdrawn. Consuming the code and revoking its access and refresh tokens.',
+            ['client_id' => self::CLIENT_ID, 'auth_code_id' => self::AUTH_CODE_ID, 'offer_id' => self::OFFER_ID],
+        );
+    }
+
+
+    /**
+     * @return array<string,array{bool,bool,string,bool,bool,list<list<string>>}>
+     */
+    public static function settlementsOfAWithdrawnOfferProvider(): array
+    {
+        $database = [['consume', self::AUTH_CODE_ID], ['access', self::AUTH_CODE_ID], ['refresh', self::AUTH_CODE_ID]];
+        $checked = [
+            ['guard', self::AUTH_CODE_ID],
+            ['checked access', self::AUTH_CODE_ID],
+            ['checked refresh', self::AUTH_CODE_ID],
+        ];
+
+        return [
+            'codes in the database' => [false, true, '+5 minutes', false, false, $database],
+            'codes in the cache only, a code with a row' => [
+                true,
+                false,
+                '+5 minutes',
+                false,
+                false,
+                [['consume', self::AUTH_CODE_ID], ...$checked],
+            ],
+            'codes in the cache only, a code kept there' => [
+                true,
+                true,
+                '+5 minutes',
+                false,
+                false,
+                [['seal', self::AUTH_CODE_ID], ...$checked],
+            ],
+            'the offer redeemed before its withdrawal' => [false, true, '+5 minutes', false, true, $database],
+            'the state read spent' => [false, true, '+5 minutes', true, false, $database],
+            'the state expired' => [false, true, '-1 minute', false, false, $database],
+        ];
+    }
+
+
+    /**
+     * A settlement which fails, as the database mode passes its failures on, is logged, and the request is refused
+     * with invalid_grant all the same: the withdrawal is confirmed, and it is what the wallet is answered for.
+     */
+    public function testRefusesTheCodeOfAWithdrawnOfferWithInvalidGrantWhenItsSettlementFails(): void
+    {
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $this->credentialOfferRepositoryMock->method('find')
+            ->willReturn($this->recordedOffer(withdrawnAt: new DateTimeImmutable('-1 minute')));
+        $this->authCodeRepositoryMock->expects($this->once())->method('consumeAuthCode')
+            ->willThrowException(new RuntimeException('The database failed.'));
+        $this->issuerStateRepositoryMock->expects($this->never())->method('consume');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+
+        $this->assertRejectsWithHint('invalid_grant', 'The Credential Offer has been withdrawn.', $this->request());
+
+        $this->assertLogged(
+            'error',
+            'Could not settle the authorization code of a withdrawn Credential Offer.',
+            [
+                'client_id' => self::CLIENT_ID,
+                'auth_code_id' => self::AUTH_CODE_ID,
+                'offer_id' => self::OFFER_ID,
+                'exception' => 'RuntimeException: The database failed.',
+            ],
+        );
+    }
+
+
+    /**
+     * An offer which can not be read changes nothing: only a read which succeeds is acted on, and the request goes
+     * on as it did before the offer was read at all, so that the spending still catches a replay racing a
+     * redemption of the same code. Here the state is spent, the token minted and the redemption recorded, in that
+     * order, and the failed read is logged. (An offer still unreadable then refuses the redemption and gets its
+     * state back: testRecoversWhenTheRedemptionOfTheOfferCanNotBeRecorded.)
+     */
+    public function testGoesOnAsBeforeWhenTheOfferCanNotBeRead(): void
+    {
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $events = new ArrayObject();
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('find')->with(self::OFFER_ID)
+            ->willReturnCallback(function () use ($events): never {
+                $events->append(['read offer']);
+
+                throw new RuntimeException('Database error');
+            });
+        $this->issuerStateRepositoryMock->expects($this->once())->method('consume')
+            ->willReturnCallback(function () use ($events): bool {
+                $events->append(['spend']);
+
+                return true;
+            });
+        $this->issueTokenRecordingEvents($events, new DateTimeImmutable('+5 minutes'));
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('recordRedemption')
+            ->willReturnCallback(function () use ($events): CredentialOfferRedemptionEnum {
+                $events->append(['record']);
+
+                return CredentialOfferRedemptionEnum::Recorded;
+            });
+
+        $this->sut()->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
+
+        $this->assertSame([['read offer'], ['spend'], ['persist'], ['record']], $events->getArrayCopy());
+        $this->assertLogged(
+            'error',
+            'The Credential Offer the code was issued for could not be read before its issuer state was spent. ' .
+            'The request goes on as before: should a token be minted, the offer is read again.',
+            [
+                'client_id' => self::CLIENT_ID,
+                'auth_code_id' => self::AUTH_CODE_ID,
+                'offer_id' => self::OFFER_ID,
+                'error' => 'Database error',
+            ],
+        );
+    }
+
+
+    /**
+     * An offer which is recorded and not withdrawn is read before its issuer state is spent, and redeemed: the state
+     * is spent, the token minted and the redemption recorded, in that order. (An offer which is not recorded is left
+     * to the redemption's record, which refuses it as this server's fault: every other test here reads none.)
+     */
+    public function testReadsTheOfferBeforeSpendingTheStateAndRedeemsOneNotWithdrawn(): void
+    {
+        $this->storedAuthCode(issuerState: self::ISSUER_STATE, flowType: FlowTypeEnum::VciAuthorizationCode);
+        $events = new ArrayObject();
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('find')->with(self::OFFER_ID)
+            ->willReturnCallback(function () use ($events): CredentialOfferRecord {
+                $events->append(['read offer']);
+
+                return $this->recordedOffer();
+            });
+        $this->issuerStateRepositoryMock->expects($this->once())->method('consume')
+            ->willReturnCallback(function () use ($events): bool {
+                $events->append(['spend']);
+
+                return true;
+            });
+        $this->issueTokenRecordingEvents($events, new DateTimeImmutable('+5 minutes'));
+        $this->credentialOfferRepositoryMock->expects($this->once())->method('recordRedemption')
+            ->willReturnCallback(function () use ($events): CredentialOfferRedemptionEnum {
+                $events->append(['record']);
+
+                return CredentialOfferRedemptionEnum::Recorded;
+            });
+
+        $this->sut()->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
+
+        $this->assertSame([['read offer'], ['spend'], ['persist'], ['record']], $events->getArrayCopy());
+    }
+
+
+    /**
+     * A code of the plain OpenID Connect flow follows no offer: no issuer state or offer is read for it, no
+     * redemption is recorded, and its token names no offer.
      */
     public function testRecordsNoRedemptionAndNamesNoOfferForACodeOfThePlainOidcFlow(): void
     {
         $this->storedAuthCode(flowType: FlowTypeEnum::OidcAuthorizationCode);
         $this->expectAccessTokenToBeIssued();
         $this->issuerStateRepositoryMock->expects($this->never())->method('find');
+        $this->credentialOfferRepositoryMock->expects($this->never())->method('find');
         $this->credentialOfferRepositoryMock->expects($this->never())->method('recordRedemption');
 
         $this->sut()->respondToAccessTokenRequest($this->request(), $this->responseType(), new DateInterval('PT5M'));
@@ -5239,6 +5468,28 @@ class AuthCodeGrantTest extends TestCase
             });
 
         return $accessToken;
+    }
+
+
+    /**
+     * The record of the Credential Offer the issuer state names, made for the authorization code grant, and
+     * withdrawn and first redeemed at the given moments, if they are given.
+     */
+    private function recordedOffer(
+        ?DateTimeImmutable $withdrawnAt = null,
+        ?DateTimeImmutable $redeemedAt = null,
+    ): CredentialOfferRecord {
+        return new CredentialOfferRecord(
+            self::OFFER_ID,
+            null,
+            self::CREDENTIAL_CONFIGURATION_IDS,
+            'authorization_code',
+            new DateTimeImmutable('-5 minutes'),
+            new DateTimeImmutable('+5 minutes'),
+            new DateTimeImmutable('+5 minutes'),
+            $redeemedAt,
+            $withdrawnAt,
+        );
     }
 
 

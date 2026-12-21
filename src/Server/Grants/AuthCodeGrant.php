@@ -963,6 +963,19 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             }
             $offerId = $offeredState?->getOfferId();
 
+            // The code of an offer withdrawn already is settled and refused before the state is spent
+            // (refuseTheCodeOfAWithdrawnOffer()), so that presenting it again does not spend the state, mint a token
+            // which is then revoked and give the state back each time. A withdrawal which lands after this read is
+            // seen once the token is minted (recordOfferRedemption()).
+            if ($offerId !== null) {
+                $this->refuseTheCodeOfAWithdrawnOffer(
+                    $offerId,
+                    $client->getIdentifier(),
+                    $authCodePayload->auth_code_id,
+                    (int)$authCodePayload->expire_time,
+                );
+            }
+
             $isSpent = $offeredState instanceof IssuerStateEntity ?
             $this->issuerStateRepository->consume($issuerState, $storedAuthCodeEntity->getOfferId() ?? $offerId) :
             $this->issuerStateRepository->answerAStateNotFound($issuerState, $storedAuthCodeEntity->getOfferId());
@@ -1025,8 +1038,9 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             );
 
             // A token minted for an offer keeps the offer's record at least until it expires. A failure here, or an
-            // offer found withdrawn, takes the recovery below: the token is revoked and the issuer state given back,
-            // which a withdrawn offer's state can then buy nothing with.
+            // offer found withdrawn here (withdrawn since it was read above, or not read there), takes the recovery
+            // below: the token is revoked and the issuer state given back, which a withdrawn offer's state can then
+            // buy nothing with.
             if ($spentIssuerState !== null) {
                 $this->recordOfferRedemption($offerId, $accessToken);
             }
@@ -1190,6 +1204,72 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
 
     /**
+     * Refuse the code of a Credential Offer which the API caller that made it has withdrawn, before the code's issuer
+     * state is spent: invalid_grant, as recordOfferRedemption() answers a withdrawal it finds once a token is minted.
+     * The offer is read from the primary, as every read of an offer is. An offer which is not recorded is left to
+     * recordOfferRedemption(), which refuses it as this server's fault.
+     *
+     * The code is settled first (settleCodeOfAnOfferNoLongerRedeemable()): consumed, or sealed, and its tokens
+     * revoked, as for an offer whose state can no longer be redeemed. A withdrawal is final (nothing clears
+     * withdrawn_at), so the code buys nothing more, and the settlement reaches whatever another request presenting
+     * the same code spent the state for, which the state as this request read it does not tell: the tokens of a
+     * redemption which stopped before it recorded itself are revoked, and one still under way is stopped at its
+     * consumption of the code (while codes are kept in the cache only, as far as the seal's claim reaches). The state
+     * is left as it is, since a withdrawn offer's state buys nothing either. Once the code is spent, a presentation of
+     * it is refused as a replay, before the offer is read. A settlement which fails (the database mode passes its
+     * failures on) is logged, and the request is refused with invalid_grant all the same, the withdrawal being
+     * confirmed (docs/8-api.md); a later presentation of the code settles what is left.
+     *
+     * Only a read which succeeds is acted on. A read which fails is logged, and the request goes on as it did before
+     * this check: to the state's spending, which refuses a replay of a code whose redemption is still under way and
+     * settles the code; and, should a token be minted, to recordOfferRedemption(), which reads the offer again,
+     * refusing the redemption (server_error) and giving the state back when that read fails too.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function refuseTheCodeOfAWithdrawnOffer(
+        string $offerId,
+        string $clientId,
+        string $authCodeId,
+        int $deadline,
+    ): void {
+        $context = ['client_id' => $clientId, 'auth_code_id' => $authCodeId, 'offer_id' => $offerId];
+
+        try {
+            $offer = $this->credentialOfferRepository->find($offerId);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'The Credential Offer the code was issued for could not be read before its issuer state was ' .
+                'spent. The request goes on as before: should a token be minted, the offer is read again.',
+                $context + ['error' => $exception->getMessage()],
+            );
+            return;
+        }
+
+        if ($offer === null || $offer->getWithdrawnAt() === null) {
+            return;
+        }
+
+        $this->loggerService->notice(
+            'Token request rejected before its issuer state was spent: the Credential Offer the code was issued for ' .
+            'has been withdrawn. Consuming the code and revoking its access and refresh tokens.',
+            $context,
+        );
+
+        try {
+            $this->settleCodeOfAnOfferNoLongerRedeemable($authCodeId, $deadline);
+        } catch (Throwable $exception) {
+            $this->loggerService->error(
+                'Could not settle the authorization code of a withdrawn Credential Offer.',
+                $context + ['exception' => $exception::class . ': ' . $exception->getMessage()],
+            );
+        }
+
+        throw OidcServerException::invalidGrant('The Credential Offer has been withdrawn.');
+    }
+
+
+    /**
      * Note on the Credential Offer's record that an access token was minted for it, keeping the record at least
      * until the token, as it was stored, expires: a token which still lives can buy credentials, and each of them has
      * to be listable under the offer. The redemption is refused (server_error) unless that is confirmed, and so is a
@@ -1198,7 +1278,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
      * An offer withdrawn by the API caller which made it is redeemed no more: the redemption is refused with
      * invalid_grant, the error OpenID4VCI 1.0 section 6.3 has for a pre-authorized code which can not be redeemed,
      * and RFC 6749 section 5.2 for an authorization grant which is no longer valid. Asked here, after the token is
-     * stored, rather than before: a withdrawal which lands while the token is being minted is seen as well.
+     * stored, so that a withdrawal which lands while the token is being minted is seen as well; the authorization
+     * code grant asks before the issuer state is spent too (refuseTheCodeOfAWithdrawnOffer()).
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
@@ -1627,7 +1708,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
      * do: a code kept there is sealed (AuthCodeRepository::sealAuthCode(), its outcome logged), a code with a row
      * consumed; then the replay is recorded in the code's guard and the tokens are revoked, as for a replay
      * (revokeTokensOfReplayedCode(), each revocation confirmed). A failure is logged: the request is refused with
-     * invalid_grant either way. Otherwise as before, where a failure stops the steps after it and reaches the client.
+     * invalid_grant either way. Otherwise as before, where a failure stops the steps after it and is passed on to
+     * the caller.
      *
      * Only the seal's claim stops a request which redeems the same code at the same time, and only if this request
      * claimed first; a guard confirmed before that request's final read of the code's evidence stops it too. Its
