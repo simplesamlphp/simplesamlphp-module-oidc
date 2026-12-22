@@ -108,6 +108,10 @@
                     "PKSA-5gkj-4s6z-bs23": {
                         "on-audit": false,
                         "reason": "Temporary: SimpleSAMLphp 2.5 requires simplesamlphp/saml2-legacy ~4.20, whose fixed releases need a robrichards/xmlseclibs that SimpleSAMLphp 2.5 does not allow. Remove once SimpleSAMLphp allows a fixed version. Ignored for blocking only: composer audit still reports it."
+                    },
+                    "PKSA-39dn-m1mk-x55w": {
+                        "on-audit": false,
+                        "reason": "Temporary: this advisory covers every SimpleSAMLphp 2.5 release, and the 2.5.7 it names as fixed is not released yet. Remove once SimpleSAMLphp 2.5.7 is out. Ignored for blocking only: composer audit still reports it."
                     }
                 }
             }
