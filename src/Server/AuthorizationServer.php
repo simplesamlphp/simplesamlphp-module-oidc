@@ -8,6 +8,7 @@ use Defuse\Crypto\Key;
 use League\OAuth2\Server\AuthorizationServer as OAuth2AuthorizationServer;
 use League\OAuth2\Server\CryptKey;
 use League\OAuth2\Server\CryptKeyInterface;
+use League\OAuth2\Server\Exception\OAuthServerException;
 use League\OAuth2\Server\Repositories\AccessTokenRepositoryInterface;
 use League\OAuth2\Server\Repositories\ClientRepositoryInterface;
 use League\OAuth2\Server\Repositories\ScopeRepositoryInterface;
@@ -23,6 +24,7 @@ use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Server\Grants\Interfaces\AuthorizationValidatableWithRequestRules;
 use SimpleSAML\Module\oidc\Server\RequestRules\Interfaces\ResultBagInterface;
 use SimpleSAML\Module\oidc\Server\RequestRules\RequestRulesManager;
+use SimpleSAML\Module\oidc\Server\RequestRules\ResultBag;
 use SimpleSAML\Module\oidc\Server\RequestRules\Rules\ClientRedirectUriRule;
 use SimpleSAML\Module\oidc\Server\RequestRules\Rules\ClientRule;
 use SimpleSAML\Module\oidc\Server\RequestRules\Rules\IdTokenHintRule;
@@ -106,6 +108,11 @@ class AuthorizationServer extends OAuth2AuthorizationServer
             ResponseModeRule::class,
         ];
 
+        // The rules manager keeps the results of its checks in one bag, and a rule which produces nothing for a
+        // request (RequestUriRule, for one made without a request_uri) adds nothing to it, so each request is
+        // checked from an empty bag: a result left by a request validated before can not pass for this one's.
+        $this->requestRulesManager->predefineResultBag(new ResultBag());
+
         try {
             $resultBag = $this->requestRulesManager->check(
                 $request,
@@ -139,6 +146,35 @@ class AuthorizationServer extends OAuth2AuthorizationServer
             ['rulesToExecute' => $rulesToExecute],
         );
 
+        try {
+            return $this->validateAuthorizationRequestWithTheCheckedRules($request, $resultBag);
+        } catch (OAuthServerException $exception) {
+            // Answered at the client's redirect URI, the error is the response to the request, so a Pushed
+            // Authorization Request it was made with is used up first (as in
+            // consumePushedAuthorizationRequestBeforeAnError()).
+            if ($exception->hasRedirect()) {
+                $this->consumePushedAuthorizationRequestUri($this->pushedAuthorizationRequestUriOf($resultBag));
+            }
+
+            throw $exception;
+        }
+    }
+
+
+    /**
+     * The rest of the validation, once the rules have established the redirect URI. An error from here on which
+     * carries the redirect URI is answered there, as the response to the request; one without it (a fault of the
+     * OP's own, or a refusal answered to the user agent, such as PromptRule's for prompt=none combined with other
+     * values) is answered to the user agent.
+     *
+     * @throws \SimpleSAML\Error\BadRequest
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Throwable
+     */
+    protected function validateAuthorizationRequestWithTheCheckedRules(
+        ServerRequestInterface $request,
+        ResultBagInterface $resultBag,
+    ): OAuth2AuthorizationRequestInterface {
         // state and redirectUri is used here, so we can return HTTP redirect error in case of invalid response_type.
         $state = $resultBag->getOrFail(StateRule::class)->getValue();
         $redirectUri = $resultBag->getOrFail(ClientRedirectUriRule::class)->getValue();
@@ -233,6 +269,28 @@ class AuthorizationServer extends OAuth2AuthorizationServer
 
 
     /**
+     * Use up the Pushed Authorization Request the request was made with, if any, before an error is answered for it
+     * at the client's redirect URI: the error is the response to the request, as an authorization response is
+     * (completeAuthorizationRequest()) and a cancel is (AuthenticationService::answerCancelledAuthentication()), and
+     * one request_uri yields at most one response. An error answered to the user agent instead (one with no redirect)
+     * is no response to the client, and uses nothing up. The caller throws the error once this returns.
+     *
+     * @throws \SimpleSAML\Error\BadRequest when the consumption is refused (the pushed request has had its
+     * response already, say, or can no longer be completed)
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException when the pushed request can not be
+     * consumed, or its consumption, kept in the protocol cache only, can not be confirmed
+     */
+    public function consumePushedAuthorizationRequestBeforeAnError(
+        AuthorizationRequest $authorizationRequest,
+        OAuthServerException $error,
+    ): void {
+        if ($error->hasRedirect()) {
+            $this->consumePushedAuthorizationRequest($authorizationRequest);
+        }
+    }
+
+
+    /**
      * Carry the PAR request_uri, if the request was made with one, on the validated authorization request,
      * which is what survives the login and the authprocs. A request of another type could not carry it, and
      * its PAR could then never be consumed, so it is refused.
@@ -243,12 +301,9 @@ class AuthorizationServer extends OAuth2AuthorizationServer
         OAuth2AuthorizationRequestInterface $authorizationRequest,
         ResultBagInterface $resultBag,
     ): void {
-        $requestUri = $resultBag->get(RequestUriRule::class)?->getValue();
+        $requestUri = $this->pushedAuthorizationRequestUriOf($resultBag);
 
-        if (
-            !is_string($requestUri) ||
-            !str_starts_with($requestUri, PushedAuthorizationRequestEntityFactory::REQUEST_URI_PREFIX)
-        ) {
+        if ($requestUri === null) {
             return;
         }
 
@@ -265,13 +320,41 @@ class AuthorizationServer extends OAuth2AuthorizationServer
 
 
     /**
+     * The request_uri of the Pushed Authorization Request the request was made with, or null for a request made
+     * without one, or with a request_uri of another kind (a Request Object by reference).
+     */
+    protected function pushedAuthorizationRequestUriOf(ResultBagInterface $resultBag): ?string
+    {
+        $requestUri = $resultBag->get(RequestUriRule::class)?->getValue();
+
+        if (
+            !is_string($requestUri) ||
+            !str_starts_with($requestUri, PushedAuthorizationRequestEntityFactory::REQUEST_URI_PREFIX)
+        ) {
+            return null;
+        }
+
+        return $requestUri;
+    }
+
+
+    /**
      * @throws \SimpleSAML\Error\BadRequest
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     protected function consumePushedAuthorizationRequest(AuthorizationRequest $authorizationRequest): void
     {
-        $requestUri = $authorizationRequest->getPushedAuthorizationRequestUri();
+        $this->consumePushedAuthorizationRequestUri($authorizationRequest->getPushedAuthorizationRequestUri());
+    }
 
+
+    /**
+     * @throws \SimpleSAML\Error\BadRequest when the consumption is refused (the pushed request has had its
+     * response already, say, or can no longer be completed)
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function consumePushedAuthorizationRequestUri(?string $requestUri): void
+    {
         if ($requestUri === null) {
             return;
         }

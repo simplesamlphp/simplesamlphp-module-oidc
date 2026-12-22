@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Server;
 
+use Closure;
 use League\OAuth2\Server\CryptKey;
+use League\OAuth2\Server\Exception\OAuthServerException;
 use League\OAuth2\Server\Grant\GrantTypeInterface;
 use League\OAuth2\Server\Repositories\AccessTokenRepositoryInterface;
 use League\OAuth2\Server\Repositories\ClientRepositoryInterface;
@@ -25,6 +27,7 @@ use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
 use SimpleSAML\Module\oidc\Server\AuthorizationServer;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Server\Grants\Interfaces\AuthorizationValidatableWithRequestRules;
+use SimpleSAML\Module\oidc\Server\RequestRules\Interfaces\RequestRuleInterface;
 use SimpleSAML\Module\oidc\Server\RequestRules\Interfaces\ResultBagInterface;
 use SimpleSAML\Module\oidc\Server\RequestRules\RequestRulesManager;
 use SimpleSAML\Module\oidc\Server\RequestRules\Result;
@@ -236,6 +239,24 @@ class AuthorizationServerTest extends TestCase
         $grantTypeMock->method('canRespondToAuthorizationRequest')->willReturn($canRespond);
         $grantTypeMock->method('validateAuthorizationRequestWithRequestRules')
             ->willReturn($authorizationRequest ?? new AuthorizationRequest());
+
+        /** @var \League\OAuth2\Server\Grant\GrantTypeInterface $grantTypeMock */
+        return $grantTypeMock;
+    }
+
+
+    /**
+     * A grant type which can respond to the request, and whose validation of it fails with the given error.
+     */
+    protected function failingGrantType(OAuthServerException $error): GrantTypeInterface
+    {
+        $grantTypeMock = $this->createMockForIntersectionOfInterfaces([
+            GrantTypeInterface::class,
+            AuthorizationValidatableWithRequestRules::class,
+        ]);
+        $grantTypeMock->method('getIdentifier')->willReturn('authorization_code');
+        $grantTypeMock->method('canRespondToAuthorizationRequest')->willReturn(true);
+        $grantTypeMock->method('validateAuthorizationRequestWithRequestRules')->willThrowException($error);
 
         /** @var \League\OAuth2\Server\Grant\GrantTypeInterface $grantTypeMock */
         return $grantTypeMock;
@@ -601,6 +622,368 @@ class AuthorizationServerTest extends TestCase
         $this->expectExceptionMessageMatches('/can not be tracked/');
 
         $sut->validateAuthorizationRequest($this->requestMock);
+    }
+
+
+    /**
+     * An error answered at the client's redirect URI is the response to the request, so the pushed request is used
+     * up before it is answered, wherever it arises once the redirect URI is established: one request_uri yields at
+     * most one response. The error is then answered as it was.
+     *
+     * @param \Closure $arrange Given the test and the server, makes the error arise and returns it, or null for one
+     * the server makes itself.
+     * @throws \Throwable
+     */
+    #[DataProvider('redirectedErrorProvider')]
+    public function testUsesUpThePushedRequestBeforeARedirectedErrorIsAnswered(Closure $arrange): void
+    {
+        $this->results[RequestUriRule::class] = self::PAR_REQUEST_URI;
+        $consumed = [];
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->once())->method('consume')
+            ->with(self::PAR_REQUEST_URI)
+            ->willReturnCallback(function (string $requestUri) use (&$consumed): bool {
+                $consumed[] = $requestUri;
+
+                return true;
+            });
+        $sut = $this->sut();
+        $error = $arrange($this, $sut);
+
+        try {
+            $sut->validateAuthorizationRequest($this->requestMock);
+            $this->fail('The request must be answered with the error.');
+        } catch (OAuthServerException $exception) {
+            if ($error !== null) {
+                $this->assertSame($error, $exception);
+            } else {
+                $this->assertSame('unsupported_response_type', $exception->getErrorType());
+            }
+            $this->assertSame(self::REDIRECT_URI, $exception->getRedirectUri());
+            $this->assertSame(self::STATE, $exception->getPayload()['state'] ?? null);
+        }
+        $this->assertSame([self::PAR_REQUEST_URI], $consumed);
+    }
+
+
+    public static function redirectedErrorProvider(): array
+    {
+        return [
+            'a response type refused' => [
+                static function (self $test, AuthorizationServer $sut): OAuthServerException {
+                    $sut->enableGrantType($test->plainGrantType('implicit'));
+
+                    return $test->responseTypeRuleException = OidcServerException::unsupportedResponseType(
+                        self::REDIRECT_URI,
+                        self::STATE,
+                    );
+                },
+            ],
+            'an error of the grant type, such as login_required for prompt=none' => [
+                static function (self $test, AuthorizationServer $sut): OAuthServerException {
+                    $error = OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE);
+                    $sut->enableGrantType($test->failingGrantType($error));
+
+                    return $error;
+                },
+            ],
+            'no grant type which can respond' => [
+                static function (self $test, AuthorizationServer $sut): ?OAuthServerException {
+                    $sut->enableGrantType($test->plainGrantType('implicit', canRespond: false));
+
+                    return null;
+                },
+            ],
+        ];
+    }
+
+
+    /**
+     * The pushed request has had its response already, from another tab or by a replay, so no second one is sent
+     * to the client: the user agent is refused instead, as a completion is.
+     *
+     * @throws \Throwable
+     */
+    public function testRefusesARedirectedErrorForAPushedRequestWhichIsUsedUpAlready(): void
+    {
+        $this->results[RequestUriRule::class] = self::PAR_REQUEST_URI;
+        $this->pushedAuthorizationRequestRepositoryMock->method('consume')->willReturn(false);
+        $sut = $this->sut();
+        $sut->enableGrantType($this->failingGrantType(
+            OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE),
+        ));
+
+        $this->expectException(BadRequest::class);
+        $this->expectExceptionMessageMatches('/already been used/');
+
+        $sut->validateAuthorizationRequest($this->requestMock);
+    }
+
+
+    /**
+     * A consumption which can not be confirmed (the pushed request kept in the protocol cache only) is answered
+     * instead of the error: its server_error has no redirect, so the client gets no response for a pushed request
+     * which may have been used up.
+     *
+     * @throws \Throwable
+     */
+    public function testAnswersAConsumptionWhichFailsInsteadOfTheRedirectedError(): void
+    {
+        $this->results[RequestUriRule::class] = self::PAR_REQUEST_URI;
+        $failure = OidcServerException::serverError('The consumption could not be confirmed.');
+        $this->pushedAuthorizationRequestRepositoryMock->method('consume')->willThrowException($failure);
+        $sut = $this->sut();
+        $sut->enableGrantType($this->failingGrantType(
+            OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE),
+        ));
+
+        try {
+            $sut->validateAuthorizationRequest($this->requestMock);
+            $this->fail('The failure must be answered.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame($failure, $exception);
+            $this->assertFalse($exception->hasRedirect());
+        }
+    }
+
+
+    /**
+     * An error with no redirect is answered to the user agent, not to the client, so it is no response to the
+     * request, and the pushed request stays usable.
+     *
+     * @throws \Throwable
+     */
+    public function testUsesNothingUpForAnErrorWhichIsNotRedirected(): void
+    {
+        $this->results[RequestUriRule::class] = self::PAR_REQUEST_URI;
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->never())->method('consume');
+        $error = OidcServerException::serverError('A fault of the OP.');
+        $sut = $this->sut();
+        $sut->enableGrantType($this->failingGrantType($error));
+
+        try {
+            $sut->validateAuthorizationRequest($this->requestMock);
+            $this->fail('The request must be answered with the error.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame($error, $exception);
+            $this->assertFalse($exception->hasRedirect());
+        }
+    }
+
+
+    /**
+     * A request which was not pushed has nothing to use up, and its redirected error is answered as it is.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('requestUriOfNoPushedRequestProvider')]
+    public function testUsesNothingUpForARedirectedErrorOfARequestWhichWasNotPushed(?string $requestUri): void
+    {
+        if ($requestUri !== null) {
+            $this->results[RequestUriRule::class] = $requestUri;
+        }
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->never())->method('consume');
+        $error = OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE);
+        $sut = $this->sut();
+        $sut->enableGrantType($this->failingGrantType($error));
+
+        try {
+            $sut->validateAuthorizationRequest($this->requestMock);
+            $this->fail('The request must be answered with the error.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame($error, $exception);
+            $this->assertTrue($exception->hasRedirect());
+            $this->assertSame(self::REDIRECT_URI, $exception->getRedirectUri());
+        }
+    }
+
+
+    public static function requestUriOfNoPushedRequestProvider(): array
+    {
+        return [
+            'a Request Object by reference' => ['https://rp.example.org/request.jwt'],
+            'no request_uri' => [null],
+        ];
+    }
+
+
+    /**
+     * A rule which fails before the redirect URI is established is answered to the user agent, so the pushed
+     * request the user agent came with is not used up.
+     *
+     * @throws \Throwable
+     */
+    public function testUsesNothingUpForARuleWhichFailsBeforeTheRedirectUriIsEstablished(): void
+    {
+        $this->requestMock->method('getQueryParams')->willReturn(['request_uri' => self::PAR_REQUEST_URI]);
+        $this->results[RequestUriRule::class] = self::PAR_REQUEST_URI;
+        $this->ruleException = OidcServerException::invalidRequest(
+            'client_id',
+            redirectUri: self::REDIRECT_URI,
+            state: self::STATE,
+        );
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->never())->method('consume');
+
+        $this->expectException(BadRequest::class);
+
+        $this->sut()->validateAuthorizationRequest($this->requestMock);
+    }
+
+
+    /**
+     * The rules manager keeps one result bag, and RequestUriRule adds no result for a request without a
+     * request_uri, so a server which validates one request after another checks each from an empty bag: the
+     * redirected error of a request which was not pushed uses nothing up, not the pushed request of the request
+     * validated before it (which is still to be answered, after the login, say).
+     *
+     * @throws \Throwable
+     */
+    public function testUsesNothingUpOfARequestValidatedBeforeForTheErrorOfAnother(): void
+    {
+        $rules = [];
+        foreach (
+            [
+                StateRule::class => self::STATE,
+                ClientRule::class => 'client',
+                RequestUriRule::class => null,
+                ClientRedirectUriRule::class => self::REDIRECT_URI,
+                ResponseModeRule::class => new QueryResponseMode(),
+                ResponseTypeRule::class => null,
+            ] as $key => $value
+        ) {
+            $ruleStub = $this->createStub(RequestRuleInterface::class);
+            $ruleStub->method('getKey')->willReturn($key);
+            $ruleStub->method('checkRule')->willReturnCallback(
+                static function (ServerRequestInterface $request) use ($key, $value): ?Result {
+                    if ($key === RequestUriRule::class) {
+                        $requestUri = $request->getQueryParams()['request_uri'] ?? null;
+
+                        return $requestUri === null ? null : new Result($key, $requestUri);
+                    }
+
+                    return $value === null ? null : new Result($key, $value);
+                },
+            );
+            $rules[] = $ruleStub;
+        }
+        $pushedRequestStub = $this->createStub(ServerRequestInterface::class);
+        $pushedRequestStub->method('getQueryParams')->willReturn(['request_uri' => self::PAR_REQUEST_URI]);
+        $otherRequestStub = $this->createStub(ServerRequestInterface::class);
+        $otherRequestStub->method('getQueryParams')->willReturn([]);
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->never())->method('consume');
+        $error = OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE);
+        $grantTypeMock = $this->createMockForIntersectionOfInterfaces([
+            GrantTypeInterface::class,
+            AuthorizationValidatableWithRequestRules::class,
+        ]);
+        $grantTypeMock->method('getIdentifier')->willReturn('authorization_code');
+        $grantTypeMock->method('canRespondToAuthorizationRequest')->willReturn(true);
+        $grantTypeMock->method('validateAuthorizationRequestWithRequestRules')->willReturnCallback(
+            function (ServerRequestInterface $request) use ($pushedRequestStub, $error): AuthorizationRequest {
+                return $request === $pushedRequestStub ? new AuthorizationRequest() : throw $error;
+            },
+        );
+        /** @var \League\OAuth2\Server\Grant\GrantTypeInterface $grantTypeMock */
+        $sut = $this->sut(new RequestRulesManager($rules, $this->loggerServiceMock));
+        $sut->enableGrantType($grantTypeMock);
+
+        $pushedAuthorizationRequest = $sut->validateAuthorizationRequest($pushedRequestStub);
+        $this->assertInstanceOf(AuthorizationRequest::class, $pushedAuthorizationRequest);
+        $this->assertSame(self::PAR_REQUEST_URI, $pushedAuthorizationRequest->getPushedAuthorizationRequestUri());
+
+        try {
+            $sut->validateAuthorizationRequest($otherRequestStub);
+            $this->fail('The request must be answered with the error.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame($error, $exception);
+            $this->assertTrue($exception->hasRedirect());
+        }
+    }
+
+
+    /**
+     * The controller's own redirected error, such as the login_required of an id_token_hint which does not match
+     * the End-User, uses the pushed request up the same way, before it is thrown.
+     *
+     * @throws \Throwable
+     */
+    public function testUsesUpThePushedRequestOfARequestBeforeARedirectedErrorIsThrownForIt(): void
+    {
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->once())->method('consume')
+            ->with(self::PAR_REQUEST_URI)
+            ->willReturn(true);
+
+        $this->sut()->consumePushedAuthorizationRequestBeforeAnError(
+            $this->pushedAuthorizationRequest(),
+            OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE),
+        );
+    }
+
+
+    /**
+     * @throws \Throwable
+     */
+    public function testRefusesARedirectedErrorOfARequestWhosePushedRequestIsUsedUpAlready(): void
+    {
+        $this->pushedAuthorizationRequestRepositoryMock->method('consume')->willReturn(false);
+
+        $this->expectException(BadRequest::class);
+        $this->expectExceptionMessageMatches('/already been used/');
+
+        $this->sut()->consumePushedAuthorizationRequestBeforeAnError(
+            $this->pushedAuthorizationRequest(),
+            OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE),
+        );
+    }
+
+
+    /**
+     * The controller's error is not thrown when the consumption fails: the failure is, with no redirect.
+     *
+     * @throws \Throwable
+     */
+    public function testAnswersAConsumptionWhichFailsInsteadOfTheRedirectedErrorOfARequest(): void
+    {
+        $failure = OidcServerException::serverError('The consumption could not be confirmed.');
+        $this->pushedAuthorizationRequestRepositoryMock->method('consume')->willThrowException($failure);
+
+        try {
+            $this->sut()->consumePushedAuthorizationRequestBeforeAnError(
+                $this->pushedAuthorizationRequest(),
+                OidcServerException::loginRequired(null, self::REDIRECT_URI, null, self::STATE),
+            );
+            $this->fail('The failure must be answered.');
+        } catch (OAuthServerException $exception) {
+            $this->assertSame($failure, $exception);
+            $this->assertFalse($exception->hasRedirect());
+        }
+    }
+
+
+    /**
+     * Nothing to use up for an error with no redirect, nor for a request which was not pushed.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('errorWhichUsesNothingUpProvider')]
+    public function testUsesNothingUpOfARequestForAnErrorWhichIsNoResponseToIt(
+        ?string $requestUri,
+        ?string $redirectUri,
+    ): void {
+        $this->pushedAuthorizationRequestRepositoryMock->expects($this->never())->method('consume');
+
+        $this->sut()->consumePushedAuthorizationRequestBeforeAnError(
+            $this->pushedAuthorizationRequest($requestUri),
+            OidcServerException::loginRequired(null, $redirectUri, null, self::STATE),
+        );
+    }
+
+
+    public static function errorWhichUsesNothingUpProvider(): array
+    {
+        return [
+            'an error with no redirect' => [self::PAR_REQUEST_URI, null],
+            'a request which was not pushed' => [null, self::REDIRECT_URI],
+        ];
     }
 
 

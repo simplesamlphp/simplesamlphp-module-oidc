@@ -245,7 +245,12 @@ class AuthorizationController
      * This runs before the End-User is resolved and associated with the client, so a mismatch does not leave a
      * relying party association behind.
      *
+     * The error is the response to the request, so a Pushed Authorization Request it was made with is used up first
+     * (AuthorizationServer::consumePushedAuthorizationRequestBeforeAnError()).
+     *
      * @param array<array-key,mixed>|null $state
+     * @throws \SimpleSAML\Error\BadRequest when the consumption is refused (the pushed request has had its
+     * response already, say, or can no longer be completed)
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     protected function validateIdTokenHint(AuthorizationRequest $authorizationRequest, ?array $state): void
@@ -268,13 +273,16 @@ class AuthorizationController
             ['client_id' => $authorizationRequest->getClient()->getIdentifier()],
         );
 
-        throw OidcServerException::loginRequired(
+        $error = OidcServerException::loginRequired(
             'Authenticated End-User does not match the id_token_hint subject.',
             $this->resolveRedirectUri($authorizationRequest),
             null,
             $authorizationRequest->getState(),
             $this->responseModeResolver->forOptionalMode($authorizationRequest->getResponseMode()),
         );
+        $this->authorizationServer->consumePushedAuthorizationRequestBeforeAnError($authorizationRequest, $error);
+
+        throw $error;
     }
 
 

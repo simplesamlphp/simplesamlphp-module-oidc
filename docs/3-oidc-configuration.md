@@ -185,7 +185,7 @@ Everything else is your choice, with these trade-offs:
   clock (the key `symfony_check_support_time`), which runs before each claim.
 
 A code is redeemed once even when two requests race for it, a pushed
-authorization request yields one authorization response, and an issuer state
+authorization request yields at most one response to the client, and an issuer state
 is spent once, except in the windows above, or when the backend itself loses a key (a Redis failover which
 drops recent writes, a Memcached server lost from the pool), the limit of any
 lock on these backends. A Memcached lock store which reports a failure as a
@@ -412,7 +412,8 @@ neither of the other cases.
   bound to its client ID only, as before, and deleted with its client: by the
   foreign key on MySQL and PostgreSQL, and by the module on SQLite, where
   SimpleSAMLphp's database layer does not turn foreign keys on.
-- A request URI yields one authorization response, through the lock store, as
+- A request URI yields at most one response to the client (the authorization
+  response, or an error sent to its redirect URI), through the lock store, as
   a code is redeemed once, with the same limits (above). Its consumption is
   written to the cache and read back before the response is sent; when that
   can not be confirmed, no response is sent (`server_error`).
@@ -1386,6 +1387,20 @@ It authenticates the client the same way as the token endpoint (including
 validates the pushed parameters, stores them, and returns a
 JSON response with the generated `request_uri` and an `expires_in` value. Errors
 are returned as JSON (token-endpoint style); the endpoint never redirects.
+
+A `request_uri` yields at most one response at the authorization endpoint:
+the authorization response, or an error sent to the client's redirect URI,
+such as `login_required` for `prompt=none` without a session, or
+`access_denied` when the End-User cancels. The OP uses the pushed request up
+before it answers, so of several uses of it, from other tabs or a replay, only
+the one which uses it up answers the client; a use which finds it used up gets
+an error page instead. An error shown to the user agent instead of being sent
+to the redirect URI, such as one for a request whose client or redirect URI
+could not be established, uses nothing up. A failure in using the pushed
+request up, or after that while the OP answers the client, is the exception:
+the pushed request may be used up by then. With pushed requests kept in the
+cache only, all of this holds within the limits described in
+[Pushed authorization requests in the cache only](#pushed-authorization-requests-in-the-cache-only).
 
 A pushed request is used as it was pushed. When the client sends the user
 agent to the authorization endpoint with the `request_uri`, the OP takes the

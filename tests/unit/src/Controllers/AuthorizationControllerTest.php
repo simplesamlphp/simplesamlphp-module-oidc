@@ -17,6 +17,7 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use SimpleSAML\Auth\ProcessingChain;
 use SimpleSAML\Auth\State;
+use SimpleSAML\Error\BadRequest;
 use SimpleSAML\Module\oidc\Bridges\PsrHttpBridge;
 use SimpleSAML\Module\oidc\Bridges\SspBridge;
 use SimpleSAML\Module\oidc\Bridges\SspBridge\Locale;
@@ -935,6 +936,109 @@ class AuthorizationControllerTest extends TestCase
         $this->expectExceptionMessage('End-User is not already authenticated.');
 
         ($this->mock())($this->serverRequestStub);
+    }
+
+
+    /**
+     * The login_required of a subject mismatch is the response to the request, so a pushed request it was made with
+     * is used up first (by the authorization server), and the error then answered as it was made, before the user is
+     * resolved.
+     *
+     * @throws \Throwable
+     */
+    public function testUsesUpThePushedRequestBeforeASubjectMismatchIsAnswered(): void
+    {
+        $this->arrangeASubjectMismatch();
+        $consumedFor = [];
+        $authorizationServerMock = $this->createMock(AuthorizationServer::class);
+        $authorizationServerMock->expects($this->once())->method('consumePushedAuthorizationRequestBeforeAnError')
+            ->with($this->authorizationRequestMock, $this->isInstanceOf(OidcServerException::class))
+            ->willReturnCallback(
+                function (AuthorizationRequest $request, OAuthServerException $error) use (&$consumedFor): void {
+                    $consumedFor[] = [$request, $error];
+                },
+            );
+        $this->authenticationServiceStub->expects($this->never())->method('getAuthenticateUser');
+
+        try {
+            ($this->mock(authorizationServer: $authorizationServerMock))($this->serverRequestStub);
+            $this->fail('A subject mismatch must not be authorized.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame([[$this->authorizationRequestMock, $exception]], $consumedFor);
+            $this->assertSame('login_required', $exception->getErrorType());
+            $this->assertTrue($exception->hasRedirect());
+        }
+    }
+
+
+    /**
+     * A pushed request which has had its response already gets no second one: the user agent is refused instead.
+     *
+     * @throws \Throwable
+     */
+    public function testRefusesASubjectMismatchOfAPushedRequestWhichIsUsedUpAlready(): void
+    {
+        $this->arrangeASubjectMismatch();
+        $refusal = new BadRequest('Pushed authorization request has already been used.');
+        $authorizationServerMock = $this->createMock(AuthorizationServer::class);
+        $authorizationServerMock->method('consumePushedAuthorizationRequestBeforeAnError')
+            ->willThrowException($refusal);
+        $this->authenticationServiceStub->expects($this->never())->method('getAuthenticateUser');
+
+        $this->expectExceptionObject($refusal);
+
+        ($this->mock(authorizationServer: $authorizationServerMock))($this->serverRequestStub);
+    }
+
+
+    /**
+     * A consumption which can not be confirmed is answered in the error's place, through the endpoint: its
+     * server_error, with no redirect, goes to the user agent as it is, so the client gets no login_required for a
+     * pushed request which may have been used up.
+     *
+     * @throws \Throwable
+     */
+    public function testAnswersAConsumptionWhichFailsOnASubjectMismatchToTheUserAgent(): void
+    {
+        $this->arrangeASubjectMismatch();
+        $psrHttpFactoryStub = $this->createStub(PsrHttpFactory::class);
+        $psrHttpFactoryStub->method('createRequest')->willReturn($this->serverRequestStub);
+        $this->psrHttpBridgeMock->method('getPsrHttpFactory')->willReturn($psrHttpFactoryStub);
+        $this->moduleConfigStub->method('getIssuer')->willReturn(self::OIDC_OP_METADATA['issuer']);
+        $failure = OidcServerException::serverError('The consumption could not be confirmed.');
+        $expectedPayload = $failure->getPayload();
+        $authorizationServerMock = $this->createMock(AuthorizationServer::class);
+        $authorizationServerMock->expects($this->once())->method('consumePushedAuthorizationRequestBeforeAnError')
+            ->willThrowException($failure);
+        $this->authenticationServiceStub->expects($this->never())->method('getAuthenticateUser');
+        $this->captureTheErrorGivenToTheResponder();
+
+        $this->mock(authorizationServer: $authorizationServerMock)->authorization($this->symfonyRequestMock);
+
+        $this->assertSame($failure, $this->errorGivenToTheResponder);
+        $this->assertFalse($failure->hasRedirect());
+        $this->assertSame($expectedPayload, $failure->getPayload());
+    }
+
+
+    private function arrangeASubjectMismatch(): void
+    {
+        $clientStub = $this->createStub(ClientEntityInterface::class);
+        $clientStub->method('getIdentifier')->willReturn('clientid');
+
+        $this->authorizationRequestMock->method('getIdTokenHintSubject')->willReturn('subject-a');
+        $this->authorizationRequestMock->method('getClient')->willReturn($clientStub);
+        $this->authorizationRequestMock->method('getPushedAuthorizationRequestUri')
+            ->willReturn('urn:ietf:params:oauth:request_uri:abc123');
+        $this->authorizationRequestMock->method('getRedirectUri')->willReturn('https://rp.example.org/cb');
+
+        $this->serverRequestStub->method('getQueryParams')->willReturn([ProcessingChain::AUTHPARAM => '123']);
+
+        $this->authenticationServiceStub->method('manageState')->willReturn($this->state);
+        $this->authenticationServiceStub
+            ->method('getAuthorizationRequestFromState')
+            ->willReturn($this->authorizationRequestMock);
+        $this->authenticationServiceStub->method('subjectMatchesAttributes')->willReturn(false);
     }
 
 
