@@ -397,11 +397,10 @@ neither of the other cases.
   `session.state.timeout`, as configured when the request was pushed (after a
   login or a consent page, for instance). The cache keeps the request a minute
   longer, a retention margin no authorization can use. A completion after the
-  deadline is refused (HTTP 400, "Pushed authorization
-  request has already been used."): SimpleSAMLphp renews a saved state's
-  timeout each time it saves it, so a long chain of pages can outlive the
-  deadline. The database mode refuses such a completion too, once the cleaner
-  has removed the row.
+  deadline is refused with an error page, as a request URI used up already is:
+  SimpleSAMLphp renews a saved state's timeout each time it saves it, so a long
+  chain of pages can outlive the deadline. The database mode refuses such a
+  completion too, once the cleaner has removed the row.
 - A request is bound to the registration of the client which pushed it: once
   that client is deleted, or deleted and registered again under the same ID,
   the request can neither start nor complete an authorization, within the
