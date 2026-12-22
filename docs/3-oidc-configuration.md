@@ -409,8 +409,9 @@ neither of the other cases.
   again within the same second as the old one, and a cached copy of the
   deleted client, which lets the request through while it lasts. A request
   stored in the database, in the database mode or by the fallback below, is
-  bound to its client ID only, as before: MySQL and PostgreSQL delete it with
-  its client.
+  bound to its client ID only, as before, and deleted with its client: by the
+  foreign key on MySQL and PostgreSQL, and by the module on SQLite, where
+  SimpleSAMLphp's database layer does not turn foreign keys on.
 - A request URI yields one authorization response, through the lock store, as
   a code is redeemed once, with the same limits (above). Its consumption is
   written to the cache and read back before the response is sent; when that

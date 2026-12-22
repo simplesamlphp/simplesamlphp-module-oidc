@@ -333,6 +333,11 @@ class DatabaseMigration
             $this->version20261211000001();
             $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261211000001')");
         }
+
+        if (!in_array('20261221000001', $versions, true)) {
+            $this->version20261221000001();
+            $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261221000001')");
+        }
     }
 
 
@@ -1611,6 +1616,53 @@ EOT
                 'ALTER TABLE ' . $this->database->applyPrefix($table) . ' ' . implode(', ', $modifications),
             );
         }
+    }
+
+
+    /**
+     * Delete the pushed authorization requests, authorization codes and access tokens of clients which no longer
+     * exist, and the refresh tokens whose access token is gone.
+     *
+     * SQLite enforces foreign keys only on a connection which turns them on, which SimpleSAML\Database does not, so
+     * a client deleted there left these rows behind, and a client created again under its ID could use them until
+     * they expired. Deleting a client now deletes them as well (ClientRepository::delete()). On MySQL and PostgreSQL
+     * the foreign keys took them with the client, so the tables are not searched there. The refresh tokens go last:
+     * every one whose access token's row is gone by then, as the foreign key would have taken it, whichever deletion
+     * took the access token. That is all this guarantees for a node still on the previous version which deletes a
+     * client while this runs: a client it deletes after the access tokens' sweep keeps its rows, as before the fix.
+     * Nor does it reach a refresh token a request in progress writes afterwards:
+     * RefreshTokenRepository::persistNewRefreshToken() gives the access token its row in a statement of its own,
+     * before the refresh token's, so one deleted in between is not there to refuse it, as SQLite refuses nothing; a
+     * client deleted after this runs can leave one the same way (ClientRepository::delete()). Deleting is
+     * repeatable, so an interrupted run can run again.
+     *
+     * The rows record the client ID only, so those of a deleted client whose ID a client has been created under since
+     * can not be told from that client's own, and are kept.
+     */
+    private function version20261221000001(): void
+    {
+        if ($this->database->getDriver() !== self::DRIVER_SQLITE) {
+            return;
+        }
+
+        $clientTableName = $this->database->applyPrefix(ClientRepository::TABLE_NAME);
+        $accessTokenTableName = $this->database->applyPrefix(AccessTokenRepository::TABLE_NAME);
+
+        $this->database->write(
+            'DELETE FROM ' . $this->database->applyPrefix(PushedAuthorizationRequestRepository::TABLE_NAME) .
+            " WHERE client_id NOT IN (SELECT id FROM $clientTableName)",
+        );
+        $this->database->write(
+            'DELETE FROM ' . $this->database->applyPrefix(AuthCodeRepository::TABLE_NAME) .
+            " WHERE client_id NOT IN (SELECT id FROM $clientTableName)",
+        );
+        $this->database->write(
+            "DELETE FROM $accessTokenTableName WHERE client_id NOT IN (SELECT id FROM $clientTableName)",
+        );
+        $this->database->write(
+            'DELETE FROM ' . $this->database->applyPrefix(RefreshTokenRepository::TABLE_NAME) .
+            " WHERE access_token_id NOT IN (SELECT id FROM $accessTokenTableName)",
+        );
     }
 
 

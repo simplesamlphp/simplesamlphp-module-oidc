@@ -718,6 +718,18 @@ of a deleted client, stayed allowed until the cached answer expired. On SQLite,
 deleting a client also left its allowed origins in the database, still allowed
 for good: deleting a client now deletes them as well, and a migration deletes
 those left behind by clients deleted earlier.
+- On SQLite, deleting a client also left its authorization codes, access tokens
+and refresh tokens in the database, because SQLite enforces foreign keys only
+on a connection which turns them on, which SimpleSAMLphp's database layer does
+not. A client created again under the same client ID could use them until they
+expired. Deleting a client now deletes them as well, and a migration deletes
+those left behind by clients deleted earlier, unless a client has been created
+under the same client ID since: the rows record the client ID only, so they can
+not be told from that client's own. On MySQL and PostgreSQL the foreign keys
+deleted them with the client already. The migration runs once, so on SQLite
+delete no client on a node still running the previous version from the time the
+migration starts until every node runs this version: such a deletion can leave
+the client's rows behind, as before.
 - A client is now found only by its client ID exactly as registered, letter
 case included, whatever the database. MySQL and MariaDB compare the client
 table's IDs case-insensitively by default, so a request naming a client in

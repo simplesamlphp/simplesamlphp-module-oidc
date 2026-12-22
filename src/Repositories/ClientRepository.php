@@ -15,6 +15,7 @@ use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use Throwable;
 
 /**
  * Every query here reads the database primary rather than a secondary, which may not have a client registered or
@@ -25,6 +26,8 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
     final public const string TABLE_NAME = 'oidc_client';
 
     private const string DRIVER_MYSQL = 'mysql';
+
+    private const string DRIVER_SQLITE = 'sqlite';
 
 
     public function __construct(
@@ -545,14 +548,24 @@ EOS
      * the origin of a deleted client is refused from then on. On MySQL and PostgreSQL the foreign key takes the
      * origins with the client, which is why they are read first: nothing is left afterwards to say which answers to
      * clear. SQLite enforces foreign keys only on a connection which turns them on, which SimpleSAML\Database does
-     * not, so the origins are deleted here as well. Only those of a client this deleted, though: the origins of a
-     * client this did not delete are kept.
+     * not, so the origins are deleted here as well, and on SQLite the client's other rows too
+     * (self::deleteWhatGoesWithADeletedClient()). Only when this deleted the client's row, though: when it deleted
+     * none, nothing else is deleted. The rest is matched by the client ID alone, so a client registered again under
+     * the ID between the two deletions (SimpleSAML\Database has no transactions) loses what was written for it by
+     * then.
      *
-     * The cached answers and the cached client are cleared even when deleting the origins fails, by which time the
-     * client is gone: a cached client would still be authenticated until it expired. So they are when no row is
-     * deleted: a cached copy of the client is stale then.
+     * The cached answers and the cached client are cleared even when deleting the origins or the other rows fails,
+     * by which time the client is gone: a cached client would still be authenticated until it expired. So they are
+     * when no row is deleted: a cached copy of the client is stale then. The cached client is cleared as soon as its
+     * row is deleted too, before the rest, which on SQLite searches the token tables: a lookup meanwhile would find
+     * the copy. A lookup racing the deletion may cache the client again: the clearing at the end removes a copy
+     * cached by then, but not one which a lookup that read the row before the deletion caches only after it, which
+     * lasts until it expires, as after any change of a client. The answers and the client are cleared at the end
+     * each even when clearing the other fails, and the first failure, of the deletions or the clearings, is thrown
+     * once all were attempted; later ones are not reported.
      *
      * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
+     * @throws \Throwable when deleting the client, its origins or its other rows, or clearing a cached copy, fails
      */
     public function delete(ClientEntityInterface $client, ?string $owner = null): void
     {
@@ -570,18 +583,103 @@ EOS
             $owner,
         );
 
+        $failure = null;
+        $isDeleted = false;
+
         try {
             $isDeleted = (int) $this->database->write($sqlQuery, $params) > 0;
             if ($isDeleted) {
-                $this->allowedOriginRepository->delete($client->getIdentifier());
+                $this->deleteWhatGoesWithADeletedClient($client);
             }
-        } finally {
+        } catch (Throwable $exception) {
+            $failure = $exception;
+        }
+
+        try {
             $this->allowedOriginRepository->clearCache($allowedOrigins);
+        } catch (Throwable $exception) {
+            $failure ??= $exception;
+        }
+
+        try {
             $this->deleteFromCache($client);
+        } catch (Throwable $exception) {
+            $failure ??= $exception;
+        }
+
+        if ($failure !== null) {
+            throw $failure;
         }
 
         if (!$isDeleted) {
             throw new ClientNotFoundException('Client not found.');
+        }
+    }
+
+
+    /**
+     * Deletes what goes with a deleted client: its cached copy first, then its allowed origins, and on SQLite the rows
+     * which the foreign keys of MySQL and PostgreSQL take with it: its pushed authorization requests, its
+     * authorization codes, and its access tokens with their refresh tokens. SQLite enforces foreign keys only on a
+     * connection which turns them on, which SimpleSAML\Database does not, so these rows stayed there after their
+     * client was deleted, and a client created again under its ID could use them until they expired: a row records
+     * the client's ID only, not which registration of it it was issued to. On MySQL and PostgreSQL the foreign keys
+     * have deleted them with the client's row, and nothing is left to delete.
+     *
+     * The refresh tokens are found by their access tokens, so they are deleted first. Each is deleted, and the cached
+     * copy dropped, even when another of them fails, and the first failure is then thrown.
+     *
+     * These deletions follow the client's, in statements of their own (SimpleSAML\Database has no transactions): a
+     * code or token which a request already under way issues for the client after them is still written, as SQLite
+     * refuses no such row, where MySQL and PostgreSQL refuse it while no client has the ID (their foreign keys match
+     * a client registered again under it, as the rows record the ID only). A refresh token written that way between
+     * the two token deletions is left without its access token's row, so RefreshTokenRepository::findById() finds
+     * it only while a copy of its access token is kept in the protocol cache: read from its own row or copy, the
+     * refresh token gives only its access token's ID, which is looked up through AccessTokenRepository::findById(),
+     * or in the database alone while access tokens are kept in the cache only, so not found then. No deletion of a
+     * client clears such copies on any database; removeExpired() deletes the refresh token once it expires.
+     *
+     * @throws \Throwable
+     */
+    private function deleteWhatGoesWithADeletedClient(ClientEntityInterface $client): void
+    {
+        $clientId = $client->getIdentifier();
+        $failure = null;
+
+        try {
+            $this->deleteFromCache($client);
+        } catch (Throwable $exception) {
+            $failure = $exception;
+        }
+
+        try {
+            $this->allowedOriginRepository->delete($clientId);
+        } catch (Throwable $exception) {
+            $failure ??= $exception;
+        }
+
+        if ($this->database->getDriver() === self::DRIVER_SQLITE) {
+            $accessTokenTableName = $this->database->applyPrefix(AccessTokenRepository::TABLE_NAME);
+            $statements = [
+                "DELETE FROM {$this->database->applyPrefix(PushedAuthorizationRequestRepository::TABLE_NAME)} " .
+                'WHERE client_id = :client_id',
+                "DELETE FROM {$this->database->applyPrefix(AuthCodeRepository::TABLE_NAME)} " .
+                'WHERE client_id = :client_id',
+                "DELETE FROM {$this->database->applyPrefix(RefreshTokenRepository::TABLE_NAME)} " .
+                "WHERE access_token_id IN (SELECT id FROM $accessTokenTableName WHERE client_id = :client_id)",
+                "DELETE FROM $accessTokenTableName WHERE client_id = :client_id",
+            ];
+            foreach ($statements as $statement) {
+                try {
+                    $this->database->write($statement, ['client_id' => $clientId]);
+                } catch (Throwable $exception) {
+                    $failure ??= $exception;
+                }
+            }
+        }
+
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 

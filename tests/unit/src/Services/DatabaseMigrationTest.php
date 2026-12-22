@@ -9,6 +9,7 @@ use PDOStatement;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
@@ -17,6 +18,7 @@ use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Repositories\CredentialOfferRepository;
 use SimpleSAML\Module\oidc\Repositories\IssuerStateRepository;
+use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
 use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
 use SimpleSAML\Module\oidc\Repositories\StatusListEntryRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
@@ -43,6 +45,8 @@ class DatabaseMigrationTest extends TestCase
     protected const string OFFER_CLAIMS_VERSION = '20261109000001';
 
     protected const string CREDENTIAL_OFFER_VERSION = '20261111000001';
+
+    protected const string ORPHANED_CLIENT_ROWS_VERSION = '20261221000001';
 
 
     protected Database $database;
@@ -160,6 +164,129 @@ class DatabaseMigrationTest extends TestCase
             [['client_id' => 'remaining-client', 'origin' => 'https://remaining.example.org']],
             $this->database->read("SELECT client_id, origin FROM $allowedOriginTableName")->fetchAll(PDO::FETCH_ASSOC),
         );
+    }
+
+
+    /**
+     * SQLite enforced no foreign key, so a client deleted before this version left its pushed requests, codes and
+     * tokens behind, and a client created again under its ID could use them until they expired. A refresh token
+     * goes with its access token, and so does one whose access token is gone for another reason, as the foreign key
+     * would have taken it. The rows are live, so that what goes is not left to their expiry.
+     *
+     * @throws \Exception
+     */
+    public function testDeletesThePushedRequestsCodesAndTokensOfClientsWhichNoLongerExist(): void
+    {
+        // A database of its own: the other tests here share one, whose rows this version would delete, and read
+        // whole tables.
+        $this->database = Database::getInstance(Configuration::loadFromArray([
+            'database.dsn' => 'sqlite::memory:',
+            'database.username' => null,
+            'database.password' => null,
+            'database.prefix' => 'orphaned_rows_test_',
+            'database.persistent' => false,
+            'database.secondaries' => [],
+        ]));
+        $migration = new DatabaseMigration($this->database);
+        $migration->migrate();
+
+        $this->database->write(
+            'INSERT INTO ' . $this->database->applyPrefix(ClientRepository::TABLE_NAME) .
+            ' (id, secret, name, description, redirect_uri, scopes) ' .
+            "VALUES ('client-with-rows', 'secret', 'Remaining', 'A client still there', '[]', '[]')",
+        );
+        foreach (['client-with-rows', 'client-deleted-with-rows'] as $clientId) {
+            $this->database->write(
+                'INSERT INTO ' . $this->database->applyPrefix(PushedAuthorizationRequestRepository::TABLE_NAME) .
+                " (request_uri, client_id, parameters, expires_at) VALUES ('request-of-$clientId', '$clientId', " .
+                "'{}', '2099-01-01 00:00:00')",
+            );
+            $this->database->write(
+                'INSERT INTO ' . $this->database->applyPrefix(AuthCodeRepository::TABLE_NAME) .
+                " (id, expires_at, user_id, client_id, redirect_uri) VALUES ('code-of-$clientId', " .
+                "'2099-01-01 00:00:00', 'user', '$clientId', 'https://rp.example.org/callback')",
+            );
+            $this->database->write(
+                'INSERT INTO ' . $this->database->applyPrefix(AccessTokenRepository::TABLE_NAME) .
+                " (id, expires_at, user_id, client_id) VALUES ('access-token-of-$clientId', " .
+                "'2099-01-01 00:00:00', 'user', '$clientId')",
+            );
+            $this->database->write(
+                'INSERT INTO ' . $this->database->applyPrefix(RefreshTokenRepository::TABLE_NAME) .
+                " (id, expires_at, access_token_id) VALUES ('refresh-token-of-$clientId', " .
+                "'2099-01-01 00:00:00', 'access-token-of-$clientId')",
+            );
+        }
+        $this->database->write(
+            'INSERT INTO ' . $this->database->applyPrefix(RefreshTokenRepository::TABLE_NAME) .
+            " (id, expires_at, access_token_id) VALUES ('refresh-token-of-a-gone-access-token', " .
+            "'2099-01-01 00:00:00', 'gone-access-token')",
+        );
+        $this->database->write(
+            'DELETE FROM ' . $this->database->applyPrefix('oidc_migration_versions') . ' WHERE version = :version',
+            ['version' => self::ORPHANED_CLIENT_ROWS_VERSION],
+        );
+
+        $migration->migrate();
+
+        $this->assertTrue($migration->isMigrated());
+        $this->assertSame(
+            [
+                PushedAuthorizationRequestRepository::TABLE_NAME => ['request-of-client-with-rows'],
+                AuthCodeRepository::TABLE_NAME => ['code-of-client-with-rows'],
+                AccessTokenRepository::TABLE_NAME => ['access-token-of-client-with-rows'],
+                RefreshTokenRepository::TABLE_NAME => ['refresh-token-of-client-with-rows'],
+            ],
+            [
+                PushedAuthorizationRequestRepository::TABLE_NAME =>
+                    $this->idsIn(PushedAuthorizationRequestRepository::TABLE_NAME, 'request_uri'),
+                AuthCodeRepository::TABLE_NAME => $this->idsIn(AuthCodeRepository::TABLE_NAME),
+                AccessTokenRepository::TABLE_NAME => $this->idsIn(AccessTokenRepository::TABLE_NAME),
+                RefreshTokenRepository::TABLE_NAME => $this->idsIn(RefreshTokenRepository::TABLE_NAME),
+            ],
+        );
+    }
+
+
+    /**
+     * @return array<string,array{string}>
+     */
+    public static function driversEnforcingForeignKeys(): array
+    {
+        return ['MySQL' => ['mysql'], 'PostgreSQL' => ['pgsql']];
+    }
+
+
+    /**
+     * On MySQL and PostgreSQL the foreign keys took a deleted client's rows with it, so the version reads and deletes
+     * nothing there: it would search large token tables for nothing.
+     *
+     * @throws \ReflectionException
+     */
+    #[DataProvider('driversEnforcingForeignKeys')]
+    public function testLeavesTheRowsOfDeletedClientsToTheForeignKeysWhereTheyAreEnforced(string $driver): void
+    {
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('getDriver')->willReturn($driver);
+        $databaseMock->method('applyPrefix')->willReturnCallback($this->database->applyPrefix(...));
+        $databaseMock->expects($this->never())->method('write');
+        $databaseMock->expects($this->never())->method('read');
+        $databaseMock->expects($this->never())->method('readPrimary');
+
+        (new ReflectionMethod(DatabaseMigration::class, 'version' . self::ORPHANED_CLIENT_ROWS_VERSION))
+            ->invoke(new DatabaseMigration($databaseMock));
+    }
+
+
+    /**
+     * @return list<string>
+     * @throws \Exception
+     */
+    private function idsIn(string $table, string $idColumn = 'id'): array
+    {
+        return $this->database
+            ->read("SELECT $idColumn FROM {$this->database->applyPrefix($table)} ORDER BY $idColumn")
+            ->fetchAll(PDO::FETCH_COLUMN, 0);
     }
 
 

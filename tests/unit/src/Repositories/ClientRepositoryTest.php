@@ -24,8 +24,12 @@ use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
+use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
+use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
+use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
@@ -38,7 +42,28 @@ class ClientRepositoryTest extends TestCase
     use LaggingSecondaryTestTrait;
 
 
+    /**
+     * The tables whose foreign keys take a client's rows with it on MySQL and PostgreSQL, besides its allowed
+     * origins (the refresh tokens through their access tokens), with the column naming a row and the start of the
+     * name self::seedTheRowsOfAClient() gives the row it seeds for a client.
+     */
+    private const array CLIENT_ROW_TABLES = [
+        PushedAuthorizationRequestRepository::TABLE_NAME => ['request_uri', 'request-of-'],
+        AuthCodeRepository::TABLE_NAME => ['id', 'code-of-'],
+        AccessTokenRepository::TABLE_NAME => ['id', 'access-token-of-'],
+        RefreshTokenRepository::TABLE_NAME => ['id', 'refresh-token-of-'],
+    ];
+
+
     protected ClientRepository $repository;
+
+    /**
+     * The clients self::seedTheRowsOfAClient() seeded rows for. Other test classes share the database, so only these
+     * rows are read and deleted here.
+     *
+     * @var list<string>
+     */
+    private array $clientsWithSeededRows = [];
 
     protected MockObject $clientEntityMock;
 
@@ -88,8 +113,17 @@ class ClientRepositoryTest extends TestCase
     {
         $database = Database::getInstance();
         $database->write('DELETE FROM ' . $this->repository->getTableName());
-        // SQLite enforces no foreign key here, so the clients' allowed origins stay unless deleted too.
+        // SQLite enforces no foreign key here, so the clients' allowed origins stay unless deleted too, and so do the
+        // rows seeded by seedTheRowsOfAClient().
         $database->write('DELETE FROM ' . $this->allowedOriginRepository->getTableName());
+        foreach (self::CLIENT_ROW_TABLES as $table => [$idColumn, $idStart]) {
+            foreach ($this->clientsWithSeededRows as $clientId) {
+                $database->write(
+                    "DELETE FROM {$database->applyPrefix($table)} WHERE $idColumn = :id",
+                    ['id' => $idStart . $clientId],
+                );
+            }
+        }
     }
 
 
@@ -849,10 +883,9 @@ class ClientRepositoryTest extends TestCase
         }
 
         $this->assertSame($failure, $caught);
-        $this->assertEqualsCanonicalizing(
-            [$sut->getCacheKey('client-whose-origins-fail'), $sut->getCacheKey('entity-whose-origins-fail')],
-            $clearedCacheKeys,
-        );
+        // Cleared as soon as the client's row is deleted, and again at the end (a racing lookup may cache it again).
+        $cacheKeys = [$sut->getCacheKey('client-whose-origins-fail'), $sut->getCacheKey('entity-whose-origins-fail')];
+        $this->assertEqualsCanonicalizing([...$cacheKeys, ...$cacheKeys], $clearedCacheKeys);
     }
 
 
@@ -868,6 +901,382 @@ class ClientRepositoryTest extends TestCase
             ['https://other-owner.example.org'],
             $this->allowedOriginRepository->get('client-of-another-owner'),
         );
+    }
+
+
+    /**
+     * SQLite, which this test runs on, enforces no foreign key unless the connection turns them on, so nothing takes
+     * a deleted client's pushed requests, codes and tokens with it, and a client created again under its ID could
+     * use them until they expired.
+     */
+    public function testDeletesThePushedRequestsCodesAndTokensOfADeletedClient(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-with-rows');
+        $this->repository->add($client);
+        $this->repository->add(self::getClient('client-kept'));
+        $this->seedTheRowsOfAClient($database, 'client-with-rows');
+        $this->seedTheRowsOfAClient($database, 'client-kept');
+
+        $this->repository->delete($client);
+
+        $this->assertSame($this->rowsOf('client-kept'), $this->rowsLeft($database, 'client-with-rows', 'client-kept'));
+    }
+
+
+    public function testKeepsThePushedRequestsCodesAndTokensOfAClientTheOwnerDoesNotHave(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-of-another-owner', owner: 'otherUser');
+        $this->repository->add($client);
+        $this->seedTheRowsOfAClient($database, 'client-of-another-owner');
+
+        $this->assertDeletionRefused($this->repository, $client, 'homer@example.com');
+
+        $this->assertSame(
+            $this->rowsOf('client-of-another-owner'),
+            $this->rowsLeft($database, 'client-of-another-owner'),
+        );
+    }
+
+
+    /**
+     * By the time deleting the origins fails, the client is gone, and what is left of it could be used by a client
+     * created again under its ID.
+     */
+    public function testDeletesThePushedRequestsCodesAndTokensOfADeletedClientWhenDeletingItsOriginsFails(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-whose-origins-fail');
+        $this->repository->add($client);
+        $this->seedTheRowsOfAClient($database, 'client-whose-origins-fail');
+
+        $failure = new Exception('The database refused to delete the origins.');
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willThrowException($failure);
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $database,
+            null,
+            $this->clientEntityFactoryMock,
+            new AllowedOriginRepository(new ModuleConfig(), $databaseMock, null),
+        );
+
+        $caught = null;
+        try {
+            $sut->delete($client);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($failure, $caught);
+        $this->assertSame($this->rowsOf(), $this->rowsLeft($database, 'client-whose-origins-fail'));
+    }
+
+
+    /**
+     * A kind of row whose deletion fails does not keep the others: what is left of the client could be used by a
+     * client created again under its ID. The client and its cached copies are gone by then.
+     */
+    public function testDeletesEveryOtherKindOfRowWhenDeletingOneFailsAndThrowsTheFirstFailure(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-whose-rows-fail', entityId: 'entity-whose-rows-fail');
+        $this->repository->add($client);
+        $this->seedTheRowsOfAClient($database, 'client-whose-rows-fail');
+
+        $codeFailure = new Exception('The database refused to delete the codes.');
+        $accessTokenFailure = new Exception('The database refused to delete the access tokens.');
+        $codeTableName = $database->applyPrefix(AuthCodeRepository::TABLE_NAME);
+        $accessTokenTableName = $database->applyPrefix(AccessTokenRepository::TABLE_NAME);
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('getDriver')->willReturnCallback($database->getDriver(...));
+        $failures = [
+            "DELETE FROM $codeTableName " => $codeFailure,
+            "DELETE FROM $accessTokenTableName " => $accessTokenFailure,
+        ];
+        $failed = [];
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $statement, array $params = []) use ($database, $failures, &$failed): int|bool {
+                foreach ($failures as $start => $failure) {
+                    if (str_starts_with($statement, $start)) {
+                        $failed[] = $failure;
+                        throw $failure;
+                    }
+                }
+
+                return $database->write($statement, $params);
+            },
+        );
+        $clearedCacheKeys = [];
+        $protocolCacheMock = $this->createMock(ProtocolCache::class);
+        $protocolCacheMock->method('delete')->willReturnCallback(
+            function (string $keyElement) use (&$clearedCacheKeys): bool {
+                $clearedCacheKeys[] = $keyElement;
+                return true;
+            },
+        );
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            $protocolCacheMock,
+            $this->clientEntityFactoryMock,
+            $this->allowedOriginRepository,
+        );
+
+        $caught = null;
+        try {
+            $sut->delete($client);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame([$codeFailure, $accessTokenFailure], $failed);
+        $this->assertSame($codeFailure, $caught);
+        $this->assertSame([], $this->rowsWithId($this->repository->getTableName(), 'client-whose-rows-fail'));
+        $this->assertSame(
+            [
+                PushedAuthorizationRequestRepository::TABLE_NAME => [],
+                AuthCodeRepository::TABLE_NAME => ['code-of-client-whose-rows-fail'],
+                AccessTokenRepository::TABLE_NAME => ['access-token-of-client-whose-rows-fail'],
+                RefreshTokenRepository::TABLE_NAME => [],
+            ],
+            $this->rowsLeft($database, 'client-whose-rows-fail'),
+        );
+        // Cleared as soon as the client's row is deleted, and again at the end (a racing lookup may cache it again).
+        $cacheKeys = [$sut->getCacheKey('client-whose-rows-fail'), $sut->getCacheKey('entity-whose-rows-fail')];
+        $this->assertEqualsCanonicalizing([...$cacheKeys, ...$cacheKeys], $clearedCacheKeys);
+    }
+
+
+    /**
+     * The cached copies are cleared at the end whatever failed before, each even when clearing the other fails, and
+     * the first failure is the one thrown, not a clearing's which came after it.
+     */
+    public function testClearsTheCachedClientWhenClearingTheCachedAnswersFailsAndThrowsTheFirstFailure(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-whose-clearing-fails', entityId: 'entity-whose-clearing-fails');
+        $this->repository->add($client);
+        $this->allowedOriginRepository->set('client-whose-clearing-fails', ['https://clearing-fails.example.org']);
+        $this->seedTheRowsOfAClient($database, 'client-whose-clearing-fails');
+
+        $codeFailure = new Exception('The database refused to delete the codes.');
+        $clearingFailure = new Exception('The cache refused to clear the answers.');
+        $codeTableName = $database->applyPrefix(AuthCodeRepository::TABLE_NAME);
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('getDriver')->willReturnCallback($database->getDriver(...));
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $statement, array $params = []) use ($database, $codeTableName, $codeFailure): int|bool {
+                if (str_starts_with($statement, "DELETE FROM $codeTableName ")) {
+                    throw $codeFailure;
+                }
+
+                return $database->write($statement, $params);
+            },
+        );
+        $clientCacheKeys = [
+            $this->repository->getCacheKey('client-whose-clearing-fails'),
+            $this->repository->getCacheKey('entity-whose-clearing-fails'),
+        ];
+        $clearedKeys = [];
+        $protocolCacheMock = $this->createMock(ProtocolCache::class);
+        $protocolCacheMock->method('delete')->willReturnCallback(
+            function (string $keyElement) use ($clientCacheKeys, $clearingFailure, &$clearedKeys): bool {
+                $clearedKeys[] = $keyElement;
+
+                // The origins' deletion clears the answer first; the clearing at the end fails.
+                $isAnAnswer = !in_array($keyElement, $clientCacheKeys, true);
+                if ($isAnAnswer && count(array_diff($clearedKeys, $clientCacheKeys)) > 1) {
+                    throw $clearingFailure;
+                }
+
+                return true;
+            },
+        );
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            $protocolCacheMock,
+            $this->clientEntityFactoryMock,
+            new AllowedOriginRepository(new ModuleConfig(), $databaseMock, $protocolCacheMock),
+        );
+
+        $caught = null;
+        try {
+            $sut->delete($client);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($codeFailure, $caught);
+        $this->assertCount(2, array_diff($clearedKeys, $clientCacheKeys));
+        $this->assertEqualsCanonicalizing(
+            [...$clientCacheKeys, ...$clientCacheKeys],
+            array_values(array_intersect($clearedKeys, $clientCacheKeys)),
+        );
+        $this->assertSame([], $this->rowsWithId($this->repository->getTableName(), 'client-whose-clearing-fails'));
+    }
+
+
+    /**
+     * The cached client goes as soon as its row is, before what goes with it, which on SQLite searches the token
+     * tables: a lookup meanwhile would find the copy and authenticate the client. Before its row is deleted, a lookup
+     * could cache it again. It goes again after the last of them, for a copy a lookup cached meanwhile.
+     */
+    public function testDropsTheCachedClientBeforeDeletingWhatGoesWithIt(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-dropped-first', entityId: 'entity-dropped-first');
+        $this->repository->add($client);
+        $this->seedTheRowsOfAClient($database, 'client-dropped-first');
+
+        $events = [];
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('getDriver')->willReturnCallback($database->getDriver(...));
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $statement, array $params = []) use ($database, &$events): int|bool {
+                $events[] = 'write ' . $statement;
+                return $database->write($statement, $params);
+            },
+        );
+        $protocolCacheMock = $this->createMock(ProtocolCache::class);
+        $protocolCacheMock->method('delete')->willReturnCallback(
+            function (string $keyElement) use (&$events): bool {
+                $events[] = 'cache ' . $keyElement;
+                return true;
+            },
+        );
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            $protocolCacheMock,
+            $this->clientEntityFactoryMock,
+            new AllowedOriginRepository(new ModuleConfig(), $databaseMock, null),
+        );
+
+        $sut->delete($client);
+
+        $clientDeletionStart = 'write DELETE FROM ' . $sut->getTableName() . ' ';
+        $clientDeletions = [];
+        $otherDeletions = [];
+        foreach ($events as $position => $event) {
+            if (str_starts_with($event, $clientDeletionStart)) {
+                $clientDeletions[] = $position;
+            } elseif (str_starts_with($event, 'write DELETE FROM ')) {
+                $otherDeletions[] = $position;
+            }
+        }
+        // The origins, the pushed requests, the codes, the refresh tokens and the access tokens.
+        $this->assertCount(1, $clientDeletions);
+        $this->assertCount(5, $otherDeletions);
+        foreach (['client-dropped-first', 'entity-dropped-first'] as $key) {
+            $drops = array_keys($events, 'cache ' . $sut->getCacheKey($key), true);
+            $this->assertCount(2, $drops);
+            $this->assertGreaterThan($clientDeletions[0], $drops[0]);
+            $this->assertLessThan(min($otherDeletions), $drops[0]);
+            $this->assertGreaterThan(max($otherDeletions), $drops[1]);
+        }
+        $this->assertSame($this->rowsOf(), $this->rowsLeft($database, 'client-dropped-first'));
+    }
+
+
+    /**
+     * A cache which fails to drop the client does not keep what goes with it: the client is gone by then, and its
+     * rows could be used by a client created again under its ID.
+     */
+    public function testDeletesWhatGoesWithADeletedClientWhenDroppingItsCachedCopyFails(): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-whose-copy-fails');
+        $this->repository->add($client);
+        $this->allowedOriginRepository->set('client-whose-copy-fails', ['https://copy-fails.example.org']);
+        $this->seedTheRowsOfAClient($database, 'client-whose-copy-fails');
+
+        $failure = new Exception('The cache refused to delete the client.');
+        $isFirstDeletion = true;
+        $protocolCacheMock = $this->createMock(ProtocolCache::class);
+        $protocolCacheMock->method('delete')->willReturnCallback(
+            function () use (&$isFirstDeletion, $failure): bool {
+                if ($isFirstDeletion) {
+                    $isFirstDeletion = false;
+                    throw $failure;
+                }
+
+                return true;
+            },
+        );
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $database,
+            $protocolCacheMock,
+            $this->clientEntityFactoryMock,
+            $this->allowedOriginRepository,
+        );
+
+        $caught = null;
+        try {
+            $sut->delete($client);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($failure, $caught);
+        $this->assertSame([], $this->allowedOriginRepository->get('client-whose-copy-fails'));
+        $this->assertSame($this->rowsOf(), $this->rowsLeft($database, 'client-whose-copy-fails'));
+    }
+
+
+    /**
+     * On MySQL and PostgreSQL the foreign keys take a client's rows with it, in the statement which deletes the
+     * client's row, so the tables are not searched again.
+     *
+     * @return array<string,array{string}>
+     */
+    public static function driversEnforcingForeignKeys(): array
+    {
+        return ['MySQL' => ['mysql'], 'PostgreSQL' => ['pgsql']];
+    }
+
+
+    #[DataProvider('driversEnforcingForeignKeys')]
+    public function testLeavesTheRowsOfADeletedClientToTheForeignKeysWhereTheyAreEnforced(string $driver): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-on-' . $driver);
+        $this->repository->add($client);
+
+        $statements = [];
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('getDriver')->willReturn($driver);
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $statement) use (&$statements): int {
+                $statements[] = $statement;
+                return 1;
+            },
+        );
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            null,
+            $this->clientEntityFactoryMock,
+            $this->allowedOriginRepository,
+        );
+
+        $sut->delete($client);
+
+        $this->assertCount(1, $statements);
+        $this->assertStringStartsWith('DELETE FROM ' . $sut->getTableName() . ' WHERE', $statements[0]);
     }
 
 
@@ -1441,6 +1850,96 @@ class ClientRepositoryTest extends TestCase
         } catch (ClientNotFoundException $exception) {
             $this->assertSame('Client not found.', $exception->getMessage());
         }
+    }
+
+
+    /**
+     * A row for the client in each of self::CLIENT_ROW_TABLES: a pushed authorization request, a code, and an access
+     * token with a refresh token, named as self::rowsOf() lists them.
+     */
+    private function seedTheRowsOfAClient(Database $database, string $clientId): void
+    {
+        $this->clientsWithSeededRows[] = $clientId;
+        $expiresAt = '2099-01-01 00:00:00';
+        $database->write(
+            'INSERT INTO ' . $database->applyPrefix(PushedAuthorizationRequestRepository::TABLE_NAME) .
+            ' (request_uri, client_id, parameters, expires_at) VALUES (:id, :client_id, :parameters, :expires_at)',
+            [
+                'id' => "request-of-$clientId",
+                'client_id' => $clientId,
+                'parameters' => '{}',
+                'expires_at' => $expiresAt,
+            ],
+        );
+        $database->write(
+            'INSERT INTO ' . $database->applyPrefix(AuthCodeRepository::TABLE_NAME) .
+            ' (id, expires_at, user_id, client_id, redirect_uri) VALUES (:id, :expires_at, :user_id, :client_id, :uri)',
+            [
+                'id' => "code-of-$clientId",
+                'expires_at' => $expiresAt,
+                'user_id' => 'user',
+                'client_id' => $clientId,
+                'uri' => 'https://rp.example.org/callback',
+            ],
+        );
+        $database->write(
+            'INSERT INTO ' . $database->applyPrefix(AccessTokenRepository::TABLE_NAME) .
+            ' (id, expires_at, user_id, client_id) VALUES (:id, :expires_at, :user_id, :client_id)',
+            [
+                'id' => "access-token-of-$clientId",
+                'expires_at' => $expiresAt,
+                'user_id' => 'user',
+                'client_id' => $clientId,
+            ],
+        );
+        $database->write(
+            'INSERT INTO ' . $database->applyPrefix(RefreshTokenRepository::TABLE_NAME) .
+            ' (id, expires_at, access_token_id) VALUES (:id, :expires_at, :access_token_id)',
+            [
+                'id' => "refresh-token-of-$clientId",
+                'expires_at' => $expiresAt,
+                'access_token_id' => "access-token-of-$clientId",
+            ],
+        );
+    }
+
+
+    /**
+     * The rows self::seedTheRowsOfAClient() seeds for the clients, as self::rowsLeft() reads them.
+     *
+     * @return array<string,list<string>>
+     */
+    private function rowsOf(string ...$clientIds): array
+    {
+        $rows = [];
+        foreach (self::CLIENT_ROW_TABLES as $table => [, $idStart]) {
+            $rows[$table] = array_map(static fn(string $clientId): string => $idStart . $clientId, $clientIds);
+        }
+
+        return $rows;
+    }
+
+
+    /**
+     * The rows self::seedTheRowsOfAClient() seeded for the clients which are left in each of
+     * self::CLIENT_ROW_TABLES.
+     *
+     * @return array<string,list<string>>
+     */
+    private function rowsLeft(Database $database, string ...$clientIds): array
+    {
+        $rowsLeft = [];
+        foreach (self::CLIENT_ROW_TABLES as $table => [$idColumn, $idStart]) {
+            $rowsLeft[$table] = [];
+            foreach ($clientIds as $clientId) {
+                $rowsLeft[$table] = array_merge($rowsLeft[$table], $database->readPrimary(
+                    "SELECT $idColumn FROM {$database->applyPrefix($table)} WHERE $idColumn = :id",
+                    ['id' => $idStart . $clientId],
+                )->fetchAll(PDO::FETCH_COLUMN, 0));
+            }
+        }
+
+        return $rowsLeft;
     }
 
 
