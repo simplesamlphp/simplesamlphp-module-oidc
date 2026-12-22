@@ -141,12 +141,14 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
 
 
     /**
-     * The client with exactly this ID as the primary has it, whatever the cache holds (see self::findById()).
+     * The client with exactly this ID as the primary has it, whatever the cache holds (see self::findById()): for a
+     * caller which must not take a cached copy of a registration deleted since (AccessTokenRepository::hydrateRow()).
+     * Nothing is cached.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    private function findOnPrimary(string $clientIdentifier, ?string $owner): ?ClientEntityInterface
+    public function findOnPrimary(string $clientIdentifier, ?string $owner = null): ?ClientEntityInterface
     {
         /**
          * @var string $query

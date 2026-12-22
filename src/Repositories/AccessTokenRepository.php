@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Module\oidc\Repositories;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use League\OAuth2\Server\Entities\AccessTokenEntityInterface as OAuth2AccessTokenEntityInterface;
 use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use PDO;
@@ -43,6 +44,14 @@ use Throwable;
 class AccessTokenRepository extends AbstractDatabaseRepository implements AccessTokenRepositoryInterface
 {
     final public const string TABLE_NAME = 'oidc_access_token';
+
+    /**
+     * The ID and the creation time of the token's client's row, which findRow() reads in the same statement as the
+     * token's row. Extra keys in the row: the entity factory ignores them.
+     */
+    protected const string KEY_ROW_CLIENT_ID = 'row_client_id';
+
+    protected const string KEY_ROW_CLIENT_CREATED_AT = 'row_client_created_at';
 
 
     /**
@@ -187,9 +196,15 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         // While access tokens are kept in the cache only, a token with a row is not cached. Nor, while codes are, is
         // a token issued for a code: no reader would trust its copy (isCopyOfARowTrusted()). The token is read from
         // its row (findById(), which does not cache it either).
-        if ($this->isCopyOfARowTrusted($state)) {
-            $this->protocolCache?->set(
-                $state,
+        if ($this->protocolCache === null || !$this->isCopyOfARowTrusted($state)) {
+            return;
+        }
+
+        $copy = $this->copyOfARow($accessTokenEntity, $state);
+
+        if ($copy !== null) {
+            $this->protocolCache->set(
+                $copy,
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
                     $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
                 ),
@@ -209,7 +224,12 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
      * cache only, a row read here is not cached either: a replay's revoked copy (revokeAllByAuthCodeId()) must not
      * be overwritten by a lookup which read the row before it was revoked, and copies of rows are not trusted while
      * access tokens are kept in the cache only. Nor, while codes are, is a copy of a token issued for a code
-     * (isCopyOfARowTrusted()): its row is read.
+     * (isCopyOfARowTrusted()): its row is read. A copy is trusted only for the registration of the client it was
+     * cached for (hydrateCopyOfARow()), so a client deleted and created again under the same ID does not get the
+     * tokens of the one before from their copies, which outlive their rows; a trusted copy whose row is gone is
+     * dropped. A row read here is answered, and cached, only for the client registration it was read with
+     * (hydrateRow()): a client deleted and created again under the same ID between reading the row and looking the
+     * client up does not get the old token.
      *
      * A token kept in the cache only is trusted from the cache, and found only while it is valid (see the class
      * description): a revoked one, one whose code was replayed or not consumed by the request which issued it, and
@@ -231,24 +251,41 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         $areAccessTokensCacheOnly = $this->areAccessTokensCacheOnly();
 
         // While access tokens are kept in the cache only, a cached copy of a token with a row is not trusted, nor,
-        // while codes are, a copy of a token issued for a code.
-        if (is_array($data) && $this->isCopyOfARowTrusted($data)) {
-            $accessTokenEntity = $this->hydrate($data);
+        // while codes are, a copy of a token issued for a code, nor ever one cached for another registration of the
+        // token's client.
+        $accessTokenEntity = $this->hydrateCopyOfARow($data);
 
-            if (!$accessTokenEntity instanceof AccessTokenEntity) {
-                // The token's client is gone, and the token's row went with it (the database cascades the client's
-                // deletion): what answered here is a copy of the row in the protocol cache, dropped with the client.
-                $this->protocolCache?->delete($this->getCacheKey($tokenId));
-            }
-
+        if ($accessTokenEntity instanceof AccessTokenEntity) {
             return $accessTokenEntity;
         }
 
-        $accessTokenEntity = $this->findByIdInDatabase($tokenId);
+        $row = $this->findRow($tokenId);
 
-        if ($accessTokenEntity !== null && !$this->areAuthCodesCacheOnly() && !$areAccessTokensCacheOnly) {
+        if ($row !== null) {
+            $this->cacheOnlyResidency[$tokenId] = false;
+        }
+
+        $accessTokenEntity = $row === null ? null : $this->hydrateRow($row);
+
+        if ($row === null || $accessTokenEntity === null) {
+            // The token's client is gone, deleted or deleted and created again under its ID, and the token's row went
+            // with it (ClientRepository::delete()): a trusted copy of the row in the protocol cache is dropped too.
+            if (is_array($data) && $this->isCopyOfARowTrusted($data)) {
+                $this->protocolCache?->delete($this->getCacheKey($tokenId));
+            }
+
+            return null;
+        }
+
+        $copy = null;
+
+        if ($this->protocolCache !== null && !$this->areAuthCodesCacheOnly() && !$areAccessTokensCacheOnly) {
+            $copy = $this->copyOfARow($accessTokenEntity);
+        }
+
+        if ($copy !== null) {
             $this->protocolCache?->set(
-                $accessTokenEntity->getState(),
+                $copy,
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
                     $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
                 ),
@@ -263,7 +300,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
     /**
      * Find Access Token by its database row, whatever the cache holds: for callers which know the token has a row,
      * such as the refresh token repository loading a refresh token's access token (expired or not). Null when there
-     * is no row, or the token's client is gone; the cache is not touched.
+     * is no row, or the token's client is gone or is not the registration the row was read with (hydrateRow()); the
+     * cache is not touched.
      *
      * @throws \Exception
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -278,7 +316,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         $this->cacheOnlyResidency[$tokenId] = false;
 
-        return $this->hydrate($row);
+        return $this->hydrateRow($row);
     }
 
 
@@ -318,9 +356,7 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
             return;
         }
 
-        $accessToken = is_array($data) && $this->isCopyOfARowTrusted($data) ?
-        $this->hydrate($data) :
-        $this->findByIdInDatabase($tokenId);
+        $accessToken = $this->hydrateCopyOfARow($data) ?? $this->findByIdInDatabase($tokenId);
 
         if (!$accessToken instanceof AccessTokenEntity) {
             throw new TokenNotFoundException("AccessToken not found: $tokenId");
@@ -666,12 +702,27 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
 
     /**
+     * The token's row, with the ID and the creation time of its client's row read in the same statement
+     * (KEY_ROW_CLIENT_ID and KEY_ROW_CLIENT_CREATED_AT, null when there is none), so that the token of the row is
+     * answered, and cached, only for the client registration the row was read with (hydrateRow()). MySQL and MariaDB
+     * compare the client ID in the join as the column's collation has it, case-insensitively by default, so the client
+     * joined can be one whose ID differs from the token's client ID in case only, which hydrateRow() refuses. The
+     * client table's primary key, compared the same way, holds no two such IDs; should a join still give several
+     * rows, the one whose client ID is the token's exactly is taken.
+     *
      * @throws \Exception
      */
     protected function findRow(string $tokenId): ?array
     {
         $rows = $this->database->readPrimary(
-            "SELECT * FROM {$this->getTableName()} WHERE id = :id",
+            sprintf(
+                'SELECT t.*, c.id AS %s, c.created_at AS %s FROM %s t LEFT JOIN %s c ON c.id = t.client_id ' .
+                'WHERE t.id = :id',
+                self::KEY_ROW_CLIENT_ID,
+                self::KEY_ROW_CLIENT_CREATED_AT,
+                $this->getTableName(),
+                $this->database->applyPrefix(ClientRepository::TABLE_NAME),
+            ),
             [
                 'id' => $tokenId,
             ],
@@ -679,6 +730,17 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
         if (empty($rows)) {
             return null;
+        }
+
+        /** @var mixed $row */
+        foreach ($rows as $row) {
+            if (
+                is_array($row) &&
+                array_key_exists('client_id', $row) &&
+                ($row[self::KEY_ROW_CLIENT_ID] ?? null) === $row['client_id']
+            ) {
+                return $row;
+            }
         }
 
         /** @var array $row */
@@ -689,22 +751,124 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
 
 
     /**
-     * The token of a row, or of a cached copy of one: null when its client is gone.
+     * The cached copy of a token's row: its state, with the registration of the client it was issued to
+     * (clientRegistrationOf()), which a reader of the copy requires (hydrateCopyOfARow()). Null for a client of
+     * another type, which has no registration to bind: such a token is not cached.
      *
-     * @throws \Exception
+     * @param array|null $state The token's state, when the caller has it already.
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    protected function hydrate(array $data): ?AccessTokenEntity
+    protected function copyOfARow(AccessTokenEntity $accessTokenEntity, ?array $state = null): ?array
     {
-        $client = $this->clientRepository->findById((string)$data['client_id']);
+        $client = $accessTokenEntity->getClient();
 
         if (!$client instanceof ClientEntityInterface) {
+            return null;
+        }
+
+        return [
+            ...($state ?? $accessTokenEntity->getState()),
+            self::KEY_CACHE_ONLY_CLIENT_CREATED_AT => $this->clientRegistrationOf($client),
+        ];
+    }
+
+
+    /**
+     * Whether the client found for a token's row, one read with the row of its client under exactly the token's client
+     * ID (hydrateRow()), is the registration the row was read with (findRow()): its ID is the token's client ID, and
+     * it was created at the time the client's row read with the token's says. Not when that client was deleted and
+     * created again under the same ID between reading the row and looking the client up.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    protected function isOfTheRegistrationItWasReadWith(array $row, ClientEntityInterface $client): bool
+    {
+        if (($row['client_id'] ?? null) !== $client->getIdentifier()) {
+            return false;
+        }
+
+        /** @var mixed $createdAt */
+        $createdAt = $row[self::KEY_ROW_CLIENT_CREATED_AT] ?? null;
+        // As the client's entity reads it (ClientEntityFactory::fromState()), and in UTC as clientRegistrationOf()
+        // gives it: getUtc() keeps an offset the value carries.
+        $registration = is_string($createdAt) && $createdAt !== '' ?
+        $this->helpers->dateTime()->getUtc($createdAt)->setTimezone(new DateTimeZone('UTC'))
+            ->format(DateFormatsEnum::DB_DATETIME->value) :
+        null;
+
+        return $registration === $this->clientRegistrationOf($client);
+    }
+
+
+    /**
+     * The token of a cached copy of its row, when the copy is trusted (isCopyOfARowTrusted()) and was cached for
+     * the registration of the client now found under its client ID (isIssuedToRegistrationOf()); null otherwise,
+     * and the row decides. A client's deletion takes its tokens' rows, but not their copies: a copy of a token of
+     * a client deleted and created again under the same ID is not trusted for the new client, unless both were
+     * created within the same second. A copy without the binding is not trusted either: one cached before copies
+     * carried it, and a revoked copy written from a row (revokeByAuthCodeId(), revokeAllByAuthCodeIdOnPrimary()),
+     * whose row says revoked as well.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     * @throws \Exception
+     */
+    protected function hydrateCopyOfARow(mixed $data): ?AccessTokenEntity
+    {
+        if (!is_array($data) || !$this->isCopyOfARowTrusted($data) || !$this->isBoundToARegistration($data)) {
+            return null;
+        }
+
+        /** @var mixed $clientId */
+        $clientId = $data['client_id'] ?? null;
+        $client = is_string($clientId) ? $this->clientRepository->findById($clientId) : null;
+
+        if (!$client instanceof ClientEntityInterface || !$this->isIssuedToRegistrationOf($data, $client)) {
             return null;
         }
 
         $data['client'] = $client;
 
         return $this->accessTokenEntityFactory->fromState($data);
+    }
+
+
+    /**
+     * The token of a row read by findRow(): null when its client is gone, or is not the registration the row was
+     * read with (isOfTheRegistrationItWasReadWith()). The row of a client deleted and created again under the same
+     * ID between the two reads is gone with the client: the new one does not get its token. A client found in the
+     * cache of another registration than the row's is looked up again on the primary: the cache can hold a copy of
+     * a registration deleted since (a lookup racing the deletion caches it again), which must not refuse the
+     * tokens of the registration the primary has. A row read without its client's row under exactly its client ID
+     * is refused before any client is looked up: no client found now can be the registration it was read with. That
+     * is a token row left behind by a client deletion, still running or failed part of the way (SQLite enforces no
+     * foreign keys), or one joined with a client whose ID differs in case only (MySQL and MariaDB, findRow()).
+     *
+     * @throws \Exception
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function hydrateRow(array $row): ?AccessTokenEntity
+    {
+        /** @var mixed $clientId */
+        $clientId = $row['client_id'] ?? null;
+
+        if (!is_string($clientId) || ($row[self::KEY_ROW_CLIENT_ID] ?? null) !== $clientId) {
+            return null;
+        }
+
+        $client = $this->clientRepository->findById($clientId);
+
+        if ($client instanceof ClientEntityInterface && !$this->isOfTheRegistrationItWasReadWith($row, $client)) {
+            $client = $this->clientRepository->findOnPrimary($clientId);
+        }
+
+        if (!$client instanceof ClientEntityInterface || !$this->isOfTheRegistrationItWasReadWith($row, $client)) {
+            return null;
+        }
+
+        $row['client'] = $client;
+
+        return $this->accessTokenEntityFactory->fromState($row);
     }
 
 
@@ -780,9 +944,13 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
         );
 
         // While access tokens are kept in the cache only, a token with a row is not cached.
-        if (!$this->areAccessTokensCacheOnly()) {
+        $copy = $this->protocolCache === null || $this->areAccessTokensCacheOnly() ?
+        null :
+        $this->copyOfARow($accessTokenEntity);
+
+        if ($copy !== null) {
             $this->protocolCache?->set(
-                $accessTokenEntity->getState(),
+                $copy,
                 $this->helpers->dateTime()->getSecondsToExpirationTime(
                     $accessTokenEntity->getExpiryDateTime()->getTimestamp(),
                 ),

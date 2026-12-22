@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 
 use DateTimeImmutable;
+use DateTimeZone;
+use League\OAuth2\Server\Entities\ClientEntityInterface;
 use PDO;
+use PDOStatement;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -38,6 +41,7 @@ use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\OpenID\OAuth2;
 use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 
 #[CoversClass(AccessTokenRepository::class)]
@@ -54,6 +58,10 @@ class AccessTokenRepositoryTest extends TestCase
     final public const string ACCESS_TOKEN_ID = 'access_token_id';
 
     final public const string AUTH_CODE_ID = 'auth_code_id';
+
+    final public const string REGISTERED_CLIENT_ID = 'access_token_registered_client_id';
+
+    final public const string REGISTERED_CLIENT_CREATED_AT = '2026-01-02 03:04:05';
 
 
     protected MockObject $moduleConfigMock;
@@ -97,6 +105,21 @@ class AccessTokenRepositoryTest extends TestCase
 
         Configuration::loadFromArray($config, '', 'simplesaml');
         (new DatabaseMigration())->migrate();
+
+        // Rows of the tokens' clients: a token's row is cached only for the client registration it was read with
+        // (AccessTokenRepository::findRow()).
+        $database = Database::getInstance();
+
+        $clients = [self::CLIENT_ID => null, self::REGISTERED_CLIENT_ID => self::REGISTERED_CLIENT_CREATED_AT];
+
+        foreach ($clients as $id => $at) {
+            $database->write('DELETE FROM phpunit_oidc_client WHERE id = :id', ['id' => $id]);
+            $database->write(
+                'INSERT INTO phpunit_oidc_client (id, secret, name, description, redirect_uri, scopes, created_at) ' .
+                "VALUES (:id, 'secret', 'name', 'description', '[]', '[]', :created_at)",
+                ['id' => $id, 'created_at' => $at],
+            );
+        }
     }
 
 
@@ -107,11 +130,14 @@ class AccessTokenRepositoryTest extends TestCase
 
         $this->clientRepositoryMock = $this->createMock(ClientRepository::class);
         $this->clientEntityMock = $this->createMock(ClientEntity::class);
+        $this->clientEntityMock->method('getIdentifier')->willReturn(self::CLIENT_ID);
         $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
 
         $this->clientEntityFactoryMock->method('fromState')->willReturn($this->clientEntityMock);
 
         $this->accessTokenEntityMock = $this->createMock(AccessTokenEntity::class);
+        // A cached copy of a token's row carries its client's registration, which only the module's client has.
+        $this->accessTokenEntityMock->method('getClient')->willReturn($this->clientEntityMock);
         $this->accessTokenEntityFactoryMock = $this->createMock(AccessTokenEntityFactory::class);
         $this->accessTokenEntityFactoryMock->method('fromData')->willReturn($this->accessTokenEntityMock);
         $this->accessTokenEntityFactoryMock->method('fromState')->willReturn($this->accessTokenEntityMock);
@@ -308,18 +334,23 @@ class AccessTokenRepositoryTest extends TestCase
 
     /**
      * A client's deletion cascades to its tokens' rows; a copy of such a row in the protocol cache outlives that,
-     * and is dropped -- with the token answered as not found -- when its client turns out to be gone.
+     * and is dropped -- with the token answered as not found -- when its client turns out to be gone. The copy
+     * carries its binding (to a client without a creation time), so it is the client's lookup which refuses it.
      */
     public function testFindByIdTreatsACachedTokenWhoseClientIsGoneAsNotFound(): void
     {
-        $this->protocolCacheMock->method('get')->willReturn($this->accessTokenState);
+        $tokenId = 'access_token_of_a_client_gone_' . bin2hex(random_bytes(4));
+        $this->protocolCacheMock->method('get')->willReturn([
+            'id' => $tokenId,
+            AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT => null,
+        ] + $this->accessTokenState);
         $this->protocolCacheMock->expects($this->once())->method('delete');
 
         $clientRepositoryMock = $this->createMock(ClientRepository::class);
-        $clientRepositoryMock->method('findById')->willReturn(null);
+        $clientRepositoryMock->expects($this->once())->method('findById')->willReturn(null);
         $this->accessTokenEntityFactoryMock->expects($this->never())->method('fromState');
 
-        $this->assertNull($this->sut(clientRepository: $clientRepositoryMock)->findById(self::ACCESS_TOKEN_ID));
+        $this->assertNull($this->sut(clientRepository: $clientRepositoryMock)->findById($tokenId));
     }
 
 
@@ -495,6 +526,7 @@ class AccessTokenRepositoryTest extends TestCase
             $accessTokenEntityMock = $this->createMock(AccessTokenEntity::class);
             $accessTokenEntityMock->method('getState')
                 ->willReturn(['id' => $tokenId, 'auth_code_id' => $authCodeId] + $this->accessTokenState);
+            $accessTokenEntityMock->method('getClient')->willReturn($this->clientEntityMock);
             $sut->persistNewAccessToken($accessTokenEntityMock);
         }
 
@@ -704,6 +736,7 @@ class AccessTokenRepositoryTest extends TestCase
             ['id' => $tokenId, 'auth_code_id' => $authCodeId] + $this->accessTokenState,
         );
         $accessToken->method('getExpiryDateTime')->willReturn(new DateTimeImmutable('+1 hour'));
+        $accessToken->method('getClient')->willReturn($this->clientEntityMock);
         $sut->persistNewAccessToken($accessToken);
     }
 
@@ -987,10 +1020,12 @@ class AccessTokenRepositoryTest extends TestCase
         );
         $protocolCache = $this->createMock(ProtocolCache::class);
         // A token without a row, which only the cache can answer; while codes are kept in the cache only, one issued
-        // for no code, since a copy of a token issued for a code is not trusted then.
+        // for no code, since a copy of a token issued for a code is not trusted then. The copy is bound to the
+        // registration of its client, which has no creation time.
         $protocolCache->method('get')->willReturn([
             'id' => 'access_token_in_the_cache_alone',
             'auth_code_id' => $areCodesCacheOnly ? null : self::AUTH_CODE_ID,
+            AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT => null,
         ] + $this->accessTokenState);
         $protocolCache->expects($this->never())->method('set');
         $protocolCache->expects($this->never())->method('delete');
@@ -1029,6 +1064,485 @@ class AccessTokenRepositoryTest extends TestCase
             $this->sut(moduleConfig: $moduleConfig, protocolCache: $protocolCache, helpers: new Helpers())
                 ->findById($tokenId),
         );
+    }
+
+
+    /**
+     * A cached copy of a token's row carries the registration of the token's client, and is trusted for it alone.
+     * A client deleted and created again under the same ID took the token's row with it, but not the copy, which is
+     * then neither trusted for the new client nor kept. For the registration it was cached for, the copy answers in
+     * place of the row.
+     *
+     * @throws \Exception
+     */
+    public function testACachedCopyOfATokenIsTrustedOnlyForTheRegistrationOfItsClient(): void
+    {
+        $tokenId = 'access_token_of_a_registration_' . bin2hex(random_bytes(4));
+        $registeredClient = $this->clientCreatedAt('2026-01-02 03:04:05');
+        $currentClient = $registeredClient;
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturnCallback(
+            function () use (&$currentClient): ?ClientEntity {
+                return $currentClient;
+            },
+        );
+        $sut = $this->sut(
+            protocolCache: new ProtocolCache(new Psr16Cache(new ArrayAdapter())),
+            clientRepository: $clientRepository,
+            helpers: new Helpers(),
+        );
+        $sut->persistNewAccessToken($this->accessTokenFor($registeredClient, $tokenId));
+        $copy = $this->protocolCacheOf($sut)->get(null, $sut->getCacheKey($tokenId));
+        $this->assertIsArray($copy);
+        $this->assertSame('2026-01-02 03:04:05', $copy[AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT]);
+
+        // The client's deletion takes the token's row (ClientRepository::delete()).
+        $this->database->write('DELETE FROM phpunit_oidc_access_token WHERE id = :id', ['id' => $tokenId]);
+
+        $this->assertSame($this->accessTokenEntityMock, $sut->findById($tokenId));
+
+        $currentClient = $this->clientCreatedAt('2026-01-02 03:04:06');
+
+        $this->assertNull($sut->findById($tokenId));
+        $this->assertNull($this->protocolCacheOf($sut)->get(null, $sut->getCacheKey($tokenId)));
+    }
+
+
+    /**
+     * Copies whose binding does not match the registration of the client found under the token's client ID: another
+     * registration, none, or a value of another type. The client's creation time is in UTC, as clientRegistrationOf()
+     * formats it.
+     *
+     * @return array<string,array{0: array, 1: ?string, 2: bool}>
+     */
+    public static function unmatchedBindingProvider(): array
+    {
+        $key = AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT;
+
+        return [
+            'another registration' => [[$key => '2026-01-02 03:04:05'], '2026-01-02 03:04:06', true],
+            'no binding' => [[], '2026-01-02 03:04:05', false],
+            'no creation time in the copy, one in the client' => [[$key => null], '2026-01-02 03:04:05', true],
+            'a creation time in the copy, none in the client' => [[$key => '2026-01-02 03:04:05'], null, true],
+            'a binding which is no string' => [[$key => 20260102030405], '2026-01-02 03:04:05', false],
+        ];
+    }
+
+
+    /**
+     * A copy which does not match the registration of the token's client is passed over for the row; with no row, the
+     * token is not found, the copy is dropped, and nothing is built from it. A copy carrying no binding (null or a
+     * string) is passed over before its client is looked up.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('unmatchedBindingProvider')]
+    public function testFindByIdPassesOverACopyNotBoundToTheRegistrationOfItsClient(
+        array $binding,
+        ?string $clientCreatedAt,
+        bool $isClientLookedUp,
+    ): void {
+        $tokenId = 'access_token_without_a_row_' . bin2hex(random_bytes(4));
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(['id' => $tokenId] + $binding + $this->accessTokenState);
+        $protocolCache->expects($this->never())->method('set');
+        $protocolCache->expects($this->once())->method('delete')->with('phpunit_oidc_access_token_' . $tokenId);
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->expects($isClientLookedUp ? $this->once() : $this->never())->method('findById')
+            ->willReturn($this->clientCreatedAt($clientCreatedAt));
+        $this->accessTokenEntityFactoryMock->expects($this->never())->method('fromState');
+
+        $this->assertNull(
+            $this->sut(protocolCache: $protocolCache, clientRepository: $clientRepository)->findById($tokenId),
+        );
+    }
+
+
+    /**
+     * A copy of another registration is not revoked in the token's place: with no row, the token is not found.
+     *
+     * @throws \Exception
+     */
+    public function testRevokeAccessTokenPassesOverACopyOfAnotherRegistrationOfItsClient(): void
+    {
+        $tokenId = 'access_token_without_a_row_' . bin2hex(random_bytes(4));
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn([
+            'id' => $tokenId,
+            AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT => '2026-01-02 03:04:05',
+        ] + $this->accessTokenState);
+        $protocolCache->expects($this->never())->method('set');
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($this->clientCreatedAt('2026-01-02 03:04:06'));
+        $this->accessTokenEntityFactoryMock->expects($this->never())->method('fromState');
+
+        $this->expectException(TokenNotFoundException::class);
+
+        $this->sut(protocolCache: $protocolCache, clientRepository: $clientRepository)->revokeAccessToken($tokenId);
+    }
+
+
+    /**
+     * A copy without the binding -- cached before copies carried it -- is passed over for the token's row: the token
+     * is built from the row, not from the copy (here the row is revoked and the copy is not), and the row is cached
+     * again, bound to the registration of its client.
+     *
+     * @throws \Exception
+     */
+    public function testFindByIdReadsTheRowOfACopyWithoutTheBindingAndCachesItBound(): void
+    {
+        $tokenId = 'access_token_cached_unbound_' . bin2hex(random_bytes(4));
+        $client = $this->clientCreatedAt(self::REGISTERED_CLIENT_CREATED_AT, self::REGISTERED_CLIENT_ID);
+        $accessToken = $this->accessTokenFor($client, $tokenId);
+        $this->sut(protocolCache: $this->createStub(ProtocolCache::class), helpers: new Helpers())
+            ->persistNewAccessToken($accessToken);
+        $this->database->write(
+            'UPDATE phpunit_oidc_access_token SET is_revoked = :revoked WHERE id = :id',
+            ['revoked' => [true, PDO::PARAM_BOOL], 'id' => $tokenId],
+        );
+        $accessTokenEntityFactory = $this->createMock(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->expects($this->once())->method('fromState')
+            ->with($this->callback(fn(array $state): bool => (bool)$state['is_revoked']))
+            ->willReturnCallback(
+                fn(array $state): AccessTokenEntity => $this->accessTokenFor(
+                    $client,
+                    $tokenId,
+                    (bool)$state['is_revoked'],
+                ),
+            );
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($client);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn($accessToken->getState());
+        $protocolCache->expects($this->once())->method('set')->with(
+            $this->callback(fn(array $copy): bool => $copy['id'] === $tokenId && (bool)$copy['is_revoked'] &&
+                $copy[AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT] === self::REGISTERED_CLIENT_CREATED_AT),
+        );
+        $protocolCache->expects($this->never())->method('delete');
+
+        $found = $this->sut(
+            protocolCache: $protocolCache,
+            clientRepository: $clientRepository,
+            accessTokenEntityFactory: $accessTokenEntityFactory,
+            helpers: new Helpers(),
+        )->findById($tokenId);
+
+        $this->assertInstanceOf(AccessTokenEntity::class, $found);
+        $this->assertTrue((bool)$found->getState()['is_revoked']);
+    }
+
+
+    /**
+     * The client found for a token read from its row is not the registration the row was read with: deleted and
+     * created again under the same ID between the two reads, or one whose row was missing when the token's row was
+     * read. The token is not answered, nor is its row cached for that client.
+     *
+     * @return array<string,array{0: string, 1: ?string}>
+     */
+    public static function registrationNotReadWithTheRowProvider(): array
+    {
+        return [
+            'the client created again between the reads' => [self::REGISTERED_CLIENT_ID, '2026-01-02 03:04:06'],
+            // No creation time on either side: the client ID read with the row is what tells them apart.
+            'the client\'s row missing when the row was read' => ['access_token_client_without_a_row', null],
+        ];
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    #[DataProvider('registrationNotReadWithTheRowProvider')]
+    public function testARowIsNotAnsweredForAClientNotReadWithIt(string $clientId, ?string $foundCreatedAt): void
+    {
+        $tokenId = 'access_token_read_with_a_registration_' . bin2hex(random_bytes(4));
+        $foundClient = $this->clientCreatedAt($foundCreatedAt, $clientId);
+        $accessToken = $this->accessTokenFor($foundClient, $tokenId);
+        $this->sut(protocolCache: $this->createStub(ProtocolCache::class), helpers: new Helpers())
+            ->persistNewAccessToken($accessToken);
+        $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->method('fromState')->willReturn($accessToken);
+        $clientRepository = $this->createStub(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($foundClient);
+        $clientRepository->method('findOnPrimary')->willReturn($foundClient);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(null);
+        $protocolCache->expects($this->never())->method('set');
+        $sut = $this->sut(
+            protocolCache: $protocolCache,
+            clientRepository: $clientRepository,
+            accessTokenEntityFactory: $accessTokenEntityFactory,
+            helpers: new Helpers(),
+        );
+
+        $this->assertNull($sut->findById($tokenId));
+        $this->assertNull($sut->findByIdInDatabase($tokenId));
+    }
+
+
+    /**
+     * A revocation caches the revoked copy bound to the registration of the token's client, as any other write of a
+     * copy does.
+     *
+     * @throws \Exception
+     */
+    public function testRevokeAccessTokenCachesTheRevokedCopyBound(): void
+    {
+        $tokenId = 'access_token_revoked_bound_' . bin2hex(random_bytes(4));
+        $client = $this->clientCreatedAt(self::REGISTERED_CLIENT_CREATED_AT, self::REGISTERED_CLIENT_ID);
+        $accessToken = new AccessTokenEntity(
+            $tokenId,
+            $client,
+            [],
+            new DateTimeImmutable('+1 hour'),
+            $this->createStub(OAuth2::class),
+            $this->moduleConfigMock,
+            self::USER_ID,
+        );
+        $accessTokenEntityFactory = $this->createMock(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->method('fromState')->willReturn($accessToken);
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($client);
+        $sut = $this->sut(
+            protocolCache: new ProtocolCache(new Psr16Cache(new ArrayAdapter())),
+            clientRepository: $clientRepository,
+            accessTokenEntityFactory: $accessTokenEntityFactory,
+            helpers: new Helpers(),
+        );
+        $sut->persistNewAccessToken($accessToken);
+
+        $sut->revokeAccessToken($tokenId);
+
+        $copy = $this->protocolCacheOf($sut)->get(null, $sut->getCacheKey($tokenId));
+        $this->assertIsArray($copy);
+        $this->assertTrue((bool)$copy['is_revoked']);
+        $this->assertSame(
+            self::REGISTERED_CLIENT_CREATED_AT,
+            $copy[AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT],
+        );
+        $this->assertTrue($this->isRevokedOnThePrimary($tokenId));
+    }
+
+
+    /**
+     * MySQL and MariaDB join the token's client case-insensitively by default, so a token's row can come with the row
+     * of a client whose ID differs from the token's client ID in case only: the token is then not answered, whatever
+     * client is found. Should a join give several rows (synthetic: the client table's primary key, compared the same
+     * way, holds no two such IDs), the one of exactly the token's client ID is taken. A client found under another ID
+     * than the token's is not its registration either. A creation time stored with an offset is the moment it names,
+     * as the client's entity reads it.
+     *
+     * @return array<string,array{0: list<array{0: string, 1: string}>, 1: string, 2: bool}>
+     */
+    public static function joinedClientRowsProvider(): array
+    {
+        $variant = strtoupper(self::REGISTERED_CLIENT_ID);
+
+        return [
+            'a creation time stored with an offset' => [
+                [[self::REGISTERED_CLIENT_ID, '2026-01-02 04:04:05+01:00']],
+                self::REGISTERED_CLIENT_ID,
+                true,
+            ],
+            'the exact client joined after a case variant' => [
+                [[$variant, '2026-01-02 03:04:06'], [self::REGISTERED_CLIENT_ID, self::REGISTERED_CLIENT_CREATED_AT]],
+                self::REGISTERED_CLIENT_ID,
+                true,
+            ],
+            'a case variant joined alone' => [
+                [[$variant, self::REGISTERED_CLIENT_CREATED_AT]],
+                self::REGISTERED_CLIENT_ID,
+                false,
+            ],
+            'the client found under another ID' => [
+                [[self::REGISTERED_CLIENT_ID, self::REGISTERED_CLIENT_CREATED_AT]],
+                $variant,
+                false,
+            ],
+        ];
+    }
+
+
+    /**
+     * @param list<array{0: string, 1: string}> $joinedClients The ID and the creation time of each client joined.
+     * @throws \Exception
+     */
+    #[DataProvider('joinedClientRowsProvider')]
+    public function testARowIsAnsweredForTheClientRowJoinedWithIt(
+        array $joinedClients,
+        string $foundClientId,
+        bool $isAnswered,
+    ): void {
+        $tokenId = 'access_token_case_variant_join_' . bin2hex(random_bytes(4));
+        $rows = array_map(
+            fn(array $joinedClient): array => [
+                'id' => $tokenId,
+                'client_id' => self::REGISTERED_CLIENT_ID,
+                'row_client_id' => $joinedClient[0],
+                'row_client_created_at' => $joinedClient[1],
+            ],
+            $joinedClients,
+        );
+        $statement = $this->createStub(PDOStatement::class);
+        $statement->method('fetchAll')->willReturn($rows);
+        $database = $this->createStub(Database::class);
+        $database->method('applyPrefix')->willReturnArgument(0);
+        $database->method('readPrimary')->willReturn($statement);
+        $foundClient = $this->clientCreatedAt(self::REGISTERED_CLIENT_CREATED_AT, $foundClientId);
+        $clientRepository = $this->createStub(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($foundClient);
+        $clientRepository->method('findOnPrimary')->willReturn($foundClient);
+        $accessToken = $this->accessTokenFor($foundClient, $tokenId);
+        $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->method('fromState')->willReturn($accessToken);
+
+        $found = $this->sut(
+            database: $database,
+            clientRepository: $clientRepository,
+            accessTokenEntityFactory: $accessTokenEntityFactory,
+            helpers: new Helpers(),
+        )->findByIdInDatabase($tokenId);
+
+        $this->assertSame($isAnswered ? $accessToken : null, $found);
+    }
+
+
+    /**
+     * The client cache holds another registration than the one the token's row was read with (a copy of a client
+     * deleted since, which a lookup racing the deletion cached again): the client is looked up on the primary, and
+     * the token is answered for the registration the primary has, which is the row's, and cached bound to it.
+     *
+     * @throws \Exception
+     */
+    public function testARowIsAnsweredForTheRegistrationOnThePrimaryWhenTheCachedClientIsOfAnother(): void
+    {
+        $tokenId = 'access_token_stale_cached_client_' . bin2hex(random_bytes(4));
+        $primaryClient = $this->clientCreatedAt(self::REGISTERED_CLIENT_CREATED_AT, self::REGISTERED_CLIENT_ID);
+        $cachedClient = $this->clientCreatedAt('2026-01-02 03:04:04', self::REGISTERED_CLIENT_ID);
+        $accessToken = $this->accessTokenFor($primaryClient, $tokenId);
+        $this->sut(protocolCache: $this->createStub(ProtocolCache::class), helpers: new Helpers())
+            ->persistNewAccessToken($accessToken);
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturn($cachedClient);
+        $clientRepository->expects($this->once())->method('findOnPrimary')->with(self::REGISTERED_CLIENT_ID)
+            ->willReturn($primaryClient);
+        $accessTokenEntityFactory = $this->createMock(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->expects($this->once())->method('fromState')
+            ->with($this->callback(fn(array $state): bool => $state['client'] === $primaryClient))
+            ->willReturn($accessToken);
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->method('get')->willReturn(null);
+        $protocolCache->expects($this->once())->method('set')->with(
+            $this->callback(fn(array $copy): bool => $copy['id'] === $tokenId &&
+                $copy[AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT] === self::REGISTERED_CLIENT_CREATED_AT),
+        );
+
+        $this->assertSame(
+            $accessToken,
+            $this->sut(
+                protocolCache: $protocolCache,
+                clientRepository: $clientRepository,
+                accessTokenEntityFactory: $accessTokenEntityFactory,
+                helpers: new Helpers(),
+            )->findById($tokenId),
+        );
+    }
+
+
+    /**
+     * A token whose client is not the module's has no registration for a copy to carry: its row is written, and no
+     * copy, with a protocol cache or without one.
+     *
+     * @return array<string,array{0: bool}>
+     */
+    public static function protocolCacheProvider(): array
+    {
+        return [
+            'with a protocol cache' => [true],
+            'without a protocol cache' => [false],
+        ];
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    #[DataProvider('protocolCacheProvider')]
+    public function testATokenOfAClientOfAnotherTypeIsStoredWithoutACopy(bool $hasProtocolCache): void
+    {
+        $tokenId = 'access_token_of_another_client_type_' . bin2hex(random_bytes(4));
+        $accessToken = $this->createMock(AccessTokenEntity::class);
+        $accessToken->method('getIdentifier')->willReturn($tokenId);
+        $accessToken->method('getClient')->willReturn(
+            $this->createStub(ClientEntityInterface::class),
+        );
+        $accessToken->method('getState')->willReturn(['id' => $tokenId] + $this->accessTokenState);
+        $accessToken->method('getExpiryDateTime')->willReturn(new DateTimeImmutable('+1 hour'));
+        $protocolCache = $this->createMock(ProtocolCache::class);
+        $protocolCache->expects($this->never())->method('set');
+        $sut = $this->sut(protocolCache: $protocolCache, helpers: new Helpers());
+
+        if (!$hasProtocolCache) {
+            $sut = new AccessTokenRepository(
+                $this->moduleConfigMock,
+                $this->database,
+                null,
+                $this->clientRepositoryMock,
+                $this->accessTokenEntityFactoryMock,
+                new Helpers(),
+                $this->createStub(AuthCodeRepository::class),
+                new IssuanceContext(),
+            );
+        }
+
+        $sut->persistNewAccessToken($accessToken);
+
+        $this->assertSame(
+            $tokenId,
+            $this->database->readPrimary(
+                'SELECT id FROM phpunit_oidc_access_token WHERE id = :id',
+                ['id' => $tokenId],
+            )->fetchColumn(),
+        );
+    }
+
+
+    /**
+     * A client of the module, created at the time given (in UTC), or with no creation time.
+     */
+    protected function clientCreatedAt(?string $createdAt, string $clientId = self::CLIENT_ID): ClientEntity
+    {
+        $client = $this->createMock(ClientEntity::class);
+        $client->method('getIdentifier')->willReturn($clientId);
+        $client->method('getCreatedAt')->willReturn(
+            $createdAt === null ? null : new DateTimeImmutable($createdAt, new DateTimeZone('UTC')),
+        );
+
+        return $client;
+    }
+
+
+    /**
+     * A token of the client given, issued for no code, valid for an hour.
+     */
+    protected function accessTokenFor(
+        ClientEntity $client,
+        string $tokenId,
+        bool $isRevoked = false,
+    ): AccessTokenEntity {
+        $accessToken = $this->createMock(AccessTokenEntity::class);
+        $accessToken->method('getIdentifier')->willReturn($tokenId);
+        $accessToken->method('getClient')->willReturn($client);
+        $accessToken->method('getState')->willReturn([
+            'id' => $tokenId,
+            'client_id' => $client->getIdentifier(),
+            'is_revoked' => $isRevoked,
+            'auth_code_id' => null,
+            'expires_at' => date('Y-m-d H:i:s', time() + 3600),
+        ] + $this->accessTokenState);
+        $accessToken->method('getExpiryDateTime')->willReturn(new DateTimeImmutable('+1 hour'));
+
+        return $accessToken;
     }
 
 

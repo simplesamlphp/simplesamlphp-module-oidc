@@ -730,6 +730,16 @@ deleted them with the client already. The migration runs once, so on SQLite
 delete no client on a node still running the previous version from the time the
 migration starts until every node runs this version: such a deletion can leave
 the client's rows behind, as before.
+- With a protocol cache configured, a client created again under the client ID
+of a deleted client could use the deleted client's access tokens, and their
+refresh tokens, from the access tokens' cached copies until they expired:
+deleting a client deletes its tokens' rows, but not their cached copies. A
+cached copy of an access token now carries the registration of its client (its
+creation time), and is used only for that registration; a refresh token is
+checked through its access token. Copies cached by the previous version carry
+no registration and are no longer used: each such token is read from the
+database instead and, unless authorization codes or access tokens are kept in
+the cache only, cached again with its registration.
 - A client is now found only by its client ID exactly as registered, letter
 case included, whatever the database. MySQL and MariaDB compare the client
 table's IDs case-insensitively by default, so a request naming a client in

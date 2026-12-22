@@ -105,6 +105,15 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $this->defaultTimezone = date_default_timezone_get();
         $this->database = Database::getInstance();
 
+        // The row of the tokens' client: a token's row is answered only for the client registration it was read with
+        // (AccessTokenRepository::hydrateRow()).
+        Database::getInstance()->write('DELETE FROM phpunit_oidc_client WHERE id = :id', ['id' => self::CLIENT_ID]);
+        Database::getInstance()->write(
+            'INSERT INTO phpunit_oidc_client (id, secret, name, description, redirect_uri, scopes, created_at) ' .
+            "VALUES (:id, 'secret', 'name', 'description', '[]', '[]', :created_at)",
+            ['id' => self::CLIENT_ID, 'created_at' => self::CLIENT_REGISTRATION],
+        );
+
         $this->clientEntityMock = $this->clientMock(self::clientCreatedAt());
         $this->foundClient = $this->clientEntityMock;
         $this->clientRepositoryMock = $this->createStub(ClientRepository::class);
@@ -329,6 +338,18 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $context->end();
 
         return [$accessToken, $sut, $authCodeRepository, $codeId, $deadline];
+    }
+
+
+    /**
+     * A cached copy of a token's row as the repository writes one: its state, bound to the registration of its client.
+     */
+    protected function copyOfTheRowOf(AccessTokenEntity $accessToken): array
+    {
+        return [
+            ...$accessToken->getState(),
+            AccessTokenRepository::KEY_CACHE_ONLY_CLIENT_CREATED_AT => self::CLIENT_REGISTRATION,
+        ];
     }
 
 
@@ -1172,7 +1193,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $sut->persistNewAccessTokenInDatabase($accessToken);
 
         $this->assertNotNull($this->rowOf($accessToken->getIdentifier()));
-        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $accessToken->getIdentifier()));
+        $this->assertSame($this->copyOfTheRowOf($accessToken), $this->entryOf($sut, $accessToken->getIdentifier()));
     }
 
 
@@ -1464,7 +1485,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $accessToken = $this->newAccessToken($codeId);
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
-        $this->protocolCache->set($accessToken->getState(), 600, $sut->getCacheKey($tokenId));
+        $this->protocolCache->set($this->copyOfTheRowOf($accessToken), 600, $sut->getCacheKey($tokenId));
         $this->revokeRow($tokenId);
         $savedKeys = $this->cacheAdapter->savedKeys;
 
@@ -1489,7 +1510,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $accessToken = $this->newAccessToken($codeId);
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
-        $this->protocolCache->set($accessToken->getState(), 600, $sut->getCacheKey($tokenId));
+        $this->protocolCache->set($this->copyOfTheRowOf($accessToken), 600, $sut->getCacheKey($tokenId));
         $savedKeys = $this->cacheAdapter->savedKeys;
 
         $this->assertNotNull($this->rowOf($tokenId));
@@ -1516,7 +1537,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $accessToken = $this->newAccessToken(null);
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessTokenInDatabase($accessToken);
-        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $tokenId));
+        $this->assertSame($this->copyOfTheRowOf($accessToken), $this->entryOf($sut, $tokenId));
 
         // The row and its cached copy disagree: the copy is trusted, as before.
         $this->revokeRow($tokenId);
@@ -1538,7 +1559,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $accessToken = $this->newAccessToken(null);
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessTokenInDatabase($accessToken);
-        $copy = $accessToken->getState();
+        $copy = $this->copyOfTheRowOf($accessToken);
         unset($copy['auth_code_id']);
         $this->protocolCache->set($copy, 600, $sut->getCacheKey($tokenId));
         $this->revokeRow($tokenId);
@@ -1565,7 +1586,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $expiresAt = $this->rowOf($tokenId)['expires_at'] ?? null;
         $this->assertIsString($expiresAt);
         $this->protocolCache->set(
-            ['expires_at' => '2099-01-01 00:00:00'] + $accessToken->getState(),
+            ['expires_at' => '2099-01-01 00:00:00'] + $this->copyOfTheRowOf($accessToken),
             600,
             $sut->getCacheKey($tokenId),
         );
@@ -1614,7 +1635,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $tokenId = $accessToken->getIdentifier();
         $sut->persistNewAccessToken($accessToken);
         // A stale copy, which no lookup of the row trusts.
-        $this->protocolCache->set($accessToken->getState(), 600, $sut->getCacheKey($tokenId));
+        $this->protocolCache->set($this->copyOfTheRowOf($accessToken), 600, $sut->getCacheKey($tokenId));
         $this->revokeRow($tokenId);
         $savedKeys = $this->cacheAdapter->savedKeys;
 
@@ -1624,7 +1645,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         $this->assertSame($tokenId, $found->getIdentifier());
         $this->assertTrue($found->isRevoked());
         $this->assertSame($savedKeys, $this->cacheAdapter->savedKeys);
-        $this->assertSame($accessToken->getState(), $this->entryOf($sut, $tokenId));
+        $this->assertSame($this->copyOfTheRowOf($accessToken), $this->entryOf($sut, $tokenId));
     }
 
 

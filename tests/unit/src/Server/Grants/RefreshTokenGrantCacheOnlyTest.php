@@ -112,6 +112,15 @@ class RefreshTokenGrantCacheOnlyTest extends TestCase
             new DateTimeImmutable('2026-03-04 10:06:07', new DateTimeZone('UTC')),
         );
         $this->client->method('getDpopBoundAccessTokens')->willReturn(false);
+
+        // The row of the tokens' client: a token's row is answered only for the client registration it was read with
+        // (AccessTokenRepository::hydrateRow()).
+        Database::getInstance()->write('DELETE FROM phpunit_oidc_client WHERE id = :id', ['id' => self::CLIENT_ID]);
+        Database::getInstance()->write(
+            'INSERT INTO phpunit_oidc_client (id, secret, name, description, redirect_uri, scopes, created_at) ' .
+            "VALUES (:id, 'secret', 'name', 'description', '[]', '[]', :created_at)",
+            ['id' => self::CLIENT_ID, 'created_at' => '2026-03-04 10:06:07'],
+        );
     }
 
 

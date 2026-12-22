@@ -48,7 +48,7 @@ abstract class AbstractDatabaseRepository
 
     /**
      * The registration of the client an entry kept in the cache only was issued to (clientRegistrationOf()), beside
-     * the marker.
+     * the marker; also in a cached copy of an access token's row (AccessTokenRepository::copyOfARow()).
      */
     final public const string KEY_CACHE_ONLY_CLIENT_CREATED_AT = 'cache_only_client_created_at';
 
@@ -232,13 +232,28 @@ abstract class AbstractDatabaseRepository
 
 
     /**
-     * Whether an entry kept in the cache only was issued to the registration of the client found under its client
-     * ID: the entry has to carry the binding, null or a string, and it has to equal the client's. A null binding
-     * matches only a client which has no creation time either.
+     * Whether an entry kept in the cache only (or a cached copy of an access token's row) was issued to the
+     * registration of the client found under its client ID: the entry has to carry the binding, null or a string,
+     * and it has to equal the client's. A null binding matches only a client which has no creation time either.
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     protected function isIssuedToRegistrationOf(array $entry, ClientEntityInterface $client): bool
+    {
+        if (!$this->isBoundToARegistration($entry)) {
+            return false;
+        }
+
+        return $entry[self::KEY_CACHE_ONLY_CLIENT_CREATED_AT] === $this->clientRegistrationOf($client);
+    }
+
+
+    /**
+     * Whether an entry kept in the cache only (or a cached copy of an access token's row) carries the binding to a
+     * client registration at all, null or a string (isIssuedToRegistrationOf()): one which does not matches no client,
+     * which need not be looked up.
+     */
+    protected function isBoundToARegistration(array $entry): bool
     {
         if (!array_key_exists(self::KEY_CACHE_ONLY_CLIENT_CREATED_AT, $entry)) {
             return false;
@@ -247,7 +262,7 @@ abstract class AbstractDatabaseRepository
         /** @var mixed $binding */
         $binding = $entry[self::KEY_CACHE_ONLY_CLIENT_CREATED_AT];
 
-        return ($binding === null || is_string($binding)) && $binding === $this->clientRegistrationOf($client);
+        return $binding === null || is_string($binding);
     }
 
 

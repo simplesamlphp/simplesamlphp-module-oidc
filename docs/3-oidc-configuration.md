@@ -30,6 +30,19 @@ performance during traffic spikes.
 Caching uses Symfony Cache, so any compatible adapter can be used. See the
 `module_oidc.php` configuration file for adapter selection and parameters.
 
+A cached copy of an access token is used only for the registration of the
+client the token was issued to (the client's creation time). Once the client is
+deleted, or deleted and created again under the same client ID, its tokens'
+rows are deleted with it, and their cached copies are no longer used either.
+Refresh tokens are checked through their access tokens, so the same holds for
+them. The exceptions are those of a code kept in the cache only (see
+[What changes](#what-changes)): a new client created within the same second as
+the old one, and a cached copy of the deleted client, which a lookup racing the
+deletion can write again. On SQLite, a client's tokens are deleted after the
+client, in statements of their own: a client created again under its client ID
+before those statements have run can get an old token which is looked up in
+between, and its cached copy.
+
 The protocol cache is also where the module counts and remembers for the
 checks which need it, and **without a protocol cache these checks are not in
 force**:

@@ -111,7 +111,9 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
      * revoked copy (revokeAllByAuthCodeId()) must not be overwritten by a lookup which read the row before it was
      * revoked. Nor, while codes are kept in the cache only, is a copy of a refresh token issued for a code trusted
      * (isCopyOfARowTrusted()): its row is read, and its access token is looked up the same way
-     * (AccessTokenRepository::findById()).
+     * (AccessTokenRepository::findById()). A refresh token is found only with its access token, whose cached copy is
+     * trusted only for the registration of the client it was cached for, so a client deleted and created again under
+     * the same ID does not get the refresh tokens of the one before either.
      *
      * While access tokens are kept in the protocol cache only, refresh tokens are read from the database, and so is
      * their access token (which always has a row): cached copies are no longer kept current, and nothing is deleted.

@@ -22,17 +22,23 @@ use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
+use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\RefreshTokenEntity;
 use SimpleSAML\Module\oidc\Exceptions\TokenNotFoundException;
+use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\RefreshTokenEntityFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AccessTokenRepository;
+use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
+use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
+use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 
 #[CoversClass(RefreshTokenRepository::class)]
@@ -152,6 +158,96 @@ class RefreshTokenRepositoryTest extends TestCase
         $notFoundRefreshToken = $this->repository->findById('notoken');
 
         $this->assertNull($notFoundRefreshToken);
+    }
+
+
+    /**
+     * A refresh token is checked through its access token, whose cached copy is trusted only for the registration of
+     * the client it was cached for. A client's deletion takes its access token's row; a refresh token left behind (one
+     * written while the client was being deleted, say) is then of no use to a client created again under the same ID,
+     * while for the registration the copies were cached for it is found as before.
+     *
+     * @throws \Exception
+     */
+    public function testARefreshTokenIsNotFoundForAClientCreatedAgainUnderItsId(): void
+    {
+        $suffix = bin2hex(random_bytes(4));
+        $accessTokenId = 'refresh_token_access_token_of_a_registration_' . $suffix;
+        $refreshTokenId = 'refresh_token_of_a_registration_' . $suffix;
+        $registeredClient = $this->clientCreatedAt('2026-01-02 03:04:05');
+        $currentClient = $registeredClient;
+        $clientRepository = $this->createMock(ClientRepository::class);
+        $clientRepository->method('findById')->willReturnCallback(
+            function () use (&$currentClient): ClientEntity {
+                return $currentClient;
+            },
+        );
+        $accessToken = $this->createMock(AccessTokenEntity::class);
+        $accessToken->method('getIdentifier')->willReturn($accessTokenId);
+        $accessToken->method('getClient')->willReturn($registeredClient);
+        $accessToken->method('getExpiryDateTime')->willReturn(new DateTimeImmutable('+1 hour'));
+        $accessToken->method('getState')->willReturn([
+            'id' => $accessTokenId,
+            'scopes' => '{"openid":"openid"}',
+            'expires_at' => gmdate('Y-m-d H:i:s', time() + 3600),
+            'user_id' => self::USER_ID,
+            'client_id' => self::CLIENT_ID,
+            'is_revoked' => false,
+            'auth_code_id' => null,
+        ]);
+        $accessTokenEntityFactory = $this->createStub(AccessTokenEntityFactory::class);
+        $accessTokenEntityFactory->method('fromState')->willReturn($accessToken);
+        $refreshToken = new RefreshTokenEntity(
+            $refreshTokenId,
+            new DateTimeImmutable('+1 day', new DateTimeZone('UTC')),
+            $accessToken,
+        );
+        $refreshTokenEntityFactory = $this->createStub(RefreshTokenEntityFactory::class);
+        $refreshTokenEntityFactory->method('fromState')->willReturn($refreshToken);
+        $moduleConfig = $this->createStub(ModuleConfig::class);
+        $protocolCache = new ProtocolCache(new Psr16Cache(new ArrayAdapter()));
+        $database = Database::getInstance();
+        $accessTokenRepository = new AccessTokenRepository(
+            $moduleConfig,
+            $database,
+            $protocolCache,
+            $clientRepository,
+            $accessTokenEntityFactory,
+            new Helpers(),
+            $this->createStub(AuthCodeRepository::class),
+            new IssuanceContext(),
+        );
+        $sut = new RefreshTokenRepository(
+            $moduleConfig,
+            $database,
+            $protocolCache,
+            $accessTokenRepository,
+            $refreshTokenEntityFactory,
+            new Helpers(),
+        );
+        $accessTokenRepository->persistNewAccessToken($accessToken);
+        $sut->persistNewRefreshToken($refreshToken);
+        $database->write('DELETE FROM phpunit_oidc_access_token WHERE id = :id', ['id' => $accessTokenId]);
+
+        $this->assertSame($refreshToken, $sut->findById($refreshTokenId));
+
+        $currentClient = $this->clientCreatedAt('2026-01-02 03:04:06');
+
+        $this->assertNull($sut->findById($refreshTokenId));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey($refreshTokenId)));
+    }
+
+
+    /**
+     * A client of the module, created at the time given (in UTC).
+     */
+    protected function clientCreatedAt(string $createdAt): ClientEntity
+    {
+        $client = $this->createMock(ClientEntity::class);
+        $client->method('getIdentifier')->willReturn(self::CLIENT_ID);
+        $client->method('getCreatedAt')->willReturn(new DateTimeImmutable($createdAt, new DateTimeZone('UTC')));
+
+        return $client;
     }
 
 
