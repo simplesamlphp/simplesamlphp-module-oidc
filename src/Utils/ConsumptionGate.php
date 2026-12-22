@@ -353,10 +353,12 @@ class ConsumptionGate
 
     /**
      * A constant of the Relay client class, or null without Relay.
+     *
+     * @psalm-suppress UndefinedClass, MixedOperand Relay is an extension which may not be installed.
      */
     protected function relayConstant(string $name): ?int
     {
-        $constant = 'Relay\Relay::' . $name;
+        $constant = Relay::class . '::' . $name;
 
         return defined($constant) ? (int)constant($constant) : null;
     }

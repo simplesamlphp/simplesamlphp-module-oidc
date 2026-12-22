@@ -6,7 +6,7 @@ use Rector\CodeQuality\Rector\Class_\InlineConstructorDefaultToPropertyRector;
 use Rector\CodeQuality\Rector\ClassMethod\OptionalParametersAfterRequiredRector;
 use Rector\CodingStyle\Rector\FuncCall\FunctionFirstClassCallableRector;
 use Rector\Config\RectorConfig;
-use Rector\TypeDeclaration\Rector\StmtsAwareInterface\DeclareStrictTypesRector;
+use Rector\TypeDeclaration\Rector\StmtsAwareInterface\SafeDeclareStrictTypesRector;
 
 if (function_exists('sspmodAutoloadPSR4')) {
     spl_autoload_unregister('sspmodAutoloadPSR4');
@@ -30,5 +30,5 @@ return RectorConfig::configure()
     ])
     ->withRules([
         InlineConstructorDefaultToPropertyRector::class,
-        DeclareStrictTypesRector::class,
+        SafeDeclareStrictTypesRector::class,
     ]);
