@@ -114,6 +114,8 @@ class ClientAuthenticationRule extends AbstractRule
         // the client's fault. Anything else, such as the parser failing to start, is the OP's and stays an error.
         try {
             $clientAssertion = $this->requestParamsResolver->parseClientAssertionToken($clientAssertionParam);
+            // Read here, since this checks the time as well, and to fetch the keys can take longer than what is left.
+            $clientAssertionExpirationTime = $clientAssertion->getExpirationTime();
         } catch (JwsException $exception) {
             throw $refuse('Client Assertion could not be parsed: ' . $exception->getMessage());
         }
@@ -160,7 +162,7 @@ class ClientAuthenticationRule extends AbstractRule
         // Everything seems ok. Save it in cache so we can check for reuse.
         $this->protocolCache?->set(
             $clientAssertion->getJwtId(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime($clientAssertion->getExpirationTime()),
+            $this->helpers->dateTime()->getSecondsToExpirationTime($clientAssertionExpirationTime),
             self::KEY_CLIENT_ASSERTION_JTI,
             $clientAssertion->getJwtId(),
         );

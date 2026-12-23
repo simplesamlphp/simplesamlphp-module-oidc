@@ -53,12 +53,22 @@ parameter the OP checks in it, such as `iss`, `sub`, `jti`, `kid` or `typ`, is
 not a string. Such values used to be converted. It also expires in the second
 `exp` names, plus the allowed clock skew, and not a second later. The same goes
 for your own Trust Marks in `ModuleConfig::OPTION_FEDERATION_TRUST_MARK_TOKENS`:
-with one which is refused, the OP can not serve its entity configuration.
+with one which is refused, the OP can not serve its entity configuration. The
+federation settings page in the admin area says which one, by its key in the
+array, and why.
 - An entity statement, Trust Mark or Trust Mark status response the OP fetches has
 to have exactly the media type of the specification in `Content-Type`, such as
 `application/entity-statement+jwt`. Parameters after a `;` are allowed. It used to
 be enough if the header contained the type, for example next to a second one added
 by a reverse proxy.
+- An authorization request with a Request Object which can not be read or has
+expired, or from a new client without the needed Trust Marks, ends on the error
+page for a bad request, with HTTP 400, and not on the one for an unhandled
+exception, with HTTP 500.
+- A client whose JWKS or signed JWKS is not valid gets the error of a client
+without keys, and not HTTP 500. The log has the reason.
+- A refresh token the OP does not know gets `invalid_grant`, HTTP 400, and not
+HTTP 500.
 - A back-channel logout request follows no redirect, and a redirect is logged as an
 error. It used to be followed, in most cases without the Logout Token, and logged
 as a success.

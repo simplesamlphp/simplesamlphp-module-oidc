@@ -384,7 +384,7 @@ class Container implements ContainerInterface
         $jwks = $jwksFactory->build();
         $this->services[Jwks::class] = $jwks;
 
-        $jwksResolver = new JwksResolver($jwks);
+        $jwksResolver = new JwksResolver($jwks, $loggerService);
         $this->services[JwksResolver::class] = $jwksResolver;
         $federationParticipationValidator = new FederationParticipationValidator(
             $moduleConfig,
