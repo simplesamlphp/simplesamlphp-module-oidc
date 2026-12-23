@@ -17,6 +17,7 @@ class JwksFactory
     public function __construct(
         protected readonly ModuleConfig $moduleConfig,
         protected readonly LoggerService $loggerService,
+        protected readonly DestinationPolicyFactory $destinationPolicyFactory,
         protected readonly ?FederationCache $federationCache = null,
     ) {
     }
@@ -38,6 +39,7 @@ class JwksFactory
             maxCacheDuration: $this->moduleConfig->getFederationCacheMaxDurationForFetched(),
             cache: $this->federationCache?->cache,
             logger: $this->loggerService,
+            destinationPolicy: $this->destinationPolicyFactory->build(),
         );
     }
 }

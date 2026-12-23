@@ -27,8 +27,10 @@ use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Helpers\DateTime as DateTimeHelper;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
+use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
 use SimpleSAML\OpenID\Codebooks\ScopesEnum;
 use SimpleSAML\OpenID\Codebooks\TrustMarkStatusEndpointUsagePolicyEnum;
+use SimpleSAML\OpenID\Network\DestinationPolicy;
 use Symfony\Component\Cache\Adapter\MemcachedAdapter;
 use Symfony\Component\Cache\Adapter\RedisAdapter;
 
@@ -115,6 +117,12 @@ class ModuleConfig
     final public const string OPTION_PROTOCOL_CACHE_ONLY_LOCK_STORE = 'protocol_cache_only_lock_store';
     final public const string OPTION_DISALLOW_IMPLICIT_FOR_CONFIDENTIAL_CLIENTS =
     'disallow_implicit_for_confidential_clients';
+    final public const string OPTION_OUTBOUND_ALLOWED_SCHEMES = 'outbound_allowed_schemes';
+    final public const string OPTION_OUTBOUND_ALLOWED_HOSTS = 'outbound_allowed_hosts';
+    final public const string OPTION_OUTBOUND_ALLOWED_CIDRS = 'outbound_allowed_cidrs';
+    final public const string OPTION_OUTBOUND_ADDRESS_PINNING_MODE = 'outbound_address_pinning_mode';
+    final public const string OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS =
+    'backchannel_logout_http_client_options';
 
     final public const string OPTION_PKI_NEW_PRIVATE_KEY_PASSPHRASE = 'new_private_key_passphrase';
     final public const string OPTION_PKI_NEW_PRIVATE_KEY_FILENAME = 'new_privatekey';
@@ -681,6 +689,106 @@ class ModuleConfig
             self::OPTION_DISALLOW_IMPLICIT_FOR_CONFIDENTIAL_CLIENTS,
             false,
         );
+    }
+
+
+    /*****************************************************************************************************************
+     * Outbound destination policy (where this OP is willing to send requests).
+     ****************************************************************************************************************/
+
+    /**
+     * URI schemes an outbound request may use. Defaults to the library's own default (https only).
+     *
+     * @return list<string>
+     * @throws \Exception
+     */
+    public function getOutboundAllowedSchemes(): array
+    {
+        $schemes = $this->config()->getOptionalArray(
+            self::OPTION_OUTBOUND_ALLOWED_SCHEMES,
+            DestinationPolicy::DEFAULT_ALLOWED_SCHEMES,
+        );
+
+        return array_values(array_filter($schemes, 'is_string'));
+    }
+
+    /**
+     * Hosts this deployment declares legitimate whatever they resolve to.
+     *
+     * @return list<string>
+     * @throws \Exception
+     */
+    public function getOutboundAllowedHosts(): array
+    {
+        $hosts = $this->config()->getOptionalArray(self::OPTION_OUTBOUND_ALLOWED_HOSTS, []);
+
+        return array_values(array_filter($hosts, 'is_string'));
+    }
+
+    /**
+     * Address ranges permitted alongside the public ones, as CIDR.
+     *
+     * @return list<string>
+     * @throws \Exception
+     */
+    public function getOutboundAllowedCidrs(): array
+    {
+        $cidrs = $this->config()->getOptionalArray(self::OPTION_OUTBOUND_ALLOWED_CIDRS, []);
+
+        return array_values(array_filter($cidrs, 'is_string'));
+    }
+
+    /**
+     * How strictly to insist on connecting to the address that was validated.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getOutboundAddressPinningMode(): AddressPinningModeEnum
+    {
+        /** @psalm-suppress MixedAssignment */
+        $mode = $this->config()->getOptionalValue(
+            self::OPTION_OUTBOUND_ADDRESS_PINNING_MODE,
+            AddressPinningModeEnum::Preferred,
+        );
+
+        if ($mode instanceof AddressPinningModeEnum) {
+            return $mode;
+        }
+
+        // Accepting the backing value as well keeps a configuration written as a plain string working, which
+        // is easy to reach for when every neighbouring option in the file is a scalar.
+        if (is_string($mode) && ($case = AddressPinningModeEnum::tryFrom($mode)) instanceof AddressPinningModeEnum) {
+            return $case;
+        }
+
+        throw new ConfigurationError(
+            sprintf(
+                'Invalid value for %s. Expected a %s case or one of "%s", got "%s".',
+                self::OPTION_OUTBOUND_ADDRESS_PINNING_MODE,
+                AddressPinningModeEnum::class,
+                implode('", "', array_column(AddressPinningModeEnum::cases(), 'value')),
+                var_export($mode, true),
+            ),
+        );
+    }
+
+    /**
+     * Guzzle options for the back-channel logout requests, over the defaults of the handler. Certificates are verified
+     * unless the 'verify' option says otherwise.
+     *
+     * @return array<string,mixed>
+     * @throws \Exception
+     */
+    public function getBackChannelLogoutHttpClientOptions(): array
+    {
+        /** @var array<string,mixed> $options */
+        $options = array_filter(
+            $this->config()->getOptionalArray(self::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS, []),
+            'is_string',
+            ARRAY_FILTER_USE_KEY,
+        );
+
+        return $options;
     }
 
 

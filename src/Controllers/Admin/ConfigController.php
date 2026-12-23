@@ -14,6 +14,7 @@ use SimpleSAML\Module\oidc\Services\SessionMessagesService;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\OpenID\Federation;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 class ConfigController
 {
@@ -69,13 +70,20 @@ class ConfigController
     public function federationSettings(): Response
     {
         $trustMarks = [];
+        // The page reports a Trust Mark which is refused or can not be fetched, and still shows the rest.
         if (is_array($trustMarkTokens = $this->moduleConfig->getFederationTrustMarkTokens())) {
-            $trustMarks = array_map(
-                function (string $token): Federation\TrustMark {
-                    return $this->federation->trustMarkFactory()->fromToken($token);
-                },
-                $trustMarkTokens,
-            );
+            /** @var string $token */
+            foreach ($trustMarkTokens as $key => $token) {
+                try {
+                    $trustMarks[] = $this->federation->trustMarkFactory()->fromToken($token);
+                } catch (Throwable $exception) {
+                    $this->sessionMessagesService->addMessage(sprintf(
+                        'Trust Mark with the key %s in the configuration can not be used: %s',
+                        $key,
+                        $exception->getMessage(),
+                    ));
+                }
+            }
         }
 
         if (is_array($dynamicTrustMarks = $this->moduleConfig->getFederationDynamicTrustMarks())) {
@@ -84,14 +92,23 @@ class ConfigController
              * @var non-empty-string $trustMarkIssuerId
              */
             foreach ($dynamicTrustMarks as $trustMarkType => $trustMarkIssuerId) {
-                $trustMarkIssuerConfigurationStatement = $this->federation->entityStatementFetcher()
-                    ->fromCacheOrWellKnownEndpoint($trustMarkIssuerId);
+                try {
+                    $trustMarkIssuerConfigurationStatement = $this->federation->entityStatementFetcher()
+                        ->fromCacheOrWellKnownEndpoint($trustMarkIssuerId);
 
-                $trustMarks[] = $this->federation->trustMarkFetcher()->fromCacheOrFederationTrustMarkEndpoint(
-                    $trustMarkType,
-                    $this->moduleConfig->getIssuer(),
-                    $trustMarkIssuerConfigurationStatement,
-                );
+                    $trustMarks[] = $this->federation->trustMarkFetcher()->fromCacheOrFederationTrustMarkEndpoint(
+                        $trustMarkType,
+                        $this->moduleConfig->getIssuer(),
+                        $trustMarkIssuerConfigurationStatement,
+                    );
+                } catch (Throwable $exception) {
+                    $this->sessionMessagesService->addMessage(sprintf(
+                        'Trust Mark %s can not be fetched from %s: %s',
+                        $trustMarkType,
+                        $trustMarkIssuerId,
+                        $exception->getMessage(),
+                    ));
+                }
             }
         }
 

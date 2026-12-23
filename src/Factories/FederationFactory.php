@@ -17,6 +17,7 @@ class FederationFactory
     public function __construct(
         protected readonly ModuleConfig $moduleConfig,
         protected readonly LoggerService $loggerService,
+        protected readonly DestinationPolicyFactory $destinationPolicyFactory,
         protected readonly ?FederationCache $federationCache = null,
     ) {
     }
@@ -45,6 +46,7 @@ class FederationFactory
             logger: $this->loggerService,
             defaultTrustMarkStatusEndpointUsagePolicyEnum:
             $this->moduleConfig->getFederationTrustMarkStatusEndpointUsagePolicy(),
+            destinationPolicy: $this->destinationPolicyFactory->build(),
         );
     }
 }

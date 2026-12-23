@@ -172,4 +172,33 @@ class JsonWebKeySetServiceTest extends TestCase
 
         $this->assertEquals($JWKSet->all(), $jsonWebKeySetService->federationKeys());
     }
+
+    /**
+     * A deprecated method of web-token is one its next major version removes. Its deprecations are silenced, so PHPUnit
+     * does not report them.
+     *
+     * @throws \SimpleSAML\Error\Exception
+     */
+    public function testLoadsTheKeysWithoutADeprecation(): void
+    {
+        Configuration::loadFromArray(['certdir' => sys_get_temp_dir()], '', 'simplesaml');
+        $deprecations = [];
+        set_error_handler(
+            function (int $severity, string $message) use (&$deprecations): bool {
+                $deprecations[] = $message;
+                return true;
+            },
+            E_USER_DEPRECATED,
+        );
+
+        try {
+            $jsonWebKeySetService = new JsonWebKeySetService(new ModuleConfig());
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertCount(2, $jsonWebKeySetService->protocolKeys());
+        $this->assertCount(2, $jsonWebKeySetService->federationKeys());
+        $this->assertSame([], $deprecations);
+    }
 }

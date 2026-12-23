@@ -175,11 +175,35 @@ class RefreshTokenRepositoryTest extends TestCase
     /**
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
-    public function testErrorCheckIsRevokedInvalidToken(): void
+    public function testATokenNotFoundCountsAsRevoked(): void
     {
-        $this->expectException(RuntimeException::class);
+        $this->assertTrue($this->repository->isRefreshTokenRevoked('notoken'));
+    }
 
-        $this->repository->isRefreshTokenRevoked('notoken');
+    /**
+     * When a client is deleted, the database deletes its tokens, but the cache does not.
+     */
+    public function testACachedTokenWithoutItsAccessTokenCountsAsRevoked(): void
+    {
+        $protocolCacheMock = $this->createMock(ProtocolCache::class);
+        $protocolCacheMock->method('get')->willReturn([
+            'id' => self::REFRESH_TOKEN_ID,
+            'expires_at' => '2100-01-01 00:00:00',
+            'access_token_id' => self::ACCESS_TOKEN_ID,
+            'is_revoked' => false,
+            'auth_code_id' => null,
+        ]);
+        $this->accessTokenRepositoryMock->method('findById')->willReturn(null);
+        $repository = new RefreshTokenRepository(
+            $this->createMock(ModuleConfig::class),
+            Database::getInstance(),
+            $protocolCacheMock,
+            $this->accessTokenRepositoryMock,
+            new RefreshTokenEntityFactory(new Helpers()),
+            new Helpers(),
+        );
+
+        $this->assertTrue($repository->isRefreshTokenRevoked(self::REFRESH_TOKEN_ID));
     }
 
     /**

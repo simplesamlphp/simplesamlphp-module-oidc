@@ -137,6 +137,11 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
         $this->accessTokenRepository->findByIdInDatabase((string)$data['access_token_id']) :
         $this->accessTokenRepository->findById((string)$data['access_token_id']);
 
+        // Both were deleted, for example together with their client, and only the cache still has the refresh token.
+        if ($data['access_token'] === null) {
+            return null;
+        }
+
         $refreshTokenEntity = $this->refreshTokenEntityFactory->fromState($data);
 
         // A cache hit is not written back: a concurrent revocation written in the meantime would be overwritten. With
@@ -212,17 +217,16 @@ class RefreshTokenRepository extends AbstractDatabaseRepository implements Refre
 
     /**
      * {@inheritdoc}
+     *
+     * A token not found counts as revoked, such as one which was deleted together with its client.
+     *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function isRefreshTokenRevoked($tokenId): bool
     {
         $refreshToken = $this->findById($tokenId);
 
-        if (!$refreshToken) {
-            throw new RuntimeException("RefreshToken not found: $tokenId");
-        }
-
-        return $refreshToken->isRevoked();
+        return $refreshToken === null || $refreshToken->isRevoked();
     }
 
     /**

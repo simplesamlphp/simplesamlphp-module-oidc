@@ -14,6 +14,8 @@ use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Services\SessionMessagesService;
 use SimpleSAML\Module\oidc\Utils\Routes;
+use SimpleSAML\OpenID\Exceptions\FetchException;
+use SimpleSAML\OpenID\Exceptions\TrustMarkException;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Federation\Factories\TrustMarkFactory;
 
@@ -157,5 +159,37 @@ class ConfigControllerTest extends TestCase
             ->with('oidc:config/federation.twig');
 
         $this->sut()->federationSettings();
+    }
+
+    public function testFederationSettingsShowWhichTrustMarksCanNotBeUsed(): void
+    {
+        $this->moduleConfigMock->method('getFederationTrustMarkTokens')->willReturn(['token', 'refused']);
+        $this->moduleConfigMock->method('getFederationDynamicTrustMarks')
+            ->willReturn(['trust-mark-type' => 'trust-mark-issuer-id']);
+        $trustMarkMock = $this->createMock(Federation\TrustMark::class);
+        $this->trustMarkFactoryMock->method('fromToken')->willReturnCallback(
+            fn(string $token): Federation\TrustMark => $token === 'token' ?
+            $trustMarkMock :
+            throw new TrustMarkException('Token expired.'),
+        );
+        $this->entityStatementFetcherMock->method('fromCacheOrWellKnownEndpoint')
+            ->willThrowException(new FetchException('Outbound request refused.'));
+
+        $messages = [];
+        $this->sessionMessagesServiceMock->method('addMessage')->willReturnCallback(
+            function (string $message) use (&$messages): void {
+                $messages[] = $message;
+            },
+        );
+        $this->templateFactoryMock->expects($this->once())->method('build')->with(
+            'oidc:config/federation.twig',
+            $this->callback(fn(array $data): bool => $data['trustMarks'] === [$trustMarkMock]),
+        );
+
+        $this->sut()->federationSettings();
+
+        $this->assertCount(2, $messages);
+        $this->assertStringContainsString('key 1 in the configuration can not be used: Token expired.', $messages[0]);
+        $this->assertStringContainsString('trust-mark-issuer-id: Outbound request refused.', $messages[1]);
     }
 }

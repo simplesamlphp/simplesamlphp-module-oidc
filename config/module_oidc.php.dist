@@ -372,6 +372,30 @@ $config = [
     ModuleConfig::OPTION_PROTOCOL_CLIENT_ENTITY_CACHE_DURATION => 'PT10M', // 10 minutes
     // Cache duration for Authorization Code, Access Token, and Refresh Token will fall back to their TTL.
 
+    /**
+     * (optional) Outbound destination policy: where the OP is willing to send requests, that is, to a client's
+     * `jwks_uri`, `signed_jwks_uri` and `backchannel_logout_uri`, and for OpenID Federation statements. These URLs are
+     * named by somebody else, so only https destinations at public addresses are allowed by default, for every redirect
+     * as well. Check "Outbound destination policy" in the configuration documentation before changing any of these.
+     */
+    // URI schemes an outbound request may use. The rules on addresses apply to every scheme.
+//    ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES => ['https'],
+    // Address ranges (CIDR) allowed in addition to the public ones. Use the narrowest range that covers the
+    // destination.
+//    ModuleConfig::OPTION_OUTBOUND_ALLOWED_CIDRS => ['10.1.2.3/32'],
+    // Hosts allowed whatever address they have, for a destination a range can not describe. Whoever controls such a
+    // name decides where the request goes, so only list hosts you operate yourself.
+//    ModuleConfig::OPTION_OUTBOUND_ALLOWED_HOSTS => ['rp.internal.example'],
+    // What to do when the connection can not be held to the address which was checked, for example behind a proxy:
+    // Preferred (default) sends the request and logs a warning, Required refuses it, Disabled never tries.
+//    ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE =>
+//        \SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum::Preferred,
+
+    // (optional) Guzzle options for back-channel logout requests, see
+    // https://docs.guzzlephp.org/en/stable/request-options.html. For example, a file with the CA certificates to trust,
+    // for clients whose certificate is issued by an internal CA.
+//    ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS => ['verify' => '/etc/ssl/certs/ca-with-internal.pem'],
+
 
     /**
      * Cron related options.

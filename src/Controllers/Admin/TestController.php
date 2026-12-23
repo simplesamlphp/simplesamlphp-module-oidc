@@ -7,6 +7,7 @@ namespace SimpleSAML\Module\oidc\Controllers\Admin;
 use SimpleSAML\Module\oidc\Admin\Authorization;
 use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
 use SimpleSAML\Module\oidc\Exceptions\OidcException;
+use SimpleSAML\Module\oidc\Factories\DestinationPolicyFactory;
 use SimpleSAML\Module\oidc\Factories\TemplateFactory;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -28,6 +29,7 @@ class TestController
         protected readonly Federation $federation,
         protected readonly Helpers $helpers,
         protected readonly ArrayLogger $arrayLogger,
+        protected readonly DestinationPolicyFactory $destinationPolicyFactory,
     ) {
         $this->authorization->requireAdmin(true);
 
@@ -37,6 +39,9 @@ class TestController
             supportedAlgorithms: $this->federation->supportedAlgorithms(),
             cache: null,
             logger: $this->arrayLogger,
+            // As configured, so that this page reaches what the protocol endpoints do, and nothing else. It reports to
+            // the page as well.
+            destinationPolicy: $this->destinationPolicyFactory->build($this->arrayLogger),
         );
     }
 
@@ -131,7 +136,7 @@ class TestController
 
             try {
                 // We should not try to validate Trust Marks until we have resolved a trust chain between leaf and TA.
-                $trustChain = $this->federation->trustChainResolver()->for(
+                $trustChain = $this->federationWithArrayLogger->trustChainResolver()->for(
                     $leafEntityId,
                     [$trustAnchorId],
                 )->getShortest();

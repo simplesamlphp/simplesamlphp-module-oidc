@@ -40,6 +40,7 @@ use SimpleSAML\Module\oidc\Factories\AuthSimpleFactory;
 use SimpleSAML\Module\oidc\Factories\CacheFactory;
 use SimpleSAML\Module\oidc\Factories\ClaimTranslatorExtractorFactory;
 use SimpleSAML\Module\oidc\Factories\CryptKeyFactory;
+use SimpleSAML\Module\oidc\Factories\DestinationPolicyFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\AuthCodeEntityFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\ClaimSetEntityFactory;
@@ -225,7 +226,15 @@ class Container implements ContainerInterface
         $this->services[FederationCache::class] = $federationCache;
         $protocolCache = $cacheFactory->forProtocol();
         $this->services[ProtocolCache::class] = $protocolCache;
-        $federationFactory = new FederationFactory($moduleConfig, $loggerService, $federationCache);
+        $destinationPolicyFactory = new DestinationPolicyFactory($moduleConfig, $loggerService);
+        $this->services[DestinationPolicyFactory::class] = $destinationPolicyFactory;
+
+        $federationFactory = new FederationFactory(
+            $moduleConfig,
+            $loggerService,
+            $destinationPolicyFactory,
+            $federationCache,
+        );
         $this->services[FederationFactory::class] = $federationFactory;
         $federation = $federationFactory->build();
         $this->services[Federation::class] = $federation;
@@ -364,13 +373,18 @@ class Container implements ContainerInterface
         $codeChallengeVerifiersRepository = new CodeChallengeVerifiersRepository();
         $this->services[CodeChallengeVerifiersRepository::class] = $codeChallengeVerifiersRepository;
 
-        $jwksFactory = new JwksFactory($moduleConfig, $loggerService, $federationCache);
+        $jwksFactory = new JwksFactory(
+            $moduleConfig,
+            $loggerService,
+            $destinationPolicyFactory,
+            $federationCache,
+        );
         $this->services[JwksFactory::class] = $jwksFactory;
 
         $jwks = $jwksFactory->build();
         $this->services[Jwks::class] = $jwks;
 
-        $jwksResolver = new JwksResolver($jwks);
+        $jwksResolver = new JwksResolver($jwks, $loggerService);
         $this->services[JwksResolver::class] = $jwksResolver;
         $federationParticipationValidator = new FederationParticipationValidator(
             $moduleConfig,

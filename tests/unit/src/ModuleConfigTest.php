@@ -18,6 +18,7 @@ use SimpleSAML\Module\oidc\Bridges\SspBridge;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
+use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
 use SimpleSAML\OpenID\Codebooks\TrustMarkStatusEndpointUsagePolicyEnum;
 use SimpleSAML\Utils\Config;
 use SimpleSAML\Utils\HTTP;
@@ -702,5 +703,121 @@ class ModuleConfigTest extends TestCase
         ]);
 
         $this->assertSame([], $sut->getProtocolCacheOnlyArtifacts());
+    }
+
+    /*****************************************************************************************************************
+     * Outbound destination policy.
+     ****************************************************************************************************************/
+
+    /**
+     * The literal scheme rather than the library's constant: the OP makes no plaintext request unless asked to.
+     *
+     * @throws \Exception
+     */
+    public function testOutboundRequestsAreLimitedToHttpsUnlessConfiguredOtherwise(): void
+    {
+        $this->assertSame(['https'], $this->sut()->getOutboundAllowedSchemes());
+    }
+
+    /**
+     * @throws \Exception
+     */
+    public function testOutboundListsKeepOnlyStringEntriesAndStayLists(): void
+    {
+        $sut = $this->sut(overrides: [
+            ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES => ['https', 42, 'http', ['nested']],
+            ModuleConfig::OPTION_OUTBOUND_ALLOWED_HOSTS => [null, 'rp.example.org', 7],
+            ModuleConfig::OPTION_OUTBOUND_ALLOWED_CIDRS => ['10.0.0.0/8', false, '192.168.0.0/16'],
+        ]);
+
+        $this->assertSame(['https', 'http'], $sut->getOutboundAllowedSchemes());
+        $this->assertSame(['rp.example.org'], $sut->getOutboundAllowedHosts());
+        $this->assertSame(['10.0.0.0/8', '192.168.0.0/16'], $sut->getOutboundAllowedCidrs());
+    }
+
+    /**
+     * @throws \Exception
+     */
+    public function testNoHostOrAddressRangeIsExemptedByDefault(): void
+    {
+        $sut = $this->sut();
+
+        $this->assertSame([], $sut->getOutboundAllowedHosts());
+        $this->assertSame([], $sut->getOutboundAllowedCidrs());
+    }
+
+    /**
+     * @throws \Exception
+     */
+    public function testOutboundAddressPinningDefaultsToPreferred(): void
+    {
+        $this->assertSame(AddressPinningModeEnum::Preferred, $this->sut()->getOutboundAddressPinningMode());
+    }
+
+    /**
+     * @throws \Exception
+     */
+    #[DataProvider('outboundAddressPinningModeDataProvider')]
+    public function testOutboundAddressPinningIsReadFromAnEnumCaseOrItsValue(
+        mixed $configured,
+        AddressPinningModeEnum $expected,
+    ): void {
+        $this->assertSame(
+            $expected,
+            $this->sut(overrides: [ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE => $configured])
+                ->getOutboundAddressPinningMode(),
+        );
+    }
+
+    /**
+     * @return array<string,array{mixed,\SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum}>
+     */
+    public static function outboundAddressPinningModeDataProvider(): array
+    {
+        return [
+            'enum case' => [AddressPinningModeEnum::Required, AddressPinningModeEnum::Required],
+            'backing value' => ['required', AddressPinningModeEnum::Required],
+            'disabled as a string' => ['disabled', AddressPinningModeEnum::Disabled],
+        ];
+    }
+
+    /**
+     * @throws \Exception
+     */
+    #[DataProvider('invalidOutboundAddressPinningModeDataProvider')]
+    public function testRejectsAnUnknownOutboundAddressPinningMode(mixed $configured): void
+    {
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE);
+
+        $this->sut(overrides: [ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE => $configured])
+            ->getOutboundAddressPinningMode();
+    }
+
+    /**
+     * @throws \Exception
+     */
+    public function testBackChannelLogoutHttpClientOptionsKeepOnlyNamedOptions(): void
+    {
+        $this->assertSame([], $this->sut()->getBackChannelLogoutHttpClientOptions());
+        $this->assertSame(
+            ['verify' => '/etc/ssl/internal-ca.pem'],
+            $this->sut(overrides: [
+                ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS =>
+                    ['verify' => '/etc/ssl/internal-ca.pem', 'stray value'],
+            ])->getBackChannelLogoutHttpClientOptions(),
+        );
+    }
+
+    /**
+     * @return array<string,array{mixed}>
+     */
+    public static function invalidOutboundAddressPinningModeDataProvider(): array
+    {
+        return [
+            'unknown string' => ['sometimes'],
+            'not a string' => [true],
+            'an array' => [['required']],
+        ];
     }
 }

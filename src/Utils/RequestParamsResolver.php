@@ -6,9 +6,11 @@ namespace SimpleSAML\Module\oidc\Utils;
 
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Helpers;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
 use SimpleSAML\OpenID\Core;
+use SimpleSAML\OpenID\Exceptions\JwsException;
 use SimpleSAML\OpenID\Federation;
 
 /**
@@ -55,7 +57,7 @@ class RequestParamsResolver
     /**
      * Get all request params, including those from Request Object if present.
      *
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function getAll(ServerRequestInterface $request): array
     {
@@ -72,7 +74,7 @@ class RequestParamsResolver
      * Get all request params based on allowed methods, including those from Request Object if present.
      *
      * @param \SimpleSAML\OpenID\Codebooks\HttpMethodsEnum[] $allowedMethods
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function getAllBasedOnAllowedMethods(
         ServerRequestInterface $request,
@@ -89,7 +91,7 @@ class RequestParamsResolver
     /**
      * Get param value from HTTP request or Request Object if present.
      *
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function get(string $paramKey, ServerRequestInterface $request): mixed
     {
@@ -100,7 +102,7 @@ class RequestParamsResolver
      * Get param value from HTTP request or Request Object if present, based on allowed methods.
      *
      * @param \SimpleSAML\OpenID\Codebooks\HttpMethodsEnum[] $allowedMethods
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function getBasedOnAllowedMethods(
         string $paramKey,
@@ -119,7 +121,7 @@ class RequestParamsResolver
      * @param \Psr\Http\Message\ServerRequestInterface $request
      * @param \SimpleSAML\OpenID\Codebooks\HttpMethodsEnum[] $allowedMethods
      * @return string|null
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      */
     public function getAsStringBasedOnAllowedMethods(
         string $paramKey,
@@ -150,12 +152,21 @@ class RequestParamsResolver
     /**
      * Check if Request Object is present as request param and parse it to use its claims as params.
      *
-     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException If the Request Object is not valid.
      */
     protected function resolveRequestObjectParams(array $requestParams): array
     {
         if (array_key_exists(ParamsEnum::Request->value, $requestParams)) {
-            return $this->parseRequestObjectToken((string)$requestParams[ParamsEnum::Request->value])->getPayload();
+            try {
+                return $this->parseRequestObjectToken((string)$requestParams[ParamsEnum::Request->value])
+                    ->getPayload();
+            } catch (JwsException $exception) {
+                throw OidcServerException::invalidRequest(
+                    ParamsEnum::Request->value,
+                    'Request object error: ' . $exception->getMessage(),
+                    $exception,
+                );
+            }
         }
 
         return [];

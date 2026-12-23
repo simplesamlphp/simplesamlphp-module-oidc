@@ -9,11 +9,13 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Helpers;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Core;
 use SimpleSAML\OpenID\Core\Factories\RequestObjectFactory;
 use SimpleSAML\OpenID\Core\RequestObject;
+use SimpleSAML\OpenID\Exceptions\JwsException;
 use SimpleSAML\OpenID\Federation;
 
 #[CoversClass(RequestParamsResolver::class)]
@@ -114,6 +116,29 @@ class RequestParamsResolverTest extends TestCase
             array_merge($queryParams, $this->requestObjectParams),
             $this->mock($helpersMock)->getAll($this->requestMock),
         );
+    }
+
+    /**
+     * An exception of the library would end on the error page of SimpleSAMLphp.
+     */
+    public function testRefusesAnInvalidRequestObjectWithAProtocolError(): void
+    {
+        $httpHelperMock = $this->createMock(Helpers\Http::class);
+        $httpHelperMock->method('getAllRequestParams')->willReturn(['request' => 'token']);
+        $helpersMock = $this->createMock(Helpers::class);
+        $helpersMock->method('http')->willReturn($httpHelperMock);
+        $requestObjectFactoryMock = $this->createMock(RequestObjectFactory::class);
+        $requestObjectFactoryMock->method('fromToken')->willThrowException(new JwsException('Token expired.'));
+        $coreMock = $this->createMock(Core::class);
+        $coreMock->method('requestObjectFactory')->willReturn($requestObjectFactoryMock);
+
+        try {
+            $this->mock($helpersMock, $coreMock)->getAll($this->requestMock);
+            $this->fail('No exception.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('invalid_request', $exception->getErrorType());
+            $this->assertStringContainsString('Token expired.', (string)$exception->getHint());
+        }
     }
 
     public function testCanGetAllBasedOnAllowedMethods(): void

@@ -25,7 +25,11 @@ use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\OpenID\Codebooks\EntityTypesEnum;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
+use SimpleSAML\OpenID\Exceptions\JwsException;
+use SimpleSAML\OpenID\Exceptions\OpenIdException;
 use SimpleSAML\OpenID\Federation;
+use SimpleSAML\OpenID\Federation\TrustChain;
+use SimpleSAML\OpenID\Federation\TrustChainBag;
 use Throwable;
 
 class ClientIdRule extends AbstractRule
@@ -137,10 +141,10 @@ class ClientIdRule extends AbstractRule
         // Note that this is only possible if we have JWKS configured for common TA, so we can check TA Configuration
         // signature.
         try {
-            $trustChain = $this->federation->trustChainResolver()->for(
+            $trustChain = $this->selectTrustChain($this->federation->trustChainResolver()->for(
                 $clientEntityId,
                 $this->moduleConfig->getFederationTrustAnchorIds(),
-            )->getShortest();
+            ));
         } catch (ConfigurationError $exception) {
             throw OidcServerException::serverError(
                 'invalid OIDC configuration: ' . $exception->getMessage(),
@@ -164,7 +168,15 @@ class ClientIdRule extends AbstractRule
             if (!is_array($localTrustAnchorJwks)) {
                 throw OidcServerException::serverError('Unexpected JWKS format.');
             }
-            $trustAnchorEntityConfiguration->verifyWithKeySet($localTrustAnchorJwks);
+            try {
+                $trustAnchorEntityConfiguration->verifyWithKeySet($localTrustAnchorJwks);
+            } catch (JwsException $exception) {
+                throw OidcServerException::invalidTrustChain(
+                    'Trust Anchor not signed with its configured keys: ' . $exception->getMessage(),
+                    null,
+                    $exception,
+                );
+            }
         }
 
         $clientFederationEntity = $trustChain->getResolvedLeaf();
@@ -217,7 +229,15 @@ class ClientIdRule extends AbstractRule
         throw OidcServerException::accessDenied('Client JWKS not available.');
 
         // Verify signature on Request Object using client JWKS.
-        $requestObject->verifyWithKeySet($clientJwks);
+        try {
+            $requestObject->verifyWithKeySet($clientJwks);
+        } catch (Throwable $exception) {
+            throw OidcServerException::invalidRequest(
+                ParamsEnum::Request->value,
+                'Request object error: ' . $exception->getMessage(),
+                $exception,
+            );
+        }
 
         // Check if federation participation is limited by Trust Marks.
         if (
@@ -225,7 +245,27 @@ class ClientIdRule extends AbstractRule
                 $trustAnchorEntityConfiguration->getIssuer(),
             )
         ) {
-            $this->federationParticipationValidator->byTrustMarksFor($trustChain);
+            try {
+                $this->federationParticipationValidator->byTrustMarksFor($trustChain);
+            } catch (OpenIdException $exception) {
+                throw OidcServerException::accessDenied(
+                    'federation participation refused: ' . $exception->getMessage(),
+                    null,
+                    $exception,
+                );
+            }
+        }
+
+        // This checks the time again: the steps above can take longer than the Request Object had left, and the rules
+        // after this one would refuse it.
+        try {
+            $requestObjectExpirationTime = $requestObject->getExpirationTime();
+        } catch (OpenIdException $exception) {
+            throw OidcServerException::invalidRequest(
+                ParamsEnum::Request->value,
+                'Request object error: ' . $exception->getMessage(),
+                $exception,
+            );
         }
 
         // All is verified, We can persist (new) client registration.
@@ -238,7 +278,7 @@ class ClientIdRule extends AbstractRule
         // Mark Request Object as used.
         $this->federationCache?->set(
             $requestObject->getJwtId(),
-            $this->helpers->dateTime()->getSecondsToExpirationTime($requestObject->getExpirationTime()),
+            $this->helpers->dateTime()->getSecondsToExpirationTime($requestObjectExpirationTime),
             self::KEY_REQUEST_OBJECT_JTI,
             $requestObject->getJwtId(),
         );
@@ -248,5 +288,27 @@ class ClientIdRule extends AbstractRule
         $currentResultBag->add(new Result(RequestObjectRule::class, $requestObject->getPayload()));
 
         return new Result($this->getKey(), $registrationClient);
+    }
+
+    /**
+     * The shortest Trust Chain under which the client can be a Relying Party. The constraints of a chain can leave that
+     * entity type out, and its metadata policies can refuse the client, while those of a longer one do not. If no chain
+     * will do, the shortest one, which is then refused.
+     *
+     * @throws \SimpleSAML\OpenID\Exceptions\TrustChainException
+     */
+    protected function selectTrustChain(TrustChainBag $trustChainBag): TrustChain
+    {
+        foreach ($trustChainBag->getAll() as $trustChain) {
+            try {
+                if ($trustChain->getResolvedMetadata(EntityTypesEnum::OpenIdRelyingParty) !== null) {
+                    return $trustChain;
+                }
+            } catch (OpenIdException) {
+                continue;
+            }
+        }
+
+        return $trustChainBag->getShortest();
     }
 }
