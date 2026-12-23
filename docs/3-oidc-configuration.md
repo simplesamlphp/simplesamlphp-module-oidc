@@ -264,6 +264,7 @@ their users log in again.
 The OpenID Provider (OP) sends requests to URLs named by somebody else:
 
 - a client's `jwks_uri` or `signed_jwks_uri`, to verify what the client signed;
+- a client's `backchannel_logout_uri`, to deliver a Logout Token;
 - with OpenID Federation enabled, entity statements and Trust Mark documents,
 where one statement says which URL to fetch next.
 
@@ -278,9 +279,6 @@ non-public address, even if it has public addresses as well;
 Every redirect the OP follows is checked in the same way. No setting is needed
 for this. For a refused request, the log has an error with the text
 `Outbound request` and the reason.
-
-The policy does not cover back-channel logout requests: the OP sends them to
-the `backchannel_logout_uri` of a client whatever its address is.
 
 An egress firewall, or a proxy which can not reach internal networks, is a
 stronger protection than a check in the application. Use it where you can.
@@ -318,7 +316,8 @@ ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES => ['https', 'http'],
 ```
 
 A range which is not valid CIDR notation is an error: until it is corrected,
-authorization and token requests fail.
+authorization and token requests fail, and no back-channel logout request is
+sent.
 
 ### Address pinning
 
@@ -339,6 +338,34 @@ every request, except to the hosts you allow by name and to URLs with an IP
 address in place of a host name.
 - `Disabled` (`'disabled'`): nothing is pinned, and nothing is logged. Use it if
 a proxy decides which destinations can be reached.
+
+### Certificates of back-channel logout endpoints
+
+The OP verifies the certificate of a client's `backchannel_logout_uri`, since a
+Logout Token says which user logs out. If the certificate is issued by a
+certificate authority (CA) the server does not trust, such as an internal one,
+name a file with the CA certificates to trust in place of the server's own:
+
+```php
+ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS => [
+    'verify' => '/etc/ssl/certs/ca-with-internal.pem',
+],
+```
+
+The option takes any [Guzzle request
+option](https://docs.guzzlephp.org/en/stable/request-options.html). These have a
+default which is not Guzzle's:
+
+- `timeout`: 3 seconds for each request, not including the time the check of the
+destination takes to look up the host name. The lookups run one after another,
+so if DNS does not answer, a logout which concerns several clients takes the sum
+of them.
+- `connect_timeout`: 3 seconds to connect, within the `timeout`. If you raise the
+`timeout` for a client which is slow to connect, raise this one as well.
+- `allow_redirects`: `false`, since a redirect could take the Logout Token to
+another party. A redirect is logged as an error.
+
+Only use `'verify' => false` for testing.
 
 ## Relying Party (RP) administration
 

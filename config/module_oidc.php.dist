@@ -373,10 +373,10 @@ $config = [
     // Cache duration for Authorization Code, Access Token, and Refresh Token will fall back to their TTL.
 
     /**
-     * (optional) Outbound destination policy: where the OP is willing to send the requests it makes to fetch a
-     * client's `jwks_uri` or `signed_jwks_uri`, and OpenID Federation statements. These URLs are named by somebody
-     * else, so only https destinations at public addresses are allowed by default, for every redirect as well. Check
-     * "Outbound destination policy" in the configuration documentation before changing any of these.
+     * (optional) Outbound destination policy: where the OP is willing to send requests, that is, to a client's
+     * `jwks_uri`, `signed_jwks_uri` and `backchannel_logout_uri`, and for OpenID Federation statements. These URLs are
+     * named by somebody else, so only https destinations at public addresses are allowed by default, for every redirect
+     * as well. Check "Outbound destination policy" in the configuration documentation before changing any of these.
      */
     // URI schemes an outbound request may use. The rules on addresses apply to every scheme.
 //    ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES => ['https'],
@@ -390,6 +390,11 @@ $config = [
     // Preferred (default) sends the request and logs a warning, Required refuses it, Disabled never tries.
 //    ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE =>
 //        \SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum::Preferred,
+
+    // (optional) Guzzle options for back-channel logout requests, see
+    // https://docs.guzzlephp.org/en/stable/request-options.html. For example, a file with the CA certificates to trust,
+    // for clients whose certificate is issued by an internal CA.
+//    ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS => ['verify' => '/etc/ssl/certs/ca-with-internal.pem'],
 
 
     /**

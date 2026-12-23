@@ -795,6 +795,21 @@ class ModuleConfigTest extends TestCase
     }
 
     /**
+     * @throws \Exception
+     */
+    public function testBackChannelLogoutHttpClientOptionsKeepOnlyNamedOptions(): void
+    {
+        $this->assertSame([], $this->sut()->getBackChannelLogoutHttpClientOptions());
+        $this->assertSame(
+            ['verify' => '/etc/ssl/internal-ca.pem'],
+            $this->sut(overrides: [
+                ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS =>
+                    ['verify' => '/etc/ssl/internal-ca.pem', 'stray value'],
+            ])->getBackChannelLogoutHttpClientOptions(),
+        );
+    }
+
+    /**
      * @return array<string,array{mixed}>
      */
     public static function invalidOutboundAddressPinningModeDataProvider(): array

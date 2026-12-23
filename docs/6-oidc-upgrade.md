@@ -19,9 +19,11 @@ What you may have to do:
 
 - If the OP sends requests to an internal address, or over plain `http`, allow it
 in `module_oidc.php`. The OP refuses such requests by default: to a client's
-`jwks_uri` or `signed_jwks_uri`, for OpenID Federation, and for every redirect it
-follows. A client whose keys can not be fetched for this reason can not use
-`private_key_jwt` authentication or signed Request Objects.
+`jwks_uri`, `signed_jwks_uri` or `backchannel_logout_uri`, for OpenID
+Federation, and for every redirect it follows. A client whose keys can not be
+fetched for this reason can not use `private_key_jwt` authentication or signed
+Request Objects, and one whose logout URI is refused is not told that a user
+logged out.
 
   ```php
   // The narrowest range which covers the destination...
@@ -35,6 +37,11 @@ these options, and two more: `ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES`
 and `ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE`. Read it as well if the
 OP reaches the Internet through a proxy, and can not resolve public host names
 itself.
+- If a client's `backchannel_logout_uri` has a certificate the server does not
+trust, such as one of an internal certificate authority, set the CA file in
+`ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS`. Earlier versions
+did not verify the certificate, so a Logout Token, which says which user logs
+out, could be read on the way. This version does not send it to such a client.
 - If OpenID Federation is enabled, or has been, clean up the clients which
 registered themselves (below).
 
@@ -52,6 +59,9 @@ to have exactly the media type of the specification in `Content-Type`, such as
 `application/entity-statement+jwt`. Parameters after a `;` are allowed. It used to
 be enough if the header contained the type, for example next to a second one added
 by a reverse proxy.
+- A back-channel logout request follows no redirect, and a redirect is logged as an
+error. It used to be followed, in most cases without the Logout Token, and logged
+as a success.
 - The `constraints` of a subordinate statement (`max_path_length`,
 `naming_constraints` and `allowed_entity_types`) are enforced. An entity whose
 every trust chain breaks one can not register. Nor can one whose every chain has

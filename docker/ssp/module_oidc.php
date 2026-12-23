@@ -116,6 +116,12 @@ $config = [
 
     ModuleConfig::OPTION_CRON_TAG => 'hourly',
 
+    // The conformance suite's back-channel logout client (docker/conformance.sql) is reached at https://nginx:8443, on
+    // the Docker network the suite and the OP share: a private address, with a self-signed certificate for another name.
+    // Never turn the verification off in production.
+    ModuleConfig::OPTION_OUTBOUND_ALLOWED_HOSTS => ['nginx'],
+    ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS => ['verify' => false],
+
     ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER => \Symfony\Component\Cache\Adapter\FilesystemAdapter::class,
     ModuleConfig::OPTION_PROTOCOL_CACHE_ADAPTER_ARGUMENTS => [
         // Use defaults

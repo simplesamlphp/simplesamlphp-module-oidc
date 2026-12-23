@@ -121,6 +121,8 @@ class ModuleConfig
     final public const string OPTION_OUTBOUND_ALLOWED_HOSTS = 'outbound_allowed_hosts';
     final public const string OPTION_OUTBOUND_ALLOWED_CIDRS = 'outbound_allowed_cidrs';
     final public const string OPTION_OUTBOUND_ADDRESS_PINNING_MODE = 'outbound_address_pinning_mode';
+    final public const string OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS =
+    'backchannel_logout_http_client_options';
 
     final public const string OPTION_PKI_NEW_PRIVATE_KEY_PASSPHRASE = 'new_private_key_passphrase';
     final public const string OPTION_PKI_NEW_PRIVATE_KEY_FILENAME = 'new_privatekey';
@@ -768,6 +770,25 @@ class ModuleConfig
                 var_export($mode, true),
             ),
         );
+    }
+
+    /**
+     * Guzzle options for the back-channel logout requests, over the defaults of the handler. Certificates are verified
+     * unless the 'verify' option says otherwise.
+     *
+     * @return array<string,mixed>
+     * @throws \Exception
+     */
+    public function getBackChannelLogoutHttpClientOptions(): array
+    {
+        /** @var array<string,mixed> $options */
+        $options = array_filter(
+            $this->config()->getOptionalArray(self::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS, []),
+            'is_string',
+            ARRAY_FILTER_USE_KEY,
+        );
+
+        return $options;
     }
 
 
