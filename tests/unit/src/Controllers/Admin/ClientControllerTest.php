@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit\Controllers\Admin;
 
 use Closure;
+use Exception;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -28,6 +29,7 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\Helpers\Client as ClientHelper;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Services\SessionMessagesService;
 use SimpleSAML\Module\oidc\Utils\Routes;
@@ -215,7 +217,7 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->expects($this->once())->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
         $this->templateFactoryMock->expects($this->once())->method('build')
             ->with('oidc:clients/show.twig');
@@ -248,7 +250,7 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->expects($this->once())->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
         $this->clientEntityMock->expects($this->once())->method('restoreSecret');
         $this->clientRepositoryMock->expects($this->once())->method('update')
@@ -272,7 +274,7 @@ class ClientControllerTest extends TestCase
             ['client_id' => 'clientId', 'secret' => '123'],
         );
         $this->clientEntityMock->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->clientRepositoryMock->expects($this->once())->method('update')
             ->with($this->clientEntityMock)
             ->willThrowException(new ClientNotFoundException('Client not found.'));
@@ -285,6 +287,37 @@ class ClientControllerTest extends TestCase
     }
 
 
+    /**
+     * A cache which refuses to delete the client's copies fails the reset once the secret is written: the reset is
+     * logged all the same, and no message says it went through.
+     */
+    public function testASecretResetWhichTheCacheFailsIsLoggedBeforeItsFailureIsRaised(): void
+    {
+        $request = Request::create(
+            '/resetSecret?client_id=clientId',
+            'POST',
+            ['client_id' => 'clientId', 'secret' => '123'],
+        );
+        $this->clientEntityMock->method('getSecret')->willReturn('123');
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
+        $failure = OidcServerException::serverError('The protocol cache refused a deletion.');
+        $this->clientRepositoryMock->expects($this->once())->method('update')
+            ->with($this->clientEntityMock)
+            ->willThrowException($failure);
+        $this->loggerMock->expects($this->once())->method('info')
+            ->with('Client secret has been reset.', ['client_id' => 'clientId']);
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        try {
+            $this->sut()->resetSecret($request);
+            $this->fail('A secret reset which the cache failed was answered as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+    }
+
+
     public function testResetSecretThrowsIfCurrentSecretNotValid(): void
     {
         $request = Request::create(
@@ -294,7 +327,7 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->expects($this->once())->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
 
         $this->expectException(OidcException::class);
@@ -313,12 +346,15 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->expects($this->once())->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('deleted'));
         $this->clientRepositoryMock->expects($this->once())->method('delete')
             ->with($this->clientEntityMock);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client has been deleted.', ['client_id' => 'clientId']);
 
         $this->sut()->delete($request);
     }
@@ -336,7 +372,7 @@ class ClientControllerTest extends TestCase
             ['client_id' => 'clientId', 'secret' => '123'],
         );
         $this->clientEntityMock->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->clientRepositoryMock->expects($this->once())->method('delete')
             ->with($this->clientEntityMock)
             ->willThrowException(new ClientNotFoundException('Client not found.'));
@@ -350,6 +386,37 @@ class ClientControllerTest extends TestCase
     }
 
 
+    /**
+     * A cache which refuses to delete the client's copies fails the deletion once the row is deleted: the deletion is
+     * logged all the same, and no message says it went through.
+     */
+    public function testADeletionWhichTheCacheFailsIsLoggedBeforeItsFailureIsRaised(): void
+    {
+        $request = Request::create(
+            '/delete?client_id=clientId',
+            'POST',
+            ['client_id' => 'clientId', 'secret' => '123'],
+        );
+        $this->clientEntityMock->method('getSecret')->willReturn('123');
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
+        $failure = OidcServerException::serverError('The protocol cache refused a deletion.');
+        $this->clientRepositoryMock->expects($this->once())->method('delete')
+            ->with($this->clientEntityMock)
+            ->willThrowException($failure);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client has been deleted.', ['client_id' => 'clientId']);
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        try {
+            $this->sut()->delete($request);
+            $this->fail('A deletion which the cache failed was answered as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+    }
+
+
     public function testDeleteThrowsIfCurrentSecretNotValid(): void
     {
         $request = Request::create(
@@ -359,7 +426,7 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->expects($this->once())->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
 
         $this->expectException(OidcException::class);
@@ -403,7 +470,7 @@ class ClientControllerTest extends TestCase
         $genericClientMock->method('getSecret')->willReturn('123');
         $genericClientMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $genericClientMock->expects($this->never())->method('restoreSecret');
-        $this->clientRepositoryMock->method('findById')->with('vci_generic')->willReturn($genericClientMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->with('vci_generic')->willReturn($genericClientMock);
         $this->clientFormMock->method('isSuccess')->willReturn(true);
         $this->clientFormMock->method('getValues')->willReturn($this->sampleFormData);
         $this->clientEntityFactoryMock->method('fromData')->willReturn($this->clientEntityMock);
@@ -500,6 +567,40 @@ class ClientControllerTest extends TestCase
 
 
     /**
+     * A cache which refuses to clear the cached answers for the new client's origins fails the saving once they are
+     * saved: the addition is logged all the same, and no message says it went through.
+     */
+    public function testAnAdditionWhichTheCacheFailsIsLoggedBeforeItsFailureIsRaised(): void
+    {
+        $this->authorizationMock->method('isAdmin')->willReturn(true);
+        $this->clientFormMock->method('isSuccess')->willReturn(true);
+        $this->clientFormMock->method('getValues')->willReturn([
+            ...$this->sampleFormData,
+            ClientForm::FIELD_CLIENT_ID => 'MozillaThunderbird',
+            'allowed_origin' => ['https://rp.example.org'],
+        ]);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('MozillaThunderbird');
+        $this->clientEntityFactoryMock->method('fromData')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('isIdentifierTakenIgnoringCase')->willReturn(false);
+        $this->clientRepositoryMock->expects($this->once())->method('add')->with($this->clientEntityMock);
+        $failure = OidcServerException::serverError('The protocol cache refused a deletion.');
+        $this->allowedOriginRepositoryMock->expects($this->once())->method('set')
+            ->with('MozillaThunderbird', ['https://rp.example.org'])
+            ->willThrowException($failure);
+        $this->loggerMock->expects($this->once())->method('info')
+            ->with('Client has been added.', ['client_id' => 'MozillaThunderbird']);
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        try {
+            $this->sut()->add();
+            $this->fail('An addition which the cache failed was answered as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame($failure, $exception);
+        }
+    }
+
+
+    /**
      * What an administrator leaves empty is generated, each value on its own.
      */
     public function testAnAdministratorMayGiveTheIdAlone(): void
@@ -583,7 +684,7 @@ class ClientControllerTest extends TestCase
         );
         $this->authorizationMock->method('isAdmin')->willReturn(true);
         $this->clientEntityMock->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $clientHelperMock = $this->createMock(ClientHelper::class);
         $clientHelperMock->expects($this->once())->method('problemsWithGivenSecret')->with($givenSecret)
             ->willReturn([]);
@@ -607,7 +708,7 @@ class ClientControllerTest extends TestCase
         );
         $this->authorizationMock->method('isAdmin')->willReturn(true);
         $this->clientEntityMock->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $clientHelperMock = $this->createMock(ClientHelper::class);
         $clientHelperMock->method('problemsWithGivenSecret')->willReturn(['The client secret is too short.']);
         $this->helpersMock->method('client')->willReturn($clientHelperMock);
@@ -638,7 +739,7 @@ class ClientControllerTest extends TestCase
         $this->authorizationMock->method('getUserId')->willReturn('user@example.org');
         $this->generatedIdentifierIs('_generated');
         $this->clientEntityMock->method('getSecret')->willReturn('123');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->helpersMock->expects($this->never())->method('client');
 
         $this->clientEntityMock->expects($this->once())->method('restoreSecret')->with('_generated');
@@ -652,7 +753,7 @@ class ClientControllerTest extends TestCase
     public function testTheClientPageOffersAGivenSecretToAnAdministratorOnly(): void
     {
         $request = Request::create('/', 'GET', ['client_id' => 'clientId']);
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $isAdmin = true;
         $this->authorizationMock->method('isAdmin')->willReturnCallback(function () use (&$isAdmin): bool {
             return $isAdmin;
@@ -694,7 +795,7 @@ class ClientControllerTest extends TestCase
         $this->clientEntityFactoryMock->expects($this->once())->method('fromData')
             ->willReturn($this->clientEntityMock);
 
-        $this->clientRepositoryMock->expects($this->once())->method('findByEntityIdentifier')
+        $this->clientRepositoryMock->expects($this->once())->method('findByEntityIdentifierOnPrimary')
             ->willReturn($this->createMock(ClientEntityInterface::class));
 
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
@@ -733,7 +834,7 @@ class ClientControllerTest extends TestCase
         // Enum can't be doubled :/.
         $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
 
         // Updated client.
@@ -768,7 +869,7 @@ class ClientControllerTest extends TestCase
         $this->authorizationMock->method('getUserId')->willReturn('user@example.org');
         $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')
             ->with('clientId', 'user@example.org')->willReturn($this->clientEntityMock);
         $updatedClientMock = $this->createMock(ClientEntityInterface::class);
         $this->clientFormMock->method('isSuccess')->willReturn(true);
@@ -791,7 +892,7 @@ class ClientControllerTest extends TestCase
         $request = Request::create('/edit?client_id=clientId', 'GET', ['client_id' => 'clientId']);
         $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $updatedClientMock = $this->createMock(ClientEntityInterface::class);
         $this->clientFormMock->method('isSuccess')->willReturn(true);
         $this->clientFormMock->method('getValues')->willReturn($this->sampleFormData);
@@ -809,6 +910,60 @@ class ClientControllerTest extends TestCase
     }
 
 
+    /**
+     * A cache which refuses to delete the client's copies fails the update once the row is written: the allowed
+     * origins are saved all the same, so that the whole change is in force on the database, and the refusal is
+     * raised once they are, with no message saying the client was updated. It comes before a refusal to clear the
+     * origins' cached answers. Origins which could not be saved are part of the change not made, and their failure is
+     * raised in its place.
+     */
+    #[DataProvider('originsOutcomesProvider')]
+    public function testAnEditWhoseCachedCopiesStaySavesTheOriginsAndThenRaisesTheFailure(
+        ?Exception $originsFailure,
+        bool $isTheOriginsFailureRaised,
+    ): void {
+        $request = Request::create('/edit?client_id=clientId', 'GET', ['client_id' => 'clientId']);
+        $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
+        $updatedClientMock = $this->createMock(ClientEntityInterface::class);
+        $this->clientFormMock->method('isSuccess')->willReturn(true);
+        $this->clientFormMock->method('getValues')->willReturn($this->sampleFormData);
+        $this->clientEntityFactoryMock->method('fromData')->willReturn($updatedClientMock);
+        $refusal = OidcServerException::serverError('The protocol cache refused a deletion.');
+        $this->clientRepositoryMock->expects($this->once())->method('update')
+            ->with($updatedClientMock)
+            ->willThrowException($refusal);
+        $setExpectation = $this->allowedOriginRepositoryMock->expects($this->once())->method('set')->with('clientId');
+        if ($originsFailure !== null) {
+            $setExpectation->willThrowException($originsFailure);
+        }
+        $this->sessionMessagesServiceMock->expects($this->never())->method('addMessage');
+
+        $caught = null;
+        try {
+            $this->sut()->edit($request);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($isTheOriginsFailureRaised ? $originsFailure : $refusal, $caught);
+    }
+
+
+    public static function originsOutcomesProvider(): array
+    {
+        return [
+            'origins saved' => [null, false],
+            'origins failing' => [new Exception('The database refused the origins.'), true],
+            'origins saved, their answers kept' => [
+                OidcServerException::serverError('The protocol cache refused to delete an answer.'),
+                false,
+            ],
+        ];
+    }
+
+
     public function testWontEditIfClientEntityIdentifierExists(): void
     {
         $request = Request::create(
@@ -821,7 +976,7 @@ class ClientControllerTest extends TestCase
         // Enum can't be doubled :/.
         $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
 
         // Updated client.
@@ -836,7 +991,7 @@ class ClientControllerTest extends TestCase
         // Additional client with same entity identifier.
         $clientWithEntityIdentifier  = $this->createMock(ClientEntityInterface::class);
         $clientWithEntityIdentifier->method('getEntityIdentifier')->willReturn('https://example.com');
-        $this->clientRepositoryMock->expects($this->once())->method('findByEntityIdentifier')
+        $this->clientRepositoryMock->expects($this->once())->method('findByEntityIdentifierOnPrimary')
             ->with('https://example.com')
             ->willReturn($clientWithEntityIdentifier);
 
@@ -845,6 +1000,8 @@ class ClientControllerTest extends TestCase
 
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
         ->with($this->stringContains('exists'));
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with($this->stringContains('exists'), ['client_id' => 'clientId']);
 
         $this->sut()->edit($request);
     }
@@ -894,7 +1051,7 @@ class ClientControllerTest extends TestCase
         $this->clientEntityMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Manual);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
         $this->clientEntityMock->method('getExtraMetadata')->willReturn($storedExtraMetadata);
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
 
         $this->clientFormMock->method('isSuccess')->willReturn(true);
         $this->clientFormMock->method('getValues')->willReturn($formData);
@@ -1013,7 +1170,7 @@ class ClientControllerTest extends TestCase
         $request = Request::create('/', 'GET', ['client_id' => 'clientId']);
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
         $stubTrust($this->clientEntityMock);
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
 
         $this->templateFactoryMock->expects($this->once())->method('build')
             ->with('oidc:clients/show.twig', $this->callback(
@@ -1159,7 +1316,7 @@ class ClientControllerTest extends TestCase
         );
 
         $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
-        $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
+        $this->clientRepositoryMock->expects($this->once())->method('findOnPrimary')->with('clientId')
             ->willReturn($this->clientEntityMock);
 
         $this->clientFormMock->expects($this->once())->method('isSuccess')->willReturn(false);

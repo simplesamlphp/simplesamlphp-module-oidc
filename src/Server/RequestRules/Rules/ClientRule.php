@@ -320,8 +320,10 @@ class ClientRule extends AbstractRule
         }
 
         // We have client metadata resolved. Check if the client exists in storage, as it may be previously registered
-        // but marked as expired.
-        $existingClient = $this->clientRepository->findById($clientEntityId);
+        // but marked as expired. It is read from the database primary rather than the protocol cache: a copy which a
+        // change could not delete from the cache (ClientRepository::update()) may be enabled where the row is not, and
+        // what is carried over from it is written back over the row.
+        $existingClient = $this->clientRepository->findOnPrimary($clientEntityId);
 
         if ($existingClient && ($existingClient->isEnabled() === false)) {
             $this->loggerService->error('ClientRule: Client is disabled:');

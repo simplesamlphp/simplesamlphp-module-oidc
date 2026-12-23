@@ -14,6 +14,7 @@ use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
 use SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\ClientEntityFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
 use Throwable;
 
@@ -252,6 +253,34 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
             }
         }
 
+        $clientEntity = $this->findByEntityIdentifierOnPrimary($entityIdentifier, $owner);
+
+        if ($clientEntity === null) {
+            return null;
+        }
+
+        $this->protocolCache?->set(
+            $clientEntity->getState(),
+            $this->moduleConfig->getProtocolClientEntityCacheDuration(),
+            $this->getCacheKey($entityIdentifier),
+        );
+
+        return $clientEntity;
+    }
+
+
+    /**
+     * The client with this entity identifier as the primary has it, whatever the cache holds (see
+     * self::findByEntityIdentifier()): for a caller which must not take a cached copy that a change could not delete,
+     * such as ClientController's check that an entity identifier is free. Nothing is cached.
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function findByEntityIdentifierOnPrimary(
+        string $entityIdentifier,
+        ?string $owner = null,
+    ): ?ClientEntityInterface {
         /**
          * @var string $query
          * @var array $params
@@ -282,15 +311,7 @@ class ClientRepository extends AbstractDatabaseRepository implements ClientRepos
         }
         // @codeCoverageIgnoreEnd
 
-        $clientEntity = $this->clientEntityFactory->fromState($row);
-
-        $this->protocolCache?->set(
-            $clientEntity->getState(),
-            $this->moduleConfig->getProtocolClientEntityCacheDuration(),
-            $this->getCacheKey($entityIdentifier),
-        );
-
-        return $clientEntity;
+        return $this->clientEntityFactory->fromState($row);
     }
 
 
@@ -563,8 +584,12 @@ EOS
      * the copy. A lookup racing the deletion may cache the client again: the clearing at the end removes a copy
      * cached by then, but not one which a lookup that read the row before the deletion caches only after it, which
      * lasts until it expires, as after any change of a client. The answers and the client are cleared at the end
-     * each even when clearing the other fails, and the first failure, of the deletions or the clearings, is thrown
-     * once all were attempted; later ones are not reported.
+     * each even when clearing the other fails, and the first failure of the deletions, or else of the clearings, is
+     * thrown once all were attempted; later ones are not reported. A clearing which the cache refuses counts as failing
+     * (ProtocolCache::deleteChecked()): the copy it leaves answers for the deleted client until it expires, so the
+     * caller learns that the deletion, though done, may not be in force on every lookup yet. A deletion which found
+     * no row, without failing, is refused as one of a client not found, with the first failure of the clearings as
+     * the cause, as self::update() refuses it: an OidcServerException raised means the row is deleted.
      *
      * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
      * @throws \Throwable when deleting the client, its origins or its other rows, or clearing a cached copy, fails
@@ -597,6 +622,9 @@ EOS
             $failure = $exception;
         }
 
+        // Answered, with no row deleted: a deletion which failed is raised as it failed.
+        $isNotFound = !$isDeleted && $failure === null;
+
         try {
             $this->allowedOriginRepository->clearCache($allowedOrigins);
         } catch (Throwable $exception) {
@@ -609,12 +637,12 @@ EOS
             $failure ??= $exception;
         }
 
-        if ($failure !== null) {
-            throw $failure;
+        if ($isNotFound) {
+            throw new ClientNotFoundException('Client not found.', 0, $failure);
         }
 
-        if (!$isDeleted) {
-            throw new ClientNotFoundException('Client not found.');
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -629,7 +657,9 @@ EOS
      * have deleted them with the client's row, and nothing is left to delete.
      *
      * The refresh tokens are found by their access tokens, so they are deleted first. Each is deleted, and the cached
-     * copy dropped, even when another of them fails, and the first failure is then thrown.
+     * copy dropped, even when another of them fails, and the first failure is then thrown: a deletion's before a
+     * cache's refusal or failure to clear an entry (ProtocolCache::deleteChecked()), since a row left behind outlasts
+     * a cached copy, which expires.
      *
      * These deletions follow the client's, in statements of their own (SimpleSAML\Database has no transactions): a
      * code or token which a request already under way issues for the client after them is still written, as SQLite
@@ -647,15 +677,20 @@ EOS
     {
         $clientId = $client->getIdentifier();
         $failure = null;
+        $cacheFailure = null;
 
         try {
             $this->deleteFromCache($client);
         } catch (Throwable $exception) {
-            $failure = $exception;
+            $cacheFailure = $exception;
         }
 
         try {
             $this->allowedOriginRepository->delete($clientId);
+        } catch (OidcServerException $exception) {
+            // The origins are deleted, and clearing their cached answers was refused or failed: a failure to delete
+            // them is raised as it is, never as an OidcServerException (AllowedOriginRepository::delete()).
+            $cacheFailure ??= $exception;
         } catch (Throwable $exception) {
             $failure ??= $exception;
         }
@@ -680,17 +715,42 @@ EOS
             }
         }
 
+        $failure ??= $cacheFailure;
+
         if ($failure !== null) {
             throw $failure;
         }
     }
 
 
+    /**
+     * Deletes the client's cache entries, under its ID and under its entity identifier. Each is attempted, and the
+     * first failure is then thrown, a deletion the cache refuses included (ProtocolCache::deleteChecked()).
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
     private function deleteFromCache(ClientEntityInterface $client): void
     {
-        $this->protocolCache?->delete($this->getCacheKey($client->getIdentifier()));
+        if ($this->protocolCache === null) {
+            return;
+        }
+
+        $cacheKeys = [$this->getCacheKey($client->getIdentifier())];
         if (($entityIdentifier = $client->getEntityIdentifier()) !== null) {
-            $this->protocolCache?->delete($this->getCacheKey($entityIdentifier));
+            $cacheKeys[] = $this->getCacheKey($entityIdentifier);
+        }
+
+        $failure = null;
+        foreach ($cacheKeys as $cacheKey) {
+            try {
+                $this->protocolCache->deleteChecked($cacheKey);
+            } catch (OidcServerException $exception) {
+                $failure ??= $exception;
+            }
+        }
+
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -705,20 +765,70 @@ EOS
      * there too. Creation times are kept to the second, so a client registered under the very same ID within the
      * second this one was still matches.
      *
-     * The client is cached only when the update counted its row. When it counts none, the client's cache entries are
-     * deleted and the row is looked for again on the primary: MySQL counts only the rows a statement changed, so a row
-     * the update left as it was counts as none there. Such a row is left for the next lookup to cache, since it may
-     * have changed again since the update. When there is none, ClientNotFoundException is raised: a caller holding a
-     * copy cached before the client was deleted would otherwise cache it again, for another cache lifetime every time
-     * it called.
+     * Once the row is written, the client's cache entries are deleted rather than written anew, and the next lookup
+     * caches the client from the primary: a write which the cache refuses, or loses while answering it as written (a
+     * failed Redis pipeline, see ProtocolCache::setChecked()), would leave the copy from before the update, whose
+     * secret, registration access token and state would stand for the client until the copy expired. A deletion
+     * which the cache refuses fails the update, with the row written by then (ProtocolCache::deleteChecked()), so
+     * that the caller learns the change may not be in force on every lookup yet. A lookup which read the row before
+     * the update may still cache it after the deletion, a copy which lasts until it expires.
+     *
+     * When the update counts no row, the row is looked for again on the primary: MySQL counts only the rows a
+     * statement changed, so a row the update left as it was counts as none there. When there is none,
+     * ClientNotFoundException is raised: the client is gone, or its ID belongs to a client registered since. It is
+     * raised in place of a deletion the cache refused, which is then its previous exception, so that an
+     * OidcServerException from here means that the row is the client's: a caller may go on with what goes with the
+     * change (ClientController saves the client's allowed origins).
      *
      * The creation time is matched, not written: no update changes it.
      *
      * @throws \JsonException
      * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException when the cache refuses or fails a deletion
      */
     public function update(ClientEntityInterface $client, ?string $owner = null): void
     {
+        $this->writeOverRegistration($client, $owner, false);
+    }
+
+
+    /**
+     * Does what self::update() describes once the client's cached copies are deleted, so that a deletion which the
+     * cache refuses or fails stops the update with nothing written. This is for a change which only its response
+     * carries, such as the registration access token which RegistrationController replaces on every read and update,
+     * and of which the row keeps a hash only: written and then answered with an error, the new token would reach no
+     * one, and the one the client holds would no longer match the row, which every lookup reads while the cache
+     * fails. self::update() writes first, so that a change such as disabling a client is in force on the primary even
+     * while the cache fails.
+     *
+     * The copies are deleted again once the row is written, as self::update() deletes them, for a lookup which cached
+     * the client in between. A refusal then, from a cache which began to fail after the first deletion, still fails
+     * the update with the row written.
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException when the cache refuses or fails a deletion
+     */
+    public function updateOnceItsCopiesAreDeleted(ClientEntityInterface $client, ?string $owner = null): void
+    {
+        $this->deleteFromCache($client);
+        $this->writeOverRegistration($client, $owner, false);
+    }
+
+
+    /**
+     * Does what self::update() describes, and, when asked to, goes on when the cache refuses or fails to delete the
+     * client's copies (for self::getGenericForVci()).
+     *
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Exceptions\ClientNotFoundException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    private function writeOverRegistration(
+        ClientEntityInterface $client,
+        ?string $owner,
+        bool $isACacheFailureTolerated,
+    ): void {
         $state = $this->preparePdoState($client->getState());
         $createdAt = self::getCreatedAtFromState($state);
         unset($state[ClientEntity::KEY_CREATED_AT]);
@@ -766,27 +876,54 @@ EOF
             $owner,
         );
 
-        if ((int)$this->database->write($sqlQuery, $params) === 0) {
+        $isWritten = (int)$this->database->write($sqlQuery, $params) > 0;
+        $cacheFailure = null;
+
+        try {
             $this->deleteFromCache($client);
-
-            if (!$this->holdsRegistration($client->getIdentifier(), $createdAt, $owner)) {
-                throw new ClientNotFoundException('Client not found.');
-            }
-
-            return;
+        } catch (OidcServerException $exception) {
+            $cacheFailure = $isACacheFailureTolerated ? null : $exception;
         }
 
-        $this->protocolCache?->set(
-            $client->getState(),
-            $this->moduleConfig->getProtocolClientEntityCacheDuration(),
-            $this->getCacheKey($client->getIdentifier()),
-        );
+        if (!$isWritten && !$this->holdsRegistration($client->getIdentifier(), $createdAt, $owner)) {
+            throw new ClientNotFoundException('Client not found.', 0, $cacheFailure);
+        }
+
+        if ($isACacheFailureTolerated) {
+            // The generic client is written over its copies whatever the deletion answered, since an adapter may
+            // answer a deletion its backend failed as done (ProtocolCache::deleteChecked()); and only now that the row
+            // is known to be the client's: a copy of a client whose row the write did not reach would answer for a
+            // registration which is not there.
+            $this->cacheAsBestItCan($client);
+        }
+
+        if ($cacheFailure !== null) {
+            throw $cacheFailure;
+        }
+    }
+
+
+    /**
+     * Writes the client over its cached copies as best the cache can, for the VCI Generic Client once its row was
+     * written (self::getGenericForVci()). A write the cache refuses, loses or fails goes unnoticed.
+     */
+    private function cacheAsBestItCan(ClientEntityInterface $client): void
+    {
+        $cacheKeys = [$this->getCacheKey($client->getIdentifier())];
         if (($entityIdentifier = $client->getEntityIdentifier()) !== null) {
-            $this->protocolCache?->set(
-                $client->getState(),
-                $this->moduleConfig->getProtocolClientEntityCacheDuration(),
-                $this->getCacheKey($entityIdentifier),
-            );
+            $cacheKeys[] = $this->getCacheKey($entityIdentifier);
+        }
+
+        foreach ($cacheKeys as $cacheKey) {
+            try {
+                $this->protocolCache?->set(
+                    $client->getState(),
+                    $this->moduleConfig->getProtocolClientEntityCacheDuration(),
+                    $cacheKey,
+                );
+            } catch (Throwable) {
+                // As best the cache can: the copy left behind lasts until it expires.
+            }
         }
     }
 
@@ -950,6 +1087,13 @@ EOF
      * primary, and a client another request has registered meanwhile is taken as it is. Otherwise the client is
      * registered anew.
      *
+     * Unlike self::update(), the write over the row goes on when the cache refuses or fails to delete the client's
+     * copies: every request which needs the generic client would fail while the cache does. Once the row is written,
+     * the rebuilt client is written over the copies as best the cache can, whatever their deletion answered (an
+     * adapter may answer a deletion its backend failed as done), so that a cache which still writes holds the client
+     * as the configuration has it now: a redemption by a wallet which is not registered takes its scopes from it. A
+     * copy the cache keeps otherwise holds the client as the configuration had it, until it expires.
+     *
      * @throws \Exception
      */
     public function getGenericForVci(): ClientEntityInterface
@@ -964,11 +1108,11 @@ EOF
         $client = $this->clientEntityFactory->getGenericForVci($existingClient);
 
         try {
-            $this->update($client);
+            $this->writeOverRegistration($client, null, true);
 
             return $client;
         } catch (ClientNotFoundException) {
-            // Gone, or registered anew, since it was looked up; the update has deleted the cached copy.
+            // Gone, or registered anew, since it was looked up; the write has deleted the cached copy, or tried to.
         }
 
         return $this->findOnPrimary($client->getIdentifier(), null) ??

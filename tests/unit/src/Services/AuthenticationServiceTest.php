@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Services;
 
+use DateTimeImmutable;
 use League\OAuth2\Server\RequestTypes\AuthorizationRequest as OAuth2AuthorizationRequest;
 use Nyholm\Psr7\Response;
 use Nyholm\Psr7\ServerRequest;
@@ -263,7 +264,7 @@ class AuthenticationServiceTest extends TestCase
     public function testItCreatesNewUser(): void
     {
         $clientId = 'client123';
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->clientEntityMock->expects($this->once())->method('getIdentifier')->willReturn($clientId);
 
         $this->userEntityMock->method('getIdentifier')->willReturn(self::USERNAME);
@@ -299,7 +300,7 @@ class AuthenticationServiceTest extends TestCase
 
         $this->clientEntityMock->expects($this->once())->method('getIdentifier')->willReturn($clientId);
         $this->clientEntityMock->expects($this->once())->method('getBackChannelLogoutUri')->willReturn(null);
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
 
         $this->userEntityMock->expects($this->once())->method('getIdentifier')->willReturn($userId);
         $this->userEntityMock->expects($this->once())->method('setClaims')->with(self::USER_ENTITY_ATTRIBUTES);
@@ -338,7 +339,7 @@ class AuthenticationServiceTest extends TestCase
         ]);
         $attributes = [...self::USER_ENTITY_ATTRIBUTES, 'mail' => ['user@example.org']];
 
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->clientEntityMock->method('getIdentifier')->willReturn('client123');
 
         $this->userRepositoryMock->expects($this->once())->method('getUserEntityByIdentifier')
@@ -385,16 +386,96 @@ class AuthenticationServiceTest extends TestCase
         ?FlowTypeEnum $flowType,
         bool $associated,
     ): void {
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientEntityMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
         $this->userRepositoryMock->method('getUserEntityByIdentifier')->willReturn($this->userEntityMock);
         $this->userEntityMock->method('getClaims')->willReturn([]);
         $this->sessionServiceMock->expects($associated ? $this->once() : $this->never())
             ->method('addRelyingPartyAssociation');
 
         $authorizationRequest = new AuthorizationRequest();
+        $authorizationRequest->setClient($this->clientEntityMock);
         $authorizationRequest->setFlowType($flowType);
         $state = self::STATE;
         $state['authorizationRequest'] = $authorizationRequest;
+
+        $this->assertSame($this->userEntityMock, $this->mock()->getAuthenticateUser($state));
+    }
+
+
+    /**
+     * @return array<string, array{0: ?string, 1: ?string, 2: \SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum, 3: bool}>
+     */
+    public static function registrationProvider(): array
+    {
+        return [
+            'the same registration' => [
+                '2026-01-01 10:00:00+00:00',
+                '2026-01-01 11:00:00+01:00',
+                FlowTypeEnum::OidcAuthorizationCode,
+                true,
+            ],
+            'neither with a creation time' => [null, null, FlowTypeEnum::OidcAuthorizationCode, true],
+            'another registration' => [
+                '2026-01-01 10:00:00+00:00',
+                '2026-01-01 10:00:01+00:00',
+                FlowTypeEnum::OidcAuthorizationCode,
+                false,
+            ],
+            'a registration with a creation time' => [
+                null,
+                '2026-01-01 10:00:00+00:00',
+                FlowTypeEnum::OidcAuthorizationCode,
+                false,
+            ],
+            'another registration, in a plain OAuth 2.0 login' => [
+                '2026-01-01 10:00:00+00:00',
+                '2026-01-01 10:00:01+00:00',
+                FlowTypeEnum::OAuth2AuthorizationCode,
+                false,
+            ],
+        ];
+    }
+
+
+    /**
+     * The request is completed for the client it was last validated against, so a login whose client ID another
+     * registration holds by the time the End-User has logged in, a client deleted and created again since, is
+     * answered as one whose client is not found, associates the session with neither registration, and leaves the
+     * user's stored claims as they were.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('registrationProvider')]
+    public function testALoginIsAnsweredAsAClientNotFoundWhenItsClientIdIsAnotherRegistrationsByNow(
+        ?string $requestedCreatedAt,
+        ?string $storedCreatedAt,
+        FlowTypeEnum $flowType,
+        bool $isTaken,
+    ): void {
+        $requestClient = $this->createMock(ClientEntity::class);
+        $requestClient->method('getCreatedAt')
+            ->willReturn($requestedCreatedAt === null ? null : new DateTimeImmutable($requestedCreatedAt));
+        $this->clientEntityMock->method('getCreatedAt')
+            ->willReturn($storedCreatedAt === null ? null : new DateTimeImmutable($storedCreatedAt));
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientEntityMock);
+        $this->userRepositoryMock->method('getUserEntityByIdentifier')->willReturn($this->userEntityMock);
+        $this->userRepositoryMock->expects($isTaken ? $this->once() : $this->never())->method('updateIfClaimsChanged');
+        $this->userRepositoryMock->expects($this->never())->method('add');
+        $this->userEntityMock->method('getClaims')->willReturn([]);
+        $this->sessionServiceMock
+            ->expects($isTaken && $flowType !== FlowTypeEnum::OAuth2AuthorizationCode ? $this->once() : $this->never())
+            ->method('addRelyingPartyAssociation');
+
+        $authorizationRequest = new AuthorizationRequest();
+        $authorizationRequest->setClient($requestClient);
+        $authorizationRequest->setFlowType($flowType);
+        $state = self::STATE;
+        $state['authorizationRequest'] = $authorizationRequest;
+
+        if (!$isTaken) {
+            $this->expectException(OidcException::class);
+            $this->expectExceptionMessage('Client not found.');
+        }
 
         $this->assertSame($this->userEntityMock, $this->mock()->getAuthenticateUser($state));
     }
@@ -462,7 +543,7 @@ class AuthenticationServiceTest extends TestCase
     ): void {
         if (isset($state['Attributes'])) {
             // Needed for the 3rd use case
-            $this->clientRepositoryMock->method('findById')->willReturn(null);
+            $this->clientRepositoryMock->method('findOnPrimary')->willReturn(null);
         }
         $this->expectException($exceptionClass);
         $this->expectExceptionMessageMatches($exceptionMessage);

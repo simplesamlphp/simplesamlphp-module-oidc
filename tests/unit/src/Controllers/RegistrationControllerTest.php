@@ -286,11 +286,12 @@ class RegistrationControllerTest extends TestCase
         $token = 'rat-plaintext';
         $this->clientMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Dynamic);
         $this->clientMock->method('getRegistrationAccessTokenHash')->willReturn(hash('sha256', $token));
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientMock);
 
         // RFC 7592 Section 3: a read rotates the RAT - a new hash is persisted and the new plaintext returned.
         $this->clientMock->expects($this->once())->method('setRegistrationAccessTokenHash');
-        $this->clientRepositoryMock->expects($this->once())->method('update');
+        $this->clientRepositoryMock->expects($this->once())->method('updateOnceItsCopiesAreDeleted');
+        $this->clientRepositoryMock->expects($this->never())->method('update');
 
         $request = Request::create('https://op.example.org/oidc/register?client_id=client123', 'GET');
         $request->headers->set('Authorization', 'Bearer ' . $token);
@@ -309,7 +310,7 @@ class RegistrationControllerTest extends TestCase
     {
         $this->clientMock->method('getRegistrationType')->willReturn(RegistrationTypeEnum::Dynamic);
         $this->clientMock->method('getRegistrationAccessTokenHash')->willReturn(hash('sha256', 'correct-token'));
-        $this->clientRepositoryMock->method('findById')->willReturn($this->clientMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($this->clientMock);
 
         $request = Request::create('https://op.example.org/oidc/register?client_id=client123', 'GET');
         $request->headers->set('Authorization', 'Bearer wrong-token');
@@ -322,7 +323,7 @@ class RegistrationControllerTest extends TestCase
 
     public function testReadReturns401ForUnknownClient(): void
     {
-        $this->clientRepositoryMock->method('findById')->willReturn(null);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn(null);
 
         $request = Request::create('https://op.example.org/oidc/register?client_id=missing', 'GET');
         $request->headers->set('Authorization', 'Bearer any-token');
@@ -365,7 +366,7 @@ class RegistrationControllerTest extends TestCase
         $this->clientMock->method('getRegistrationType')->willReturn($registrationType);
         $this->clientMock->method('getRegistrationAccessTokenHash')
             ->willReturn($tokenHeld === null ? null : hash('sha256', $tokenHeld));
-        $this->clientRepositoryMock->method('findById')->willReturnCallback(
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturnCallback(
             fn(string $clientId): ?ClientEntityInterface => $clientId === 'client123' ? $this->clientMock : null,
         );
     }
@@ -393,6 +394,7 @@ class RegistrationControllerTest extends TestCase
         $this->clientEntityFactoryMock->expects($this->never())->method('fromRegistrationData');
         $this->clientRepositoryMock->expects($this->never())->method('add');
         $this->clientRepositoryMock->expects($this->never())->method('update');
+        $this->clientRepositoryMock->expects($this->never())->method('updateOnceItsCopiesAreDeleted');
         $this->clientRepositoryMock->expects($this->never())->method('delete');
         $this->clientMock->expects($this->never())->method('setRegistrationAccessTokenHash');
     }
@@ -443,7 +445,7 @@ class RegistrationControllerTest extends TestCase
     #[DataProvider('unservedMethodProvider')]
     public function testAnswersAMethodItDoesNotServeWith405NamingTheOnesItDoes(string $method): void
     {
-        $this->clientRepositoryMock->expects($this->never())->method('findById');
+        $this->clientRepositoryMock->expects($this->never())->method('findOnPrimary');
         $this->expectNothingWritten();
 
         $response = $this->sut()->registration($this->configurationRequest($method));
@@ -756,7 +758,7 @@ class RegistrationControllerTest extends TestCase
         ?string $clientId,
         ?string $authorization,
     ): void {
-        $this->clientRepositoryMock->expects($this->never())->method('findById');
+        $this->clientRepositoryMock->expects($this->never())->method('findOnPrimary');
         $this->expectNothingWritten();
 
         $response = $this->sut()->registration($this->configurationRequest($method, $clientId, $authorization));
@@ -890,11 +892,34 @@ class RegistrationControllerTest extends TestCase
     }
 
 
+    /**
+     * A cache which refuses to delete the client's copies is a server error, not a client which does not exist, and
+     * no Registration Access Token is returned.
+     */
+    #[DataProvider('configurationWriteProvider')]
+    public function testARefusedDeletionOfTheCachedCopiesIsAnsweredAsAServerError(
+        string $method,
+        string $repositoryMethod,
+    ): void {
+        $this->givenAFindableClient();
+        $this->clientEntityFactoryMock->method('fromRegistrationData')->willReturn($this->clientMock);
+        $this->clientRepositoryMock->expects($this->once())->method($repositoryMethod)
+            ->with($this->identicalTo($this->clientMock))
+            ->willThrowException(OidcServerException::serverError('The protocol cache refused a deletion.'));
+
+        $response = $this->sut()->registration($this->configurationRequest($method));
+
+        $this->assertSame(500, $response->getStatusCode());
+        $this->assertSame('server_error', $this->decode($response)['error'] ?? null);
+        $this->assertStringNotContainsString('registration_access_token', (string)$response->getContent());
+    }
+
+
     public static function configurationWriteProvider(): array
     {
         return [
-            'read' => ['GET', 'update'],
-            'update' => ['PUT', 'update'],
+            'read' => ['GET', 'updateOnceItsCopiesAreDeleted'],
+            'update' => ['PUT', 'updateOnceItsCopiesAreDeleted'],
             'delete' => ['DELETE', 'delete'],
         ];
     }
@@ -924,8 +949,9 @@ class RegistrationControllerTest extends TestCase
                 $storedHash = $hash;
             });
         $this->clientMock->expects($this->never())->method('setRegistrationAccessTokenHash');
-        $this->clientRepositoryMock->expects($this->once())->method('update')
+        $this->clientRepositoryMock->expects($this->once())->method('updateOnceItsCopiesAreDeleted')
             ->with($this->identicalTo($updatedClient));
+        $this->clientRepositoryMock->expects($this->never())->method('update');
         $this->clientRepositoryMock->expects($this->never())->method('add');
         $this->clientRepositoryMock->expects($this->never())->method('delete');
 
@@ -1045,6 +1071,7 @@ class RegistrationControllerTest extends TestCase
         $this->clientRepositoryMock->expects($this->once())->method('delete')
             ->with($this->identicalTo($this->clientMock));
         $this->clientRepositoryMock->expects($this->never())->method('update');
+        $this->clientRepositoryMock->expects($this->never())->method('updateOnceItsCopiesAreDeleted');
         $this->clientRepositoryMock->expects($this->never())->method('add');
         // Nothing is rotated on the way out.
         $this->clientMock->expects($this->never())->method('setRegistrationAccessTokenHash');

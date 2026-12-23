@@ -740,6 +740,36 @@ checked through its access token. Copies cached by the previous version carry
 no registration and are no longer used: each such token is read from the
 database instead and, unless authorization codes or access tokens are kept in
 the cache only, cached again with its registration.
+- With a protocol cache configured, changing or deleting a client, or adding one
+with allowed origins in the administration pages, now reports an error when the
+cache refuses to delete the client's cached copy, or the cached
+answer for one of its allowed origins (CORS), as most Symfony cache adapters do
+while their backend fails. The change is saved, but the copy left behind
+answers for the client or the origin as it was until it expires
+(`ModuleConfig::OPTION_PROTOCOL_CLIENT_ENTITY_CACHE_DURATION`, 10 minutes by
+default), which used to happen without a word. This holds for the
+administration pages, deletions at the client configuration endpoint of dynamic
+client registration, and automatic registration in a federation. Reads and
+updates at the client configuration endpoint delete the copy before they write:
+while the cache refuses deletions they fail with nothing saved, and do not
+replace the client's registration access token, unless the cache begins to fail
+during the request, once the change is saved. So while the cache fails, so do
+these (see the [configuration guide](3-oidc-configuration.md#caching-protocol-artifacts),
+which also names the adapters that answer a failed deletion as done). A changed
+client is no longer written to the cache when it is changed, but cached on its
+next lookup: a write which the cache refused, or lost while reporting it done,
+used to leave the client's previous copy, with its old secret or registration
+access token, in use. The administration pages, the client configuration
+endpoint and automatic registration in a federation now read the client they
+change from the database rather than the cache, so that a change does not write
+a stale copy back over its row, and so do the administration pages' check that
+an entity identifier is free and a login, which keeps the client's back-channel
+logout URI for the session. A login now fails when, as it reads the client from
+the database once the End-User has logged in, the module finds the client its
+authorization request was last validated against deleted, or deleted and
+created again under the same client ID in another second. The VCI Generic
+Client, which the module writes from its configuration itself, goes on as
+before.
 - A client is now found only by its client ID exactly as registered, letter
 case included, whatever the database. MySQL and MariaDB compare the client
 table's IDs case-insensitively by default, so a request naming a client in

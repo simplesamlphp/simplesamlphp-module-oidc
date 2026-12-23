@@ -246,7 +246,10 @@ class RegistrationController
             throw OidcServerException::accessDenied('A valid client_id and Registration Access Token are required.');
         }
 
-        $client = $this->clientRepository->findById($clientId);
+        // The client as the database primary has it rather than as the protocol cache may: a copy which a change
+        // could not delete from the cache (ClientRepository::update()) may hold a token replaced since, and every
+        // handler here writes the client it gets back over its row.
+        $client = $this->clientRepository->findOnPrimary($clientId);
         $expectedHash = $client?->getRegistrationAccessTokenHash();
 
         // Per Section 4.4, never reveal whether a client exists: respond 401
@@ -267,8 +270,13 @@ class RegistrationController
     /**
      * Stores the client a configuration request was authenticated for (self::authenticateConfigurationRequest()).
      * One which is no longer registered by then, deleted or replaced by a client registered since under its ID, is
-     * answered as a client which was never found, and the Registration Access Token issued for it is returned to no
-     * one.
+     * answered as a client which was never found once the write finds no row for it, and the Registration Access
+     * Token issued for it is returned to no one.
+     *
+     * The client's cached copies are deleted before it is stored (ClientRepository::updateOnceItsCopiesAreDeleted()):
+     * the Registration Access Token issued for it is in the response alone, so a cache which refuses the deletion
+     * fails the request as a server error with nothing stored, before a client no longer registered is told apart:
+     * the request rotates no token, and a client still registered keeps the one it holds.
      *
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
      * @throws \JsonException
@@ -276,7 +284,7 @@ class RegistrationController
     protected function updateAuthenticatedClient(ClientEntityInterface $client): void
     {
         try {
-            $this->clientRepository->update($client);
+            $this->clientRepository->updateOnceItsCopiesAreDeleted($client);
         } catch (ClientNotFoundException $exception) {
             throw OidcServerException::accessDenied('Invalid Registration Access Token.', previous: $exception);
         }

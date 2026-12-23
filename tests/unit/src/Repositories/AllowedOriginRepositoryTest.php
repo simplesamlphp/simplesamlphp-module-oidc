@@ -7,14 +7,18 @@ namespace SimpleSAML\Test\Module\oidc\unit\Repositories;
 use Exception;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
+use Symfony\Component\Cache\Psr16Cache;
 
 #[CoversClass(AllowedOriginRepository::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -65,9 +69,8 @@ class AllowedOriginRepositoryTest extends TestCase
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->protocolCacheMock = $this->createMock(ProtocolCache::class);
         $this->clearedCacheKeys = [];
-        $this->protocolCacheMock->method('delete')->willReturnCallback(function (string $keyElement): bool {
+        $this->protocolCacheMock->method('deleteChecked')->willReturnCallback(function (string $keyElement): void {
             $this->clearedCacheKeys[] = $keyElement;
-            return true;
         });
 
         $database = Database::getInstance();
@@ -187,6 +190,127 @@ class AllowedOriginRepositoryTest extends TestCase
             ],
             $this->clearedCacheKeys,
         );
+    }
+
+
+    /**
+     * A cached answer which the cache refuses to delete would let a removed origin through until it expired, so the
+     * change fails, once the origins are written and every answer was tried.
+     */
+    public function testARefusedClearingFailsTheChangeOnceTheOriginsAreWrittenAndEveryAnswerWasTried(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $repository = new AllowedOriginRepository(
+            new ModuleConfig(),
+            Database::getInstance(),
+            new ProtocolCache(new Psr16Cache($adapter)),
+        );
+        $repository->set(self::CLIENT_ID, ['https://removed.example.org', 'https://kept.example.org']);
+        $this->assertTrue($repository->has('https://removed.example.org'));
+        $removedKey = ProtocolCache::keyFor($repository->getCacheKey('https://removed.example.org'));
+        $keptKey = ProtocolCache::keyFor($repository->getCacheKey('https://kept.example.org'));
+        $adapter->refuseDeletion = static fn(): bool => true;
+        $adapter->deletionKeys = [];
+
+        try {
+            $repository->set(self::CLIENT_ID, ['https://kept.example.org']);
+            $this->fail('A refused clearing of a cached answer was taken as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame(['https://kept.example.org'], $repository->get(self::CLIENT_ID));
+        $this->assertEqualsCanonicalizing([$removedKey, $keptKey], $adapter->deletionKeys);
+        // The answer left behind still lets the removed origin through, which is why the change fails.
+        $this->assertTrue($repository->has('https://removed.example.org'));
+    }
+
+
+    /**
+     * The same holds when the client's origins are deleted: the refusal fails the deletion once the rows are gone.
+     */
+    public function testARefusedClearingFailsTheDeletionOnceTheOriginsAreDeleted(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $repository = new AllowedOriginRepository(
+            new ModuleConfig(),
+            Database::getInstance(),
+            new ProtocolCache(new Psr16Cache($adapter)),
+        );
+        $repository->set(self::CLIENT_ID, self::ORIGINS);
+        $adapter->refuseDeletion = static fn(): bool => true;
+        $adapter->deletionKeys = [];
+
+        try {
+            $repository->delete(self::CLIENT_ID);
+            $this->fail('A refused clearing of a cached answer was taken as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame([], $repository->get(self::CLIENT_ID));
+        $this->assertEqualsCanonicalizing(
+            [
+                ProtocolCache::keyFor($repository->getCacheKey(self::ORIGINS[0])),
+                ProtocolCache::keyFor($repository->getCacheKey(self::ORIGINS[1])),
+            ],
+            $adapter->deletionKeys,
+        );
+    }
+
+
+    /**
+     * A write which fails is the change not made, which matters more than a cached answer left from before it: the
+     * write's failure is raised, once every answer was tried.
+     */
+    #[DataProvider('changesProvider')]
+    public function testAFailedWriteIsRaisedInPlaceOfARefusedClearingOnceEveryAnswerWasTried(string $change): void
+    {
+        $database = Database::getInstance();
+        $this->uncachedRepositoryOver($database)->set(
+            self::CLIENT_ID,
+            ['https://first.example.org', 'https://second.example.org'],
+        );
+        $failure = new Exception('The database refused the origins.');
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willThrowException($failure);
+        $adapter = new FaultyArrayAdapter();
+        $adapter->refuseDeletion = static fn(): bool => true;
+        $repository = new AllowedOriginRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            new ProtocolCache(new Psr16Cache($adapter)),
+        );
+        $origins = ['https://first.example.org', 'https://second.example.org'];
+
+        $caught = null;
+        try {
+            if ($change === 'set') {
+                $origins[] = 'https://third.example.org';
+                $repository->set(self::CLIENT_ID, ['https://third.example.org']);
+            } else {
+                $repository->delete(self::CLIENT_ID);
+            }
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($failure, $caught);
+        $this->assertEqualsCanonicalizing(
+            array_map(
+                static fn(string $origin): string => ProtocolCache::keyFor($repository->getCacheKey($origin)),
+                $origins,
+            ),
+            $adapter->deletionKeys,
+        );
+    }
+
+
+    public static function changesProvider(): array
+    {
+        return ['set' => ['set'], 'delete' => ['delete']];
     }
 
 

@@ -314,7 +314,7 @@ class ClientRuleTest extends TestCase
                 return $this->storedClient;
             });
 
-        $this->clientRepositoryMock->method('findById')
+        $this->clientRepositoryMock->method('findOnPrimary')
             ->willReturnCallback(fn(): ?ClientEntityInterface => $this->existingClient);
 
         $this->clientRepositoryMock->method('add')

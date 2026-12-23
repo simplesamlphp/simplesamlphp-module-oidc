@@ -30,8 +30,10 @@ use SimpleSAML\Module\oidc\Repositories\AuthCodeRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Repositories\PushedAuthorizationRequestRepository;
 use SimpleSAML\Module\oidc\Repositories\RefreshTokenRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Utils\ProtocolCache;
+use SimpleSAML\Test\Module\oidc\unit\Utils\FaultyArrayAdapter;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 
@@ -763,6 +765,160 @@ class ClientRepositoryTest extends TestCase
 
 
     /**
+     * Every request which needs the generic client would fail while the cache refuses deletions, so its write over
+     * the row goes on, and the rebuilt client is written over its copies as best the cache can: a redemption by a
+     * wallet which is not registered takes its scopes from it.
+     */
+    public function testTheGenericClientIsWrittenOverItsRowWhenTheCacheRefusesToDeleteItsCopies(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $protocolCache = new ProtocolCache(new Psr16Cache($adapter));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $sut->add($this->registeredGenericClient('2020-01-01 10:00:00'));
+        $adapter->refuseDeletion = static fn(): bool => true;
+
+        $client = $sut->getGenericForVci();
+
+        $this->assertSame('2020-01-01 10:00:00', $client->getState()['created_at']);
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame($client->getSecret(), $row['secret']);
+        $this->assertNotSame('registered-secret', $row['secret']);
+        $this->assertSame(
+            [ProtocolCache::keyFor($sut->getCacheKey($client->getIdentifier()))],
+            $adapter->deletionKeys,
+        );
+        $this->assertSame($client->getState(), $protocolCache->get(null, $sut->getCacheKey($client->getIdentifier())));
+    }
+
+
+    /**
+     * An adapter may answer a deletion its backend failed as done: the generic client is written over its copies all
+     * the same, so that a redemption by a wallet which is not registered takes the scopes the configuration has now.
+     */
+    public function testTheGenericClientIsWrittenOverACopyWhoseDeletionWasAnsweredAsDoneWithoutHappening(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $protocolCache = new ProtocolCache(new Psr16Cache($adapter));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $registeredClient = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $sut->add($registeredClient);
+        $sut->findById($registeredClient->getIdentifier());
+        $adapter->dropDeletions = true;
+
+        $client = $sut->getGenericForVci();
+
+        $cachedState = $protocolCache->get(null, $sut->getCacheKey($client->getIdentifier()));
+        $this->assertSame($client->getState(), $cachedState);
+        $this->assertNotSame('registered-secret', $client->getSecret());
+    }
+
+
+    /**
+     * The same holds when the cached generic client's row is gone: the client is registered anew.
+     */
+    public function testTheGenericClientIsRegisteredAnewWhenItsRowIsGoneAndTheCacheRefusesDeletions(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $registeredClient = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $sut->add($registeredClient);
+        Database::getInstance()->write(
+            "DELETE FROM {$sut->getTableName()} WHERE id = :id",
+            ['id' => $registeredClient->getIdentifier()],
+        );
+        $adapter->refuseDeletion = static fn(): bool => true;
+
+        $client = $sut->getGenericForVci();
+
+        $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
+        $this->assertSame($client->getState()['created_at'], $row['created_at']);
+        $this->assertNotSame('2020-01-01 10:00:00', $row['created_at']);
+        $this->assertSame(
+            [ProtocolCache::keyFor($sut->getCacheKey($registeredClient->getIdentifier()))],
+            $adapter->deletionKeys,
+        );
+    }
+
+
+    /**
+     * Nothing is written over the generic client's copies for a row the write did not reach: here, one another
+     * request has registered since the cached copy was taken. That registration is taken as it is.
+     */
+    public function testTheGenericClientIsNotWrittenOverItsCopiesWhenItsRowIsAnotherRegistration(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $protocolCache = new ProtocolCache(new Psr16Cache($adapter));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $registeredClient = $this->registeredGenericClient('2020-01-01 10:00:00');
+        $sut->add($registeredClient);
+        $sut->findById($registeredClient->getIdentifier());
+        Database::getInstance()->write(
+            "DELETE FROM {$sut->getTableName()} WHERE id = :id",
+            ['id' => $registeredClient->getIdentifier()],
+        );
+        $this->repositoryWithTheRealFactory()->add($this->registeredGenericClient('2021-01-01 10:00:00'));
+        $adapter->refuseDeletion = static fn(): bool => true;
+
+        $client = $sut->getGenericForVci();
+
+        $this->assertSame('2021-01-01 10:00:00', $client->getState()['created_at']);
+        $cachedState = $protocolCache->get(null, $sut->getCacheKey($registeredClient->getIdentifier()));
+        $this->assertIsArray($cachedState);
+        $this->assertSame('registered-secret', $cachedState['secret']);
+        $this->assertSame('2020-01-01 10:00:00', $cachedState['created_at']);
+    }
+
+
+    /**
+     * A client whose row is gone is refused as before when the cache also refuses to delete its copies, with the
+     * refusal as the cause: a caller may go on after a refused deletion only for a row which is the client's.
+     */
+    public function testAnUpdateOfAClientWhoseRowIsGoneIsRefusedWhenTheCacheAlsoRefusesToDeleteItsCopies(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $client = self::getClient('client-gone', createdAt: self::at('10:00:00'));
+        $sut->add($client);
+        Database::getInstance()->write("DELETE FROM {$sut->getTableName()} WHERE id = :id", ['id' => 'client-gone']);
+        $adapter->refuseDeletion = static fn(): bool => true;
+
+        try {
+            $sut->update($client);
+            $this->fail('An update of a client whose row is gone was taken.');
+        } catch (ClientNotFoundException $exception) {
+            $this->assertInstanceOf(OidcServerException::class, $exception->getPrevious());
+        }
+
+        $this->assertSame([ProtocolCache::keyFor($sut->getCacheKey('client-gone'))], $adapter->deletionKeys);
+    }
+
+
+    /**
+     * A deletion which finds the client's row gone is refused as one of a client not found when the cache also
+     * refuses to delete its copies, with the refusal as the cause, as an update is: a caller may take a cache failure
+     * as raised only after the row was deleted.
+     */
+    public function testADeletionOfAClientWhoseRowIsGoneIsRefusedWhenTheCacheAlsoRefusesToDeleteItsCopies(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $client = self::getClient('client-gone', createdAt: self::at('10:00:00'));
+        $sut->add($client);
+        Database::getInstance()->write("DELETE FROM {$sut->getTableName()} WHERE id = :id", ['id' => 'client-gone']);
+        $adapter->refuseDeletion = static fn(): bool => true;
+
+        try {
+            $sut->delete($client);
+            $this->fail('A deletion of a client whose row is gone was taken.');
+        } catch (ClientNotFoundException $exception) {
+            $this->assertInstanceOf(OidcServerException::class, $exception->getPrevious());
+        }
+
+        $this->assertSame([ProtocolCache::keyFor($sut->getCacheKey('client-gone'))], $adapter->deletionKeys);
+    }
+
+
+    /**
      * A cached generic client whose row another request has registered anew in the meantime gives way to that row,
      * which is taken as it is.
      */
@@ -788,6 +944,238 @@ class ClientRepositoryTest extends TestCase
         $this->assertSame('meanwhile-secret', $client->getSecret());
         $row = $this->rowsWithId($sut->getTableName(), $client->getIdentifier())[0];
         $this->assertSame('meanwhile-secret', $row['secret']);
+    }
+
+
+    /**
+     * A copy which the cache refuses to delete would answer for the deleted client until it expired, so the deletion
+     * fails, once the client and what goes with it are deleted and every copy was tried. Deleting the client again,
+     * once the cache deletes, finds no client and clears the copy.
+     */
+    public function testADeletionWhoseCachedCopyTheCacheRefusesToDeleteFailsOnceTheClientIsDeleted(): void
+    {
+        $database = Database::getInstance();
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $client = self::getClient(
+            'client-whose-copy-stays',
+            entityId: 'entity-whose-copy-stays',
+            createdAt: self::at('10:00:00'),
+        );
+        $sut->add($client);
+        $this->seedTheRowsOfAClient($database, 'client-whose-copy-stays');
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('client-whose-copy-stays'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('entity-whose-copy-stays'));
+        $adapter->refuseDeletion = static fn(string $key): bool => $key === $idKey;
+
+        try {
+            $sut->delete($client);
+            $this->fail('A deletion whose cached copy stayed was taken as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame([], $this->rowsWithId($sut->getTableName(), 'client-whose-copy-stays'));
+        $this->assertSame($this->rowsOf(), $this->rowsLeft($database, 'client-whose-copy-stays'));
+        // Each copy was tried as soon as the row was deleted, and again at the end.
+        $this->assertSame([$idKey, $entityKey, $idKey, $entityKey], $adapter->deletionKeys);
+        // The copy left behind still answers for the deleted client, which is why the deletion fails.
+        $this->assertSame('client-whose-copy-stays', $sut->findById('client-whose-copy-stays')?->getIdentifier());
+
+        $adapter->refuseDeletion = null;
+        $this->assertDeletionRefused($sut, $client);
+        $this->assertNull($sut->findById('client-whose-copy-stays'));
+    }
+
+
+    /**
+     * A copy written anew would be lost to a write which the cache refuses, or loses while answering it as written,
+     * and the copy from before the update would stand for the client until it expired. The update deletes the copies
+     * instead, and the next lookup caches the client from the primary.
+     */
+    public function testAnUpdateDeletesTheCachedCopiesRatherThanWritingThemAnew(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $protocolCache = new ProtocolCache(new Psr16Cache($adapter));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $sut->add(self::getClient(
+            'updated-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+        ));
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('updated-client'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('https://rp.example.org'));
+        $this->assertSame([$idKey, $entityKey], $adapter->savedKeys);
+        $adapter->savedKeys = [];
+
+        $sut->update(self::getClient(
+            'updated-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+            name: 'Renamed',
+        ));
+
+        $this->assertSame([], $adapter->savedKeys);
+        $this->assertSame([$idKey, $entityKey], $adapter->deletionKeys);
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('updated-client')));
+        $this->assertNull($protocolCache->get(null, $sut->getCacheKey('https://rp.example.org')));
+        $this->assertSame('Renamed', $sut->findById('updated-client')?->getName());
+        $this->assertSame([$idKey], $adapter->savedKeys);
+    }
+
+
+    /**
+     * A copy which the cache refuses to delete would stand for the client as it was until it expired, so the update
+     * fails, once the row is written and every copy was tried.
+     */
+    public function testAnUpdateWhoseCachedCopyTheCacheRefusesToDeleteFailsOnceTheRowIsWritten(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $sut->add(self::getClient(
+            'client-whose-copy-stays',
+            entityId: 'entity-whose-copy-stays',
+            createdAt: self::at('10:00:00'),
+        ));
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('client-whose-copy-stays'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('entity-whose-copy-stays'));
+        $adapter->refuseDeletion = static fn(string $key): bool => $key === $idKey;
+
+        try {
+            $sut->update(self::getClient(
+                'client-whose-copy-stays',
+                enabled: false,
+                entityId: 'entity-whose-copy-stays',
+                createdAt: self::at('10:00:00'),
+            ));
+            $this->fail('An update whose cached copy stayed was taken as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $row = $this->rowsWithId($sut->getTableName(), 'client-whose-copy-stays')[0];
+        $this->assertFalse((bool)$row['is_enabled']);
+        $this->assertSame([$idKey, $entityKey], $adapter->deletionKeys);
+        // The copy left behind still has the client enabled, which is why the update fails.
+        $this->assertTrue($sut->findById('client-whose-copy-stays')?->isEnabled());
+    }
+
+
+    /**
+     * A change which only its response carries, such as a new registration access token of which the row keeps a
+     * hash, would reach no one if it were written and then answered with an error: when the cache refuses to delete
+     * the client's copies, nothing is written, once every copy was tried.
+     */
+    public function testAnUpdateOnceItsCopiesAreDeletedWritesNothingWhenTheCacheRefusesToDeleteThem(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $sut->add(self::getClient(
+            'client-whose-copy-stays',
+            entityId: 'entity-whose-copy-stays',
+            createdAt: self::at('10:00:00'),
+        ));
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('client-whose-copy-stays'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('entity-whose-copy-stays'));
+        $adapter->refuseDeletion = static fn(string $key): bool => $key === $idKey;
+
+        try {
+            $sut->updateOnceItsCopiesAreDeleted(self::getClient(
+                'client-whose-copy-stays',
+                entityId: 'entity-whose-copy-stays',
+                createdAt: self::at('10:00:00'),
+                name: 'Renamed',
+            ));
+            $this->fail('An update whose cached copy stayed was written.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame('Client', $this->rowsWithId($sut->getTableName(), 'client-whose-copy-stays')[0]['name']);
+        $this->assertSame([$idKey, $entityKey], $adapter->deletionKeys);
+    }
+
+
+    /**
+     * A cache which begins to refuse once the copies were deleted the first time fails the update with the row
+     * written, as self::update() does: a copy a lookup racing the write cached may stay.
+     */
+    public function testAnUpdateOnceItsCopiesAreDeletedFailsWithTheRowWrittenWhenTheSecondDeletionIsRefused(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)));
+        $sut->add(self::getClient(
+            'client-refused-later',
+            entityId: 'entity-refused-later',
+            createdAt: self::at('10:00:00'),
+        ));
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('client-refused-later'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('entity-refused-later'));
+        // Each deletion is recorded before the hook is asked: the third and fourth are the second pass.
+        $adapter->refuseDeletion = static fn(): bool => count($adapter->deletionKeys) > 2;
+
+        try {
+            $sut->updateOnceItsCopiesAreDeleted(self::getClient(
+                'client-refused-later',
+                entityId: 'entity-refused-later',
+                createdAt: self::at('10:00:00'),
+                name: 'Renamed',
+            ));
+            $this->fail('An update whose second deletion was refused was not failed.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame('Renamed', $this->rowsWithId($sut->getTableName(), 'client-refused-later')[0]['name']);
+        $this->assertSame([$idKey, $entityKey, $idKey, $entityKey], $adapter->deletionKeys);
+    }
+
+
+    /**
+     * Once the copies are deleted, the row is written and they are deleted again, for a lookup which cached the
+     * client in between, as an update deletes them.
+     */
+    public function testAnUpdateOnceItsCopiesAreDeletedDeletesThemAgainOnceTheRowIsWritten(): void
+    {
+        $database = Database::getInstance();
+        $events = [];
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('write')->willReturnCallback(
+            function (string $statement, array $params = []) use ($database, &$events): int|bool {
+                $events[] = 'write ' . strtok(trim($statement), " \n");
+                return $database->write($statement, $params);
+            },
+        );
+        $adapter = new FaultyArrayAdapter();
+        $sut = $this->repositoryWithTheRealFactory(new ProtocolCache(new Psr16Cache($adapter)), $databaseMock);
+        $sut->add(self::getClient(
+            'updated-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+        ));
+        $idKey = ProtocolCache::keyFor($sut->getCacheKey('updated-client'));
+        $entityKey = ProtocolCache::keyFor($sut->getCacheKey('https://rp.example.org'));
+        $adapter->refuseDeletion = static function (string $key) use (&$events): bool {
+            $events[] = 'cache ' . $key;
+            return false;
+        };
+        $events = [];
+
+        $sut->updateOnceItsCopiesAreDeleted(self::getClient(
+            'updated-client',
+            entityId: 'https://rp.example.org',
+            createdAt: self::at('10:00:00'),
+            name: 'Renamed',
+        ));
+
+        $this->assertSame(
+            ['cache ' . $idKey, 'cache ' . $entityKey, 'write UPDATE', 'cache ' . $idKey, 'cache ' . $entityKey],
+            $events,
+        );
+        $this->assertSame('Renamed', $this->rowsWithId($sut->getTableName(), 'updated-client')[0]['name']);
+        $this->assertSame('Renamed', $sut->findById('updated-client')?->getName());
     }
 
 
@@ -822,9 +1210,8 @@ class ClientRepositoryTest extends TestCase
 
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
         $cachedAllowedOriginRepository = new AllowedOriginRepository(new ModuleConfig(), $database, $protocolCacheMock);
-        $protocolCacheMock->expects($this->once())->method('delete')
-            ->with($cachedAllowedOriginRepository->getCacheKey('https://cascaded.example.org'))
-            ->willReturn(true);
+        $protocolCacheMock->expects($this->once())->method('deleteChecked')
+            ->with($cachedAllowedOriginRepository->getCacheKey('https://cascaded.example.org'));
         $sut = new ClientRepository(
             new ModuleConfig(),
             $database,
@@ -861,10 +1248,9 @@ class ClientRepositoryTest extends TestCase
         $databaseMock->method('write')->willThrowException($failure);
         $clearedCacheKeys = [];
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
-        $protocolCacheMock->method('delete')->willReturnCallback(
-            function (string $keyElement) use (&$clearedCacheKeys): bool {
+        $protocolCacheMock->method('deleteChecked')->willReturnCallback(
+            function (string $keyElement) use (&$clearedCacheKeys): void {
                 $clearedCacheKeys[] = $keyElement;
-                return true;
             },
         );
         $sut = new ClientRepository(
@@ -1014,10 +1400,9 @@ class ClientRepositoryTest extends TestCase
         );
         $clearedCacheKeys = [];
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
-        $protocolCacheMock->method('delete')->willReturnCallback(
-            function (string $keyElement) use (&$clearedCacheKeys): bool {
+        $protocolCacheMock->method('deleteChecked')->willReturnCallback(
+            function (string $keyElement) use (&$clearedCacheKeys): void {
                 $clearedCacheKeys[] = $keyElement;
-                return true;
             },
         );
         $sut = new ClientRepository(
@@ -1066,7 +1451,7 @@ class ClientRepositoryTest extends TestCase
         $this->seedTheRowsOfAClient($database, 'client-whose-clearing-fails');
 
         $codeFailure = new Exception('The database refused to delete the codes.');
-        $clearingFailure = new Exception('The cache refused to clear the answers.');
+        $clearingFailure = OidcServerException::serverError('The protocol cache refused a deletion.');
         $codeTableName = $database->applyPrefix(AuthCodeRepository::TABLE_NAME);
         $databaseMock = $this->createMock(Database::class);
         $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
@@ -1087,8 +1472,8 @@ class ClientRepositoryTest extends TestCase
         ];
         $clearedKeys = [];
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
-        $protocolCacheMock->method('delete')->willReturnCallback(
-            function (string $keyElement) use ($clientCacheKeys, $clearingFailure, &$clearedKeys): bool {
+        $protocolCacheMock->method('deleteChecked')->willReturnCallback(
+            function (string $keyElement) use ($clientCacheKeys, $clearingFailure, &$clearedKeys): void {
                 $clearedKeys[] = $keyElement;
 
                 // The origins' deletion clears the answer first; the clearing at the end fails.
@@ -1096,8 +1481,6 @@ class ClientRepositoryTest extends TestCase
                 if ($isAnAnswer && count(array_diff($clearedKeys, $clientCacheKeys)) > 1) {
                     throw $clearingFailure;
                 }
-
-                return true;
             },
         );
         $sut = new ClientRepository(
@@ -1149,10 +1532,9 @@ class ClientRepositoryTest extends TestCase
             },
         );
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
-        $protocolCacheMock->method('delete')->willReturnCallback(
-            function (string $keyElement) use (&$events): bool {
+        $protocolCacheMock->method('deleteChecked')->willReturnCallback(
+            function (string $keyElement) use (&$events): void {
                 $events[] = 'cache ' . $keyElement;
-                return true;
             },
         );
         $sut = new ClientRepository(
@@ -1190,6 +1572,94 @@ class ClientRepositoryTest extends TestCase
 
 
     /**
+     * @return array<string, array{bool}>
+     */
+    public static function refusedClearingsProvider(): array
+    {
+        return ['the cached client' => [true], 'the cached answers for its origins' => [false]];
+    }
+
+
+    /**
+     * A kind of row whose deletion fails is reported before a cache which refused to drop the client's copies, or the
+     * cached answers for its origins, first: the rows left behind outlast a cached entry, which expires. The kinds of
+     * row after the failing one are deleted all the same.
+     */
+    #[DataProvider('refusedClearingsProvider')]
+    public function testAFailureToDeleteAKindOfRowIsRaisedBeforeARefusedClearingOfTheCache(bool $isClientRefused): void
+    {
+        $database = Database::getInstance();
+        $client = self::getClient('client-whose-rows-and-copy-fail');
+        $this->repository->add($client);
+        $this->allowedOriginRepository->set('client-whose-rows-and-copy-fail', ['https://rows-copy-fail.example.org']);
+        $this->seedTheRowsOfAClient($database, 'client-whose-rows-and-copy-fail');
+
+        $codeFailure = new Exception('The database refused to delete the codes.');
+        $codeTableName = $database->applyPrefix(AuthCodeRepository::TABLE_NAME);
+        $databaseMock = $this->createMock(Database::class);
+        $databaseMock->method('applyPrefix')->willReturnCallback($database->applyPrefix(...));
+        $databaseMock->method('readPrimary')->willReturnCallback($database->readPrimary(...));
+        $databaseMock->method('getDriver')->willReturnCallback($database->getDriver(...));
+        $events = [];
+        $databaseMock->method('write')->willReturnCallback(
+            function (
+                string $statement,
+                array $params = [],
+            ) use (
+                $database,
+                $codeTableName,
+                $codeFailure,
+                &$events,
+            ): int|bool {
+                if (str_starts_with($statement, "DELETE FROM $codeTableName ")) {
+                    $events[] = 'codes';
+                    throw $codeFailure;
+                }
+
+                return $database->write($statement, $params);
+            },
+        );
+        $refusingCache = $this->createMock(ProtocolCache::class);
+        $refusingCache->method('deleteChecked')->willReturnCallback(function () use (&$events): void {
+            $events[] = 'cache';
+            throw OidcServerException::serverError('The protocol cache refused a deletion.');
+        });
+        $sut = new ClientRepository(
+            new ModuleConfig(),
+            $databaseMock,
+            $isClientRefused ? $refusingCache : null,
+            $this->clientEntityFactoryMock,
+            new AllowedOriginRepository(new ModuleConfig(), $database, $isClientRefused ? null : $refusingCache),
+        );
+
+        $caught = null;
+        try {
+            $sut->delete($client);
+        } catch (Exception $exception) {
+            $caught = $exception;
+        }
+
+        $this->assertSame($codeFailure, $caught);
+        $refusal = array_search('cache', $events, true);
+        $codes = array_search('codes', $events, true);
+        $this->assertIsInt($refusal);
+        $this->assertIsInt($codes);
+        $this->assertLessThan($codes, $refusal);
+        $this->assertSame([], $this->rowsWithId($this->repository->getTableName(), 'client-whose-rows-and-copy-fail'));
+        $this->assertSame([], $this->allowedOriginRepository->get('client-whose-rows-and-copy-fail'));
+        $this->assertSame(
+            [
+                PushedAuthorizationRequestRepository::TABLE_NAME => [],
+                AuthCodeRepository::TABLE_NAME => ['code-of-client-whose-rows-and-copy-fail'],
+                AccessTokenRepository::TABLE_NAME => [],
+                RefreshTokenRepository::TABLE_NAME => [],
+            ],
+            $this->rowsLeft($database, 'client-whose-rows-and-copy-fail'),
+        );
+    }
+
+
+    /**
      * A cache which fails to drop the client does not keep what goes with it: the client is gone by then, and its
      * rows could be used by a client created again under its ID.
      */
@@ -1201,17 +1671,15 @@ class ClientRepositoryTest extends TestCase
         $this->allowedOriginRepository->set('client-whose-copy-fails', ['https://copy-fails.example.org']);
         $this->seedTheRowsOfAClient($database, 'client-whose-copy-fails');
 
-        $failure = new Exception('The cache refused to delete the client.');
+        $failure = OidcServerException::serverError('The protocol cache refused a deletion.');
         $isFirstDeletion = true;
         $protocolCacheMock = $this->createMock(ProtocolCache::class);
-        $protocolCacheMock->method('delete')->willReturnCallback(
-            function () use (&$isFirstDeletion, $failure): bool {
+        $protocolCacheMock->method('deleteChecked')->willReturnCallback(
+            function () use (&$isFirstDeletion, $failure): void {
                 if ($isFirstDeletion) {
                     $isFirstDeletion = false;
                     throw $failure;
                 }
-
-                return true;
             },
         );
         $sut = new ClientRepository(
@@ -1707,6 +2175,31 @@ class ClientRepositoryTest extends TestCase
         );
 
         $this->assertNull($this->repository->findByEntityIdentifier('nonExistingEntityId'));
+    }
+
+
+    /**
+     * A copy under the entity identifier which a change could not delete from the cache is not taken, and the row
+     * read is not cached.
+     */
+    public function testFindByEntityIdentifierOnPrimaryTakesTheRowAndCachesNothing(): void
+    {
+        $adapter = new FaultyArrayAdapter();
+        $protocolCache = new ProtocolCache(new Psr16Cache($adapter));
+        $sut = $this->repositoryWithTheRealFactory($protocolCache);
+        $sut->add(self::getClient('client-on-primary', entityId: 'https://rp.example.org', name: 'Stored'));
+        $staleCopy = self::getClient('client-on-primary', entityId: 'https://rp.example.org', name: 'Stale');
+        $protocolCache->set(
+            $staleCopy->getState(),
+            new DateInterval('PT10M'),
+            $sut->getCacheKey('https://rp.example.org'),
+        );
+        $adapter->savedKeys = [];
+
+        $this->assertSame('Stored', $sut->findByEntityIdentifierOnPrimary('https://rp.example.org')?->getName());
+        $this->assertNull($sut->findByEntityIdentifierOnPrimary('https://other.example.org'));
+        $this->assertSame([], $adapter->savedKeys);
+        $this->assertSame('Stale', $sut->findByEntityIdentifier('https://rp.example.org')?->getName());
     }
 
 

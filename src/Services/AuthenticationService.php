@@ -170,6 +170,36 @@ class AuthenticationService
             );
         }
 
+        if (empty($state['Oidc']['RelyingPartyMetadata']['id'])) {
+            throw new Exception('OIDC RelyingPartyMetadata ID does not exist in state.');
+        }
+
+        // Read from the database primary rather than the protocol cache: the session keeps the client's back-channel
+        // logout URI for its whole life (self::addRelyingPartyAssociation()), past the expiry of a copy which a change
+        // could not delete from the cache (ClientRepository::update()).
+        $client = $this->clientRepository->findOnPrimary((string)$state['Oidc']['RelyingPartyMetadata']['id']);
+        if (!$client) {
+            throw new OidcException('Client not found.');
+        }
+
+        /** @psalm-suppress MixedAssignment */
+        $authorizationRequest = $state['authorizationRequest'] ?? null;
+
+        // The request is completed for the client it was last validated against (AuthorizationController::__invoke()).
+        // One whose client ID another registration holds by now, a client deleted and created again since, or read
+        // from a copy the cache kept of a deleted one, is not found either: the session is associated with neither
+        // registration, and nothing is issued to the deleted one. Registrations are compared as
+        // AuthCodeGrant::isSameRegistration() compares them.
+        if (
+            $authorizationRequest instanceof OAuth2AuthorizationRequestInterface &&
+            ($requestClient = $authorizationRequest->getClient()) instanceof ClientEntityInterface &&
+            $requestClient->getCreatedAt()?->getTimestamp() !== $client->getCreatedAt()?->getTimestamp()
+        ) {
+            throw new OidcException('Client not found.');
+        }
+
+        // The user's claims are written only once the login goes on, so that one refused above leaves them as they
+        // were: the userinfo endpoint answers other clients from them.
         $user = $this->userRepository->getUserEntityByIdentifier($userId);
 
         if ($user) {
@@ -181,20 +211,9 @@ class AuthenticationService
             $this->userRepository->add($user);
         }
 
-        if (empty($state['Oidc']['RelyingPartyMetadata']['id'])) {
-            throw new Exception('OIDC RelyingPartyMetadata ID does not exist in state.');
-        }
-
-        $client = $this->clientRepository->findById((string)$state['Oidc']['RelyingPartyMetadata']['id']);
-        if (!$client) {
-            throw new OidcException('Client not found.');
-        }
-
         // A plain OAuth 2.0 login gets its client no ID token, so no session with this OP which it could be told the
         // end of (OpenID Connect Back-Channel Logout 1.0): the client is not associated with the session, and gets no
         // logout token on account of this login.
-        /** @psalm-suppress MixedAssignment */
-        $authorizationRequest = $state['authorizationRequest'] ?? null;
         if (
             $authorizationRequest instanceof AuthorizationRequest &&
             $authorizationRequest->getFlowType() === FlowTypeEnum::OAuth2AuthorizationCode

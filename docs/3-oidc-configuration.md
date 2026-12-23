@@ -43,6 +43,66 @@ client, in statements of their own: a client created again under its client ID
 before those statements have run can get an old token which is looked up in
 between, and its cached copy.
 
+A login completes an authorization request only for the client registration
+the request was last validated against, as far as the module can tell when the
+End-User has logged in and it reads the client from the database. If by then
+that client has been deleted, or deleted and created again under the same
+client ID in another second, or the request was validated against a cached copy
+of such a client, the login fails, and the user's stored claims are left as
+they were. The check does not catch a deletion after that read.
+
+A client's cached copy is deleted whenever the client is changed or deleted,
+and the client is cached again on its next lookup. The cached answers for its
+allowed origins (CORS) are deleted when its allowed origins are saved in the
+administration pages, and when the client is deleted. When the cache refuses
+such a deletion, as most
+adapters do while their backend fails, the change or deletion is saved but
+reports an error: the copy left behind answers for the client as it was, a
+deleted one included, until it expires (`protocol_client_entity_cache_duration`,
+10 minutes by default), and so does a cached answer for an origin. Once the
+cache works again, saving the client again in the administration pages, which
+read the client from the database, clears its copy, but not one cached under
+an entity identifier the client no longer has, which lasts until it expires.
+The copy of a deleted
+client, and the answer for an origin the client no longer has, last until they
+expire. An origin's answer is cleared under the spelling saved for the client
+only: where the database compares origins without regard to case, as MySQL and
+MariaDB do with their default collations, an answer cached for the same origin
+in another case, such as the lowercase one browsers send, lasts until it
+expires, even when nothing reports an error. And only the cache of the web
+server which handles the change is cleared: with a cache local to each web
+server (the filesystem adapter, for one), the other web servers answer from
+their own copies until these expire, and nothing reports that either.
+
+Reads and updates at the client configuration endpoint of dynamic client
+registration delete the client's copy before they write: while the cache
+refuses deletions, they fail with nothing saved, and do not replace the client's
+registration access token. Only a cache which begins to fail between that
+deletion and the one after the write fails the request with the change saved:
+the new token then reaches no one, and the client may have to register again.
+The VCI Generic Client is the other exception: the module normally writes it when
+it makes a pre-authorized Credential Offer or falls back to that client for a
+wallet which is not registered, over its row and then over its copy as best the
+cache can, and goes on when the copy can not be deleted. Some adapters answer a
+deletion their backend failed as done, and such a failure goes unreported:
+`ApcuAdapter` always does, `PdoAdapter` does once it has connected to its
+database, `RedisTagAwareAdapter` does when a Redis pipeline fails without an
+error, and the filesystem adapters
+(`FilesystemAdapter`, `FilesystemTagAwareAdapter`, `PhpFilesAdapter`) do when
+they can not see an entry's file, in a directory they may not search, for one.
+A lookup racing a change or a deletion can still cache the client, or the answer
+for one of its origins, as it was, until that copy expires.
+
+An authorization request validated against such a copy of a client uses the
+redirect URIs, authentication source and authentication processing filters the
+copy has. Unless the login is refused as described above, what comes of the
+request can outlast the copy: the tokens issued (those of the implicit flow
+according to the scopes the copy allows), and the user's claims as those filters
+left them. The claims are stored with the user, and other clients are answered
+from them too, until a later login of the same user replaces them. A cached copy
+of the user which that login does not reach answers with them until it expires
+(`protocol_user_entity_cache_duration`).
+
 The protocol cache is also where the module counts and remembers for the
 checks which need it, and **without a protocol cache these checks are not in
 force**:

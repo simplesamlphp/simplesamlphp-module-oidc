@@ -58,6 +58,39 @@ class ProtocolCache extends CacheDecorator
 
 
     /**
+     * Deletes the entry, for one whose copy left behind would answer for what has changed since. A PSR-16 cache
+     * answers false only for an error, and Symfony's adapters count an entry which is not there as deleted, so a
+     * deletion answered with false is one the backend failed, and counts as a failure here.
+     *
+     * An adapter which answers true for a deletion its backend failed goes unnoticed: PdoAdapter swallows the PDO
+     * errors of a deletion once it has connected (an error connecting is raised, since it connects to learn the
+     * driver before deleting), ApcuAdapter ignores apcu_delete()'s answer, RedisTagAwareAdapter answers true when a
+     * Redis pipeline fails
+     * without an error, and the filesystem adapters (FilesystemAdapter, FilesystemTagAwareAdapter, PhpFilesAdapter)
+     * take an entry whose file they can not see (in a directory they may not search, for one) as deleted. No read can
+     * confirm a deletion in their place, since a read the backend fails answers as a miss.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException When the deletion is refused or the cache
+     * throws; the entry may then still be there.
+     */
+    public function deleteChecked(string $keyElement, string ...$keyElements): void
+    {
+        try {
+            $isDeleted = $this->cache->delete(self::keyFor($keyElement, ...$keyElements));
+        } catch (Throwable $exception) {
+            throw OidcServerException::serverError(
+                'The protocol cache deletion failed.',
+                $this->withheldCause($exception),
+            );
+        }
+
+        if ($isDeleted !== true) {
+            throw OidcServerException::serverError('The protocol cache refused a deletion.');
+        }
+    }
+
+
+    /**
      * Reads several entries in one round trip. Each element of $keys lists the key elements of one entry; the answer
      * has the same array keys, with null for an entry which is missing or could not be read (a Symfony adapter
      * answers a backend failure as a miss).

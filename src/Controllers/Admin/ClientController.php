@@ -22,6 +22,7 @@ use SimpleSAML\Module\oidc\Forms\ClientForm;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\Repositories\AllowedOriginRepository;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\AuthContextService;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Services\SessionMessagesService;
@@ -58,6 +59,15 @@ class ClientController
      * @throws \JsonException
      * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
      */
+    /**
+     * The client the request names, as the database primary has it rather than as the protocol cache may: a copy
+     * which a change could not delete from the cache (ClientRepository::update()) would fill the edit form, and
+     * saving it would write the client as it was back over its row, a reset secret included.
+     *
+     * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
     protected function getClientFromRequest(Request $request): ClientEntityInterface
     {
         ($clientId = $request->query->getString(ParametersEnum::ClientId->value))
@@ -65,7 +75,7 @@ class ClientController
 
         $authedUserId = $this->authorization->isAdmin() ? null : $this->authorization->getUserId();
 
-        return $this->clientRepository->findById($clientId, $authedUserId) ??
+        return $this->clientRepository->findOnPrimary($clientId, $authedUserId) ??
         throw new OidcException('Client not found.');
     }
 
@@ -200,11 +210,20 @@ class ClientController
             $givenSecret !== '' ? $givenSecret : $this->sspBridge->utils()->random()->generateID(),
         );
         $authedUserId = $this->authorization->isAdmin() ? null : $this->authorization->getUserId();
-        $this->clientRepository->update($client, $authedUserId);
-
         $message = $givenSecret !== '' ?
         Translate::noop('Client secret has been set.') :
         Translate::noop('Client secret has been reset.');
+
+        // A cache which refuses to delete the client's copies fails the update once the row is written
+        // (ClientRepository::update()): the secret is changed all the same, which is logged before the failure is
+        // raised.
+        try {
+            $this->clientRepository->update($client, $authedUserId);
+        } catch (OidcServerException $exception) {
+            $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
+            throw $exception;
+        }
+
         $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
         $this->sessionMessagesService->addMessage($message);
 
@@ -233,11 +252,20 @@ class ClientController
         }
 
         $authedUserId = $this->authorization->isAdmin() ? null : $this->authorization->getUserId();
-
-        $this->clientRepository->delete($client, $authedUserId);
-
         $message = Translate::noop('Client has been deleted.');
-        $this->logger->warning($message, $client->getState());
+
+        // A cache which refuses to delete the client's copies, or its origins' cached answers, fails the deletion once
+        // the row is deleted (ClientRepository::delete()): the deletion is logged all the same before the failure is
+        // raised. The log names the client by its ID alone: its state carries its credentials, and may carry key
+        // material, in an inline JWKS or an authentication processing filter's options.
+        try {
+            $this->clientRepository->delete($client, $authedUserId);
+        } catch (OidcServerException $exception) {
+            $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
+            throw $exception;
+        }
+
+        $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
         $this->sessionMessagesService->addMessage($message);
 
         return $this->routes->newRedirectResponseToModuleUrl(
@@ -286,7 +314,7 @@ class ClientController
                 $this->sessionMessagesService->addMessage($message);
             } elseif (
                 ($entityIdentifier = $client->getEntityIdentifier()) &&
-                $this->clientRepository->findByEntityIdentifier($entityIdentifier)
+                $this->clientRepository->findByEntityIdentifierOnPrimary($entityIdentifier)
             ) {
                 $message = Translate::noop('Client with given entity identifier already exists.');
                 $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
@@ -298,8 +326,18 @@ class ClientController
                 is_array($allowedOrigins = $form->getValues('array')['allowed_origin'] ?? []) ||
                 throw new OidcException('Unexpected value for allowed origins.');
                 /** @var string[] $allowedOrigins */
-                $this->allowedOriginRepository->set($client->getIdentifier(), $allowedOrigins);
                 $message = Translate::noop('Client has been added.');
+
+                // A cache which refuses to clear the origins' cached answers fails the saving once they are saved
+                // (AllowedOriginRepository::set()): the client is added all the same, which is logged before the
+                // failure is raised.
+                try {
+                    $this->allowedOriginRepository->set($client->getIdentifier(), $allowedOrigins);
+                } catch (OidcServerException $exception) {
+                    $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
+                    throw $exception;
+                }
+
                 $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
 
@@ -369,23 +407,43 @@ class ClientController
             // We have to make sure that the Entity Identifier is unique.
             if (
                 ($updatedClientEntityIdentifier = $updatedClient->getEntityIdentifier()) &&
-                ($clientByEntityIdentifier = $this->clientRepository->findByEntityIdentifier(
+                ($clientByEntityIdentifier = $this->clientRepository->findByEntityIdentifierOnPrimary(
                     $updatedClientEntityIdentifier,
                 )) &&
                 $updatedClient->getIdentifier() !== $clientByEntityIdentifier->getIdentifier()
             ) {
                 $message = Translate::noop('Client with given entity identifier already exists.');
-                $this->logger->warning($message, $updatedClient->getState());
+                $this->logger->warning($message, [ParametersEnum::ClientId->value => $updatedClient->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
             } else {
                 $authedUserId = $this->authorization->isAdmin() ? null : $this->authorization->getUserId();
-                $this->clientRepository->update($updatedClient, $authedUserId);
+
+                // A cache which refuses to delete the client's copies fails the update once the row is written
+                // (ClientRepository::update()). The allowed origins are saved all the same, so that the whole change
+                // is in force on the database, and the first refusal is raised once they are: the one for the
+                // client's copies, or else the one for the origins' cached answers. A failure to save the origins,
+                // which AllowedOriginRepository::set() raises as it is, is raised in its place: part of the change
+                // was not made.
+                $cacheFailure = null;
+                try {
+                    $this->clientRepository->update($updatedClient, $authedUserId);
+                } catch (OidcServerException $exception) {
+                    $cacheFailure = $exception;
+                }
 
                 // Also persist allowed origins for this client.
                 is_array($allowedOrigins = $form->getValues('array')['allowed_origin'] ?? []) ||
                 throw new OidcException('Unexpected value for allowed origins.');
                 /** @var string[] $allowedOrigins */
-                $this->allowedOriginRepository->set($originalClient->getIdentifier(), $allowedOrigins);
+                try {
+                    $this->allowedOriginRepository->set($originalClient->getIdentifier(), $allowedOrigins);
+                } catch (OidcServerException $exception) {
+                    $cacheFailure ??= $exception;
+                }
+
+                if ($cacheFailure !== null) {
+                    throw $cacheFailure;
+                }
 
                 $this->sessionMessagesService->addMessage(Translate::noop('Client has been updated.'));
 

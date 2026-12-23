@@ -10,9 +10,10 @@ use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Cache\CacheItem;
 
 /**
- * An array adapter whose writes and reads can be made to fail the way a real backend's do behind a Symfony adapter:
- * a write answering false, a write answering true without landing, a read which misses or answers another value.
- * Values are stored serialized, as a real backend stores them.
+ * An array adapter whose writes, reads and deletions can be made to fail the way a real backend's do behind a Symfony
+ * adapter: a write answering false, a write answering true without landing, a read which misses or answers another
+ * value, a deletion answering false, a deletion answering true without deleting. Values are stored serialized, as a
+ * real backend stores them.
  */
 class FaultyArrayAdapter extends ArrayAdapter
 {
@@ -37,6 +38,18 @@ class FaultyArrayAdapter extends ArrayAdapter
     /** @var list<string> Keys of the saves which stored a value, in order. */
     public array $savedKeys = [];
 
+    /**
+     * Given the key of each deletion, answers whether to refuse it: the deletion then answers false and deletes
+     * nothing. It may throw instead, as a backend may.
+     */
+    public ?Closure $refuseDeletion = null;
+
+    /** Deletions not refused answer true and delete nothing, as an adapter swallowing its backend's failure does. */
+    public bool $dropDeletions = false;
+
+    /** @var list<string> Keys of the deletions asked for, refused ones included, in order. */
+    public array $deletionKeys = [];
+
 
     public function save(CacheItemInterface $item): bool
     {
@@ -59,6 +72,22 @@ class FaultyArrayAdapter extends ArrayAdapter
         }
 
         return $isSaved;
+    }
+
+
+    public function deleteItem(mixed $key): bool
+    {
+        $this->deletionKeys[] = (string)$key;
+
+        if ($this->refuseDeletion !== null && ($this->refuseDeletion)((string)$key) === true) {
+            return false;
+        }
+
+        if ($this->dropDeletions) {
+            return true;
+        }
+
+        return parent::deleteItem($key);
     }
 
 

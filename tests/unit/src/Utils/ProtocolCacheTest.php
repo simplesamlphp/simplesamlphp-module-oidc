@@ -154,6 +154,78 @@ class ProtocolCacheTest extends TestCase
     }
 
 
+    public function testDeleteCheckedDeletesTheEntry(): void
+    {
+        $sut = $this->sut();
+        $sut->setChecked('clean', 60, 'key', 'element');
+
+        $sut->deleteChecked('key', 'element');
+
+        $this->assertNull($sut->get(null, 'key', 'element'));
+        $this->assertSame([ProtocolCache::keyFor('key', 'element')], $this->adapter->deletionKeys);
+    }
+
+
+    /**
+     * A PSR-16 cache answers false only for an error: an entry which is not there is deleted as far as it can tell.
+     */
+    public function testDeleteCheckedTakesAnEntryWhichIsNotThereAsDeleted(): void
+    {
+        $this->sut()->deleteChecked('missing');
+
+        $this->assertSame([ProtocolCache::keyFor('missing')], $this->adapter->deletionKeys);
+    }
+
+
+    public function testDeleteCheckedThrowsWhenTheDeletionIsRefused(): void
+    {
+        $sut = $this->sut();
+        $sut->setChecked('clean', 60, 'key');
+        $this->adapter->refuseDeletion = static fn(): bool => true;
+
+        try {
+            $sut->deleteChecked('key');
+            $this->fail('A refused deletion was taken as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+        }
+
+        $this->assertSame('clean', $sut->get(null, 'key'));
+    }
+
+
+    /**
+     * The log records the cause's message, and a backend's may quote a value of the adapter's DSN.
+     */
+    public function testDeleteCheckedWrapsACacheExceptionNamingItsClassOnly(): void
+    {
+        $this->adapter->refuseDeletion = static function (): bool {
+            throw new RuntimeException('Failed to retrieve master information from sentinel "s3cr3t-mymaster".');
+        };
+
+        try {
+            $this->sut()->deleteChecked('key');
+            $this->fail('A failing cache deletion was answered as done.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('server_error', $exception->getErrorType());
+            $recorded = [$exception->getMessage(), (string)$exception->getHint()];
+
+            for ($cause = $exception->getPrevious(); $cause !== null; $cause = $cause->getPrevious()) {
+                $recorded[] = $cause->getMessage();
+            }
+
+            foreach ($recorded as $text) {
+                $this->assertStringNotContainsString('s3cr3t-mymaster', $text);
+            }
+
+            $this->assertStringContainsString(
+                'The protocol cache threw RuntimeException',
+                (string)$exception->getPrevious()?->getMessage(),
+            );
+        }
+    }
+
+
     public static function nonPositiveTtlProvider(): array
     {
         return [[0], [-1], [-3600]];
