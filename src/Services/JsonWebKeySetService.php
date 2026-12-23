@@ -75,7 +75,7 @@ class JsonWebKeySetService
             throw new Error\Exception("OIDC protocol public key file does not exists: $protocolPublicKeyPath.");
         }
 
-        $jwk = JWKFactory::createFromKeyFile($protocolPublicKeyPath, null, [
+        $jwk = (new JWKFactory())->fromKeyFile($protocolPublicKeyPath, null, [
             ClaimsEnum::Kid->value => FingerprintGenerator::forFile($protocolPublicKeyPath),
             ClaimsEnum::Use->value => PublicKeyUseEnum::Signature->value,
             ClaimsEnum::Alg->value => $this->moduleConfig->getProtocolSigner()->algorithmId(),
@@ -87,7 +87,7 @@ class JsonWebKeySetService
             ($protocolNewPublicKeyPath = $this->moduleConfig->getProtocolNewCertPath()) &&
             file_exists($protocolNewPublicKeyPath)
         ) {
-            $newJwk = JWKFactory::createFromKeyFile($protocolNewPublicKeyPath, null, [
+            $newJwk = (new JWKFactory())->fromKeyFile($protocolNewPublicKeyPath, null, [
                 ClaimsEnum::Kid->value => FingerprintGenerator::forFile($protocolNewPublicKeyPath),
                 ClaimsEnum::Use->value => PublicKeyUseEnum::Signature->value,
                 ClaimsEnum::Alg->value => $this->moduleConfig->getProtocolSigner()->algorithmId(),
@@ -107,7 +107,7 @@ class JsonWebKeySetService
             return;
         }
 
-        $federationJwk = JWKFactory::createFromKeyFile($federationPublicKeyPath, null, [
+        $federationJwk = (new JWKFactory())->fromKeyFile($federationPublicKeyPath, null, [
             ClaimsEnum::Kid->value => FingerprintGenerator::forFile($federationPublicKeyPath),
             ClaimsEnum::Use->value => PublicKeyUseEnum::Signature->value,
             ClaimsEnum::Alg->value => $this->moduleConfig->getFederationSigner()->algorithmId(),
@@ -119,7 +119,7 @@ class JsonWebKeySetService
             ($federationNewPublicKeyPath = $this->moduleConfig->getFederationNewCertPath()) &&
             file_exists($federationNewPublicKeyPath)
         ) {
-            $federationNewJwk = JWKFactory::createFromKeyFile($federationNewPublicKeyPath, null, [
+            $federationNewJwk = (new JWKFactory())->fromKeyFile($federationNewPublicKeyPath, null, [
                 ClaimsEnum::Kid->value => FingerprintGenerator::forFile($federationNewPublicKeyPath),
                 ClaimsEnum::Use->value => PublicKeyUseEnum::Signature->value,
                 ClaimsEnum::Alg->value => $this->moduleConfig->getFederationSigner()->algorithmId(),

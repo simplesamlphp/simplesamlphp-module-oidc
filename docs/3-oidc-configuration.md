@@ -4,6 +4,7 @@ This guide summarizes key configuration topics for the OIDC module.
 It complements the inline comments in `config/module_oidc.php`.
 
 - Caching protocol artifacts
+- Outbound destination policy
 - Relying Party (RP) administration UI
 - Cron integration
 - Endpoint locations and well-known URLs
@@ -257,6 +258,87 @@ Redis failover which may have dropped recent writes.
 
 Codes and access tokens kept in the cache only before the outage are lost, and
 their users log in again.
+
+## Outbound destination policy
+
+The OpenID Provider (OP) sends requests to URLs named by somebody else:
+
+- a client's `jwks_uri` or `signed_jwks_uri`, to verify what the client signed;
+- with OpenID Federation enabled, entity statements and Trust Mark documents,
+where one statement says which URL to fetch next.
+
+Without a restriction, such a URL could make the OP send requests into its own
+network. So the OP refuses a request if:
+
+- the URL is not `https`, or has a user name or password in it;
+- the host is, or resolves to, a loopback, private, link-local or otherwise
+non-public address, even if it has public addresses as well;
+- the host does not resolve.
+
+Every redirect the OP follows is checked in the same way. No setting is needed
+for this. For a refused request, the log has an error with the text
+`Outbound request` and the reason.
+
+The policy does not cover back-channel logout requests: the OP sends them to
+the `backchannel_logout_uri` of a client whatever its address is.
+
+An egress firewall, or a proxy which can not reach internal networks, is a
+stronger protection than a check in the application. Use it where you can.
+
+### Allowing an internal destination
+
+If the OP has to reach an internal address, allow it in `module_oidc.php`. Use the narrowest range which covers the destination, so
+that the rest of the network stays out of reach:
+
+```php
+ModuleConfig::OPTION_OUTBOUND_ALLOWED_CIDRS => ['10.1.2.3/32'],
+```
+
+If a range can not describe the destination, because its address changes or
+its name is only in `/etc/hosts`, allow the host instead:
+
+```php
+ModuleConfig::OPTION_OUTBOUND_ALLOWED_HOSTS => ['rp.internal.example'],
+```
+
+The address of such a host is not checked, so whoever controls the name decides
+where the request goes. Only list hosts you operate yourself.
+
+If the OP reaches the Internet through a proxy, and can not resolve public host
+names itself, the address of a host can not be checked, and the request is
+refused. In that case, list the hosts the OP has to reach here, whoever operates
+them, and restrict destinations in the proxy.
+
+To allow plain `http` as well, add it to the schemes. The rules on addresses
+still apply. When the OP fetches keys or OpenID Federation documents, it only
+follows a redirect to an `https` URL, also with `http` allowed:
+
+```php
+ModuleConfig::OPTION_OUTBOUND_ALLOWED_SCHEMES => ['https', 'http'],
+```
+
+A range which is not valid CIDR notation is an error: until it is corrected,
+authorization and token requests fail.
+
+### Address pinning
+
+Whoever controls a host name can answer with a public address when the OP
+checks it, and with an internal one a moment later, when the OP connects. So
+the OP connects to the addresses it checked, instead of resolving the name
+again. The certificate is still validated against the host name.
+
+This needs the cURL handler of Guzzle, and does not work through a proxy, which
+resolves the name itself. `ModuleConfig::OPTION_OUTBOUND_ADDRESS_PINNING_MODE`
+says what happens where the connection can not be pinned. Its value is a case of
+`\SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum`, or its string value:
+
+- `Preferred` (`'preferred'`, the default): the address is checked, the request
+is sent, and a warning is logged.
+- `Required` (`'required'`): the request is refused. Behind a proxy, that is
+every request, except to the hosts you allow by name and to URLs with an IP
+address in place of a host name.
+- `Disabled` (`'disabled'`): nothing is pinned, and nothing is logged. Use it if
+a proxy decides which destinations can be reached.
 
 ## Relying Party (RP) administration
 
