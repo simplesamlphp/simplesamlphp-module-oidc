@@ -17,11 +17,13 @@ use ReflectionProperty;
 use ReflectionType;
 use ReflectionUnionType;
 use RuntimeException;
+use SimpleSAML\Assert\AssertionFailedException;
 use SimpleSAML\Configuration;
 use SimpleSAML\Kernel;
 use SimpleSAML\Logger;
 use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
 use SimpleSAML\Module\oidc\ModuleConfig;
+use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\DatabaseMigration;
 use SimpleSAML\Module\oidc\Stores\Session\LogoutTicketStoreBuilder;
 use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum;
@@ -321,6 +323,53 @@ class ModuleKernelTest extends TestCase
             );
             unset($failures[RoutesEnum::Token->name]);
             $this->assertSame([], array_filter($failures));
+        } finally {
+            Configuration::setPreLoadedConfig($originalModuleConfig, ModuleConfig::DEFAULT_FILE_NAME);
+        }
+    }
+
+
+    /**
+     * The Credential Endpoint of a deployment with Verifiable Credentials switched off answers 403, whatever is wrong
+     * with the DID settings, which nobody had a reason to set there. The container builds everything the controller
+     * takes before the controller itself can refuse, so nothing among it may build the DID facade, which reads them.
+     */
+    public function testTheCredentialEndpointIsForbiddenWithoutVciWhateverTheDidSettingsAre(): void
+    {
+        $originalModuleConfig = Configuration::getConfig(ModuleConfig::DEFAULT_FILE_NAME);
+        $moduleConfig = $originalModuleConfig->toArray();
+        $moduleConfig[ModuleConfig::OPTION_VCI_ENABLED] = false;
+        $moduleConfig[ModuleConfig::OPTION_VCI_DID_OUTBOUND_ALLOWED_HOSTS] = 'not-a-list';
+        Configuration::setPreLoadedConfig(Configuration::loadFromArray($moduleConfig), ModuleConfig::DEFAULT_FILE_NAME);
+
+        try {
+            $_SERVER['HTTP_HOST'] = 'localhost';
+            $_SERVER['SERVER_NAME'] = 'localhost';
+            $_SERVER['SERVER_PORT'] = '80';
+            $_SERVER['REQUEST_URI'] = '/module.php/oidc/credential-issuer/credential';
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $container = self::bootKernelWithPublicResolvers();
+            $router = self::router($container);
+            $controllerResolver = $container->get('controller_resolver');
+            if (!$controllerResolver instanceof ControllerResolverInterface) {
+                throw new RuntimeException('The container holds no controller resolver.');
+            }
+
+            $route = self::moduleRoutes($router)[RoutesEnum::CredentialIssuerCredential->name] ??
+            throw new RuntimeException('The Credential Endpoint is not a route.');
+            $request = Request::create($route->getPath(), 'POST');
+            $router->getContext()->fromRequest($request);
+            $request->attributes->add($router->matchRequest($request));
+
+            try {
+                $controllerResolver->getController($request);
+                $this->fail('The endpoint was not refused.');
+            } catch (OidcServerException $oidcServerException) {
+                $this->assertSame(403, $oidcServerException->getHttpStatusCode());
+            }
+
+            $this->expectException(AssertionFailedException::class);
+            (new ModuleConfig())->getVciDidOutboundAllowedHosts();
         } finally {
             Configuration::setPreLoadedConfig($originalModuleConfig, ModuleConfig::DEFAULT_FILE_NAME);
         }

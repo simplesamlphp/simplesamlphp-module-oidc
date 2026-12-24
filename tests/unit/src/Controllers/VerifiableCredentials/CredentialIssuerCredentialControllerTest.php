@@ -54,6 +54,8 @@ use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimLocator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
 use SimpleSAML\Module\oidc\VerifiableCredentials\OpenId4VciProofValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\ValidatedOpenId4VciProof;
@@ -70,6 +72,7 @@ use SimpleSAML\OpenID\Codebooks\AtContextsEnum;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
 use SimpleSAML\OpenID\Codebooks\TermsOfUseTypesEnum;
+use SimpleSAML\OpenID\Exceptions\JwsException;
 use SimpleSAML\OpenID\Exceptions\OpenIdException;
 use SimpleSAML\OpenID\Exceptions\X509TrustStoreException;
 use SimpleSAML\OpenID\Helpers as VcHelpers;
@@ -278,6 +281,8 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     protected array $validatedProofs = [];
 
     protected ?Throwable $proofValidationException = null;
+
+    protected ?Throwable $signingFailure = null;
 
     /** @var list<mixed> What the proof validator was last asked with. */
     protected array $proofValidationArguments = [];
@@ -688,6 +693,10 @@ class CredentialIssuerCredentialControllerTest extends TestCase
                 array $payload,
                 array $header = [],
             ) use ($jwtVcJsonMock): JwtVcJson {
+                if ($this->signingFailure !== null) {
+                    throw $this->signingFailure;
+                }
+
                 $this->signedPayloads[] = $payload;
                 $this->signedDisclosureBags[] = null;
                 $this->signedWith[] = [
@@ -926,20 +935,25 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             $this->moduleConfigMock,
             $this->routesMock,
             $this->psrHttpBridgeMock,
-            $this->verifiableCredentials ?? $this->verifiableCredentialsMock,
             $this->loggerServiceMock,
             $this->requestParamsResolverMock,
             $this->userRepositoryMock,
-            $this->vciIssuerIdentityResolverMock,
-            $this->vciIssuerIdentityRepositoryMock,
             $this->openId4VciProofValidatorMock,
-            $this->vciContextResolverMock,
-            $this->credentialStatusIssuerMock,
             $this->helpers,
             $this->errorResponderMock,
-            // The real one: where a claim lands is what the mandatory claim tests are about.
-            new CredentialClaimLocator(),
-            $this->vciCertificateChainResolverMock,
+            // The real ones: what the endpoint answers and signs is what these tests are about.
+            new CredentialFormatIssuers(new JwtCredentialFormatIssuer(
+                $this->moduleConfigMock,
+                $this->verifiableCredentials ?? $this->verifiableCredentialsMock,
+                $this->loggerServiceMock,
+                $this->vciIssuerIdentityResolverMock,
+                $this->vciIssuerIdentityRepositoryMock,
+                $this->vciContextResolverMock,
+                $this->credentialStatusIssuerMock,
+                $this->helpers,
+                new CredentialClaimLocator(),
+                $this->vciCertificateChainResolverMock,
+            )),
             $this->credentialOfferLinkerMock,
             $this->credentialOfferRepositoryMock,
         );
@@ -1054,6 +1068,32 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $certificateChainMock->method('getX5c')->willReturn(['bGVhZg==']);
         $certificateChainMock->method('getEarliestNotAfter')->willReturn(time() - 1);
         $this->certificateChain = $certificateChainMock;
+
+        try {
+            $this->issue();
+            $this->fail('The credential was issued.');
+        } catch (ConfigurationError $configurationError) {
+            $this->assertStringContainsString('has expired', $configurationError->getMessage());
+        }
+
+        $this->assertSame([], $this->signedWith);
+    }
+
+
+    public function testAChainWhichExpiresWhileTheStatusListEntryIsAllocatedSignsNothing(): void
+    {
+        $this->useClockAt(new DateTimeImmutable('2026-06-01 12:00:00', new DateTimeZone('UTC')));
+        $certificateChainMock = $this->createMock(VciCertificateChain::class);
+        $certificateChainMock->method('getX5c')->willReturn(['bGVhZg==']);
+        $certificateChainMock->method('getEarliestNotAfter')->willReturn($this->clockMoment->getTimestamp() + 10);
+        $this->certificateChain = $certificateChainMock;
+        $this->credentialStatusIssuerMock->expects($this->once())->method('issueFor')->willReturnCallback(
+            function (): StatusClaim {
+                $this->clockMoment = $this->clockMoment->modify('+10 seconds');
+
+                return $this->statusClaim();
+            },
+        );
 
         try {
             $this->issue();
@@ -1926,12 +1966,12 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
     /**
      * A later request does not revoke what an earlier one issued (OpenID4VCI 1.0 section 14.3, SHOULD NOT): the
-     * endpoint, and the status issuer it allocates a Status List entry through for each credential, are given
-     * nothing which can change the status of a credential. That is the admin page's and the status API's, through
-     * CredentialStatusService, a status updater and the entries' repository. The allocator the status issuer claims
-     * an entry through holds that repository, and so does the linker the endpoint links signed credentials to their
-     * offer through, which does nothing else with it (CredentialOfferLinkerTest). That claiming one leaves every
-     * other as it was is
+     * endpoint, the format issuers it signs through, and the status issuer they allocate a Status List entry through
+     * for each credential, are given nothing which can change the status of a credential. That is the admin page's
+     * and the status API's, through CredentialStatusService, a status updater and the entries' repository. The
+     * allocator the status issuer claims an entry through holds that repository, and so does the linker the endpoint
+     * links signed credentials to their offer through, which does nothing else with it (CredentialOfferLinkerTest).
+     * That claiming one leaves every other as it was is
      * DbStatusIndexAllocatorTest::testLeavesTheEntryOfAnEarlierCredentialOfTheSameSubjectAsItWas'. That a later
      * request is served at all is testIssuesAgainstATokenWhichFollowedAnOfferForEveryRequestItMakes'.
      */
@@ -1943,7 +1983,14 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             StatusListEntryRepository::class,
         ];
 
-        foreach ([CredentialIssuerCredentialController::class, CredentialStatusIssuer::class] as $class) {
+        $classes = [
+            CredentialIssuerCredentialController::class,
+            CredentialFormatIssuers::class,
+            JwtCredentialFormatIssuer::class,
+            CredentialStatusIssuer::class,
+        ];
+
+        foreach ($classes as $class) {
             $parameters = (new ReflectionClass($class))->getConstructor()?->getParameters() ?? [];
             $this->assertNotSame([], $parameters, $class);
 
@@ -2104,18 +2151,47 @@ class CredentialIssuerCredentialControllerTest extends TestCase
      */
     public function testRefusesToIssueWhenAStatusListEntryCanNotBeAllocated(): void
     {
+        $logged = $this->captureLog();
         $this->credentialStatusIssuerMock->method('issueFor')
             ->willThrowException(new StatusListException('no list available'));
 
-        $this->routesMock->expects($this->never())->method('newJsonResponse');
-        $this->routesMock->expects($this->once())
-            ->method('newJsonErrorResponse')
-            ->with('server_error', $this->anything(), 500)
-            ->willReturn(new JsonResponse());
+        $response = $this->issue();
 
-        $this->issue();
-
+        $this->assertRefusedWith('server_error', 500);
+        $this->assertSame(
+            'Unable to issue a revocable credential at this time.',
+            $this->errorResponses[0]['description'],
+        );
+        $this->assertFalse($response->headers->has('WWW-Authenticate'));
+        $this->assertSame([], $this->jsonResponses);
         $this->assertSame([], $this->signedPayloads);
+        $this->assertSame(
+            [[
+                'Could not allocate a Status List entry, so no credential was issued.',
+                ['credentialConfigurationId' => self::CONFIGURATION_ID, 'error' => 'no list available'],
+            ]],
+            $this->logLinesOfLevel($logged, 'error'),
+        );
+    }
+
+
+    /**
+     * A credential which can not be signed is this issuer's fault, not one of the refusals of the Credential Endpoint:
+     * the exception goes on to SimpleSAMLphp, which reports it, as every one no answer is chosen for.
+     */
+    public function testLetsAFailureToSignThrough(): void
+    {
+        $this->signingFailure = new JwsException('no signature');
+
+        try {
+            $this->issue();
+            $this->fail('The credential was issued.');
+        } catch (JwsException $jwsException) {
+            $this->assertSame($this->signingFailure, $jwsException);
+        }
+
+        $this->assertSame([], $this->errorResponses);
+        $this->assertSame([], $this->jsonResponses);
     }
 
 
@@ -2211,6 +2287,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     {
         $logged = $this->captureLog();
         $this->linkedCount = 1;
+        $this->vciIssuerIdentityRepositoryMock->expects($this->never())->method('recordUsage');
         $this->routesMock->expects($this->never())->method('newJsonResponse');
         $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
@@ -3831,6 +3908,29 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     }
 
 
+    /**
+     * The key proof is judged before the user's attributes are, so a wallet whose nonce is stale is told to fetch
+     * another one, also when the user lacks what the credential always includes.
+     */
+    public function testJudgesTheKeyProofBeforeTheMandatoryClaims(): void
+    {
+        $claimPath = [ClaimsEnum::Credential_Subject->value, 'given_name'];
+        $this->validClaimPaths = [$claimPath];
+        $this->mandatoryClaimPaths = [$claimPath];
+        $this->attributeToClaimPathMap = [['givenName' => $claimPath]];
+        $this->userClaims = [];
+        $this->proofValidationException = new CredentialRequestException(
+            'invalid_nonce',
+            'c_nonce is invalid or expired.',
+        );
+
+        $this->issue();
+
+        $this->assertRefusedWith('invalid_nonce', 400);
+        $this->assertSame([], $this->signedPayloads);
+    }
+
+
     public static function mandatoryClaimFormatProvider(): array
     {
         $inCredentialSubject = [ClaimsEnum::Credential_Subject->value, 'given_name'];
@@ -4011,6 +4111,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $logged = $this->captureLog();
         $this->configurationFault = 'Verifiable Credential configuration [test_id] has no credential_definition.type.';
         $this->validatedProofs = [$this->validatedProof()];
+        $this->openId4VciProofValidatorMock->expects($this->never())->method('validateRequest');
         $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
 
         $this->dispatch();
@@ -4668,6 +4769,71 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->assertCount(1, $this->signedPayloads);
         $this->assertSame([], $this->errorResponses);
         $this->assertCount(1, $this->jsonResponses);
+    }
+
+
+    /**
+     * Recorded once for a whole request, and only once its credentials are linked to the token's offer and the offer
+     * and the token were asked about for the last time: from there on they are handed out.
+     */
+    public function testRecordsTheIssuerIdentityOnceAfterTheLastCheckOfTheOffer(): void
+    {
+        $this->vciIssuerIdentityRepositoryMock->expects($this->once())->method('recordUsage')
+            ->willReturnCallback(function (): void {
+                $this->offerEvents[] = 'record';
+            });
+
+        $this->issueTwoRevocableCredentials();
+
+        $this->assertCount(2, $this->signedPayloads);
+        $this->assertSame(
+            ['find ' . self::OFFER_ID, 'link', 'find ' . self::OFFER_ID, 'record'],
+            $this->offerEvents,
+        );
+    }
+
+
+    /**
+     * Credentials which were signed but refused at that last step are handed to no one, so no issuer identity is
+     * recorded for them.
+     */
+    #[DataProvider('refusalAfterSigningProvider')]
+    public function testRecordsNoIssuerIdentityWhenTheSignedCredentialsAreRefused(
+        string $what,
+        string $error,
+        int $httpCode,
+    ): void {
+        $this->useClockAt(new DateTimeImmutable('2026-06-01 12:00:00', new DateTimeZone('UTC')));
+        $this->tokenExpiresAt = $this->clockMoment->modify('+10 seconds');
+        $this->whileLinking = function () use ($what): void {
+            match ($what) {
+                'withdrawn offer' => $this->recordedOffer = $this->withdrawnOffer(),
+                'expired token' => $this->clockMoment = $this->clockMoment->modify('+10 seconds'),
+                'missing offer' => $this->recordedOffer = null,
+                'failed linking' => throw new RuntimeException('Database error'),
+            };
+        };
+        $this->vciIssuerIdentityRepositoryMock->expects($this->never())->method('recordUsage');
+
+        $this->issueTwoRevocableCredentials();
+
+        $this->assertCount(2, $this->signedPayloads);
+        $this->assertRefusedWith($error, $httpCode);
+        $this->assertSame([], $this->jsonResponses);
+    }
+
+
+    /**
+     * @return array<string,array{string,string,int}>
+     */
+    public static function refusalAfterSigningProvider(): array
+    {
+        return [
+            'the offer was withdrawn' => ['withdrawn offer', 'invalid_token', 401],
+            'the token expired' => ['expired token', 'invalid_token', 401],
+            'the offer is no longer recorded' => ['missing offer', 'server_error', 500],
+            'the credentials could not be linked' => ['failed linking', 'server_error', 500],
+        ];
     }
 
 

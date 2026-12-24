@@ -2550,7 +2550,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 continue;
             }
 
-            // Mirrors CredentialIssuerCredentialController, which reads only key()/current() of a
+            // Mirrors JwtCredentialFormatIssuer, which reads only key()/current() of a
             // map entry, so any further pair in the same entry is ignored during issuance. It also
             // requires the attribute name to be a string.
             $attribute = key($mapping);
@@ -2582,7 +2582,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
     /**
      * Whether a mapping will actually be applied during issuance.
      *
-     * Mirrors CredentialIssuerCredentialController: the configured path must be an array, it is
+     * Mirrors JwtCredentialFormatIssuer: the configured path must be an array, it is
      * filtered down to its string segments, and it must appear among the claim paths the credential
      * configuration declares. A mapping which fails this is skipped, so listing it as effective
      * would promise an attribute that never reaches the credential.

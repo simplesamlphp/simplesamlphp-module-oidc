@@ -194,9 +194,9 @@ class ModuleConfig
     final public const string SCOPE_TOKEN_PATTERN = '/^[\x21\x23-\x5B\x5D-\x7E]+\z/';
 
     /**
-     * The credential formats CredentialIssuerCredentialController issues. A credential configuration of any other
-     * format is refused (findFaultInVciCredentialConfiguration()), since it would be advertised and then fail at
-     * issuance.
+     * The credential formats the Credential Endpoint issues (CredentialFormatIssuers). A credential configuration of
+     * any other format is refused (findFaultInVciCredentialConfiguration()), since it would be advertised and then
+     * fail at issuance.
      */
     final public const array VCI_ISSUABLE_CREDENTIAL_FORMATS = [
         CredentialFormatIdentifiersEnum::JwtVcJson->value,
