@@ -541,7 +541,7 @@ testing against endpoints with self-signed certificates by setting
 - `ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS` - optional, Guzzle
 HTTP client options for the outbound Back-Channel Logout requests sent to the
 Relying Parties' `backchannel_logout_uri` endpoints, merged over the handler's
-defaults (3 second connect and total timeouts). Note that previous versions sent
+defaults (3 second connect and total timeouts, and no redirects followed). Note that previous versions sent
 these requests with TLS verification disabled unconditionally; verification is now
 enabled, and a deployment that relied on the old behaviour (for example, Relying
 Parties presenting self-signed certificates) must opt back out explicitly by

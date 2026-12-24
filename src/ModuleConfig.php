@@ -2045,7 +2045,7 @@ class ModuleConfig
     /**
      * Guzzle HTTP client options for the outbound Back-Channel Logout requests sent to the Relying Parties'
      * `backchannel_logout_uri` endpoints. The array is merged over the handler's own defaults (which set a
-     * conservative timeout) and passed to the Guzzle client, see
+     * conservative timeout and follow no redirect) and passed to the Guzzle client, see
      * https://docs.guzzlephp.org/en/stable/request-options.html
      *
      * Default is an empty array, meaning TLS verification is ON. The primary intended use is testing against

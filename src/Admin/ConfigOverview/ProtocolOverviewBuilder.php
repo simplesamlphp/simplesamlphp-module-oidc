@@ -1190,12 +1190,13 @@ class ProtocolOverviewBuilder extends AbstractOverviewBuilder
                     ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS,
                     Translate::noop(
                         "Applied to Back-Channel Logout requests sent to a client's " .
-                        "'backchannel_logout_uri'. Merged over a 3 second connect and total timeout.",
+                        "'backchannel_logout_uri'. Merged over a 3 second connect and total timeout, and no " .
+                        'redirects followed.',
                     ),
                     Translate::noop(
                         "Applied to Back-Channel Logout requests sent to a client's " .
-                        "'backchannel_logout_uri'. Merged over a 3 second connect and total timeout. " .
-                        'Not set, so TLS verification stays enabled.',
+                        "'backchannel_logout_uri'. Merged over a 3 second connect and total timeout, and no " .
+                        'redirects followed. Not set, so TLS verification stays enabled.',
                     ),
                 ),
             ),

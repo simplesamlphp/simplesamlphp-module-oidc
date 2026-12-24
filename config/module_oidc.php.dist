@@ -666,7 +666,8 @@ $config = [
     /**
      * Guzzle HTTP client options for the outbound Back-Channel Logout requests sent to the Relying Parties'
      * 'backchannel_logout_uri' endpoints. The array is merged over the handler's own defaults, which set a
-     * 3 second connect timeout and a 3 second total timeout, so any of those can be overridden here. See
+     * 3 second connect timeout and a 3 second total timeout, and follow no redirect, so any of those can be
+     * overridden here. See
      * https://docs.guzzlephp.org/en/stable/request-options.html for the full list of options.
      *
      * Leave empty (the default) to keep TLS verification enabled. The typical use for a non-empty value is

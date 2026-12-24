@@ -9,6 +9,8 @@ use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Handler\StreamHandler;
 use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Promise\Promise;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\RequestOptions;
 use GuzzleHttp\Utils;
@@ -20,6 +22,7 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use ReflectionProperty;
+use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Associations\RelyingPartyAssociation;
 use SimpleSAML\Module\oidc\Server\LogoutHandlers\BackChannelLogoutHandler;
@@ -143,6 +146,104 @@ class BackChannelLogoutHandlerTest extends TestCase
         $this->assertTrue($options[RequestOptions::VERIFY]);
         $this->assertSame(3, $options[RequestOptions::CONNECT_TIMEOUT]);
         $this->assertSame(3, $options[RequestOptions::TIMEOUT]);
+    }
+
+
+    /**
+     * @return array<string, array{0: \GuzzleHttp\Psr7\Response, 1: array<string,mixed>}>
+     */
+    public static function undeliveredProvider(): array
+    {
+        return [
+            'error response' => [new Response(404), []],
+            'error response, exceptions turned off' => [new Response(404), [RequestOptions::HTTP_ERRORS => false]],
+            'redirect' => [new Response(307, ['Location' => 'https://example.org/elsewhere']), []],
+        ];
+    }
+
+
+    /**
+     * Only a 2xx response says that the client got the Logout Token. A redirect is not followed, since it would take
+     * the token with it: a second request would find the queue of the handler empty.
+     *
+     * @param array<string,mixed> $clientOptions
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    #[DataProvider('undeliveredProvider')]
+    public function testLogsAnErrorForATokenWhichIsNotDelivered(Response $response, array $clientOptions): void
+    {
+        $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $this->moduleConfigMock->method('getBackChannelLogoutHttpClientOptions')->willReturn($clientOptions);
+        $this->loggerServiceMock->expects($this->once())->method('error')
+            ->with($this->stringContains((string)$response->getStatusCode()));
+        // Only the one for the request.
+        $this->loggerServiceMock->expects($this->once())->method('notice');
+
+        $this->mocked()->handle(
+            $this->sampleRelyingPartyAssociation,
+            HandlerStack::create(new MockHandler([$response])),
+        );
+    }
+
+
+    /**
+     * An exception would end the user's logout half way.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    public function testLogsAnErrorWhenTheConfigurationCanNotBeUsed(): void
+    {
+        $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $this->moduleConfigMock->method('getBackChannelLogoutHttpClientOptions')
+            ->willThrowException(new ConfigurationError('Not an array.'));
+        $mockHandler = new MockHandler([new Response(200)]);
+
+        $this->loggerServiceMock->expects($this->once())->method('error')
+            ->with($this->stringContains('no request sent'));
+
+        $this->mocked()->handle($this->sampleRelyingPartyAssociation, HandlerStack::create($mockHandler));
+
+        $this->assertCount(1, $mockHandler);
+    }
+
+
+    /**
+     * The destination policy looks up the host when a request starts, which stops the transfers under way. So none may
+     * be under way then, other than those of the same group, which have not begun.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    public function testStartsNoRequestWhileOthersAreTransferred(): void
+    {
+        $associations = array_map(
+            fn(int $number): RelyingPartyAssociation => $this->getSampleRelyingPartyAssociation("client$number"),
+            range(1, 7),
+        );
+        // One without a logout URI takes no place in a group.
+        array_splice($associations, 2, 0, [new RelyingPartyAssociation('none', 'user', 'session', null)]);
+        $events = '';
+        $handler = function () use (&$events): PromiseInterface {
+            $events .= 's';
+            $promise = new Promise(function () use (&$promise, &$events): void {
+                $events .= 'e';
+                /** @var \GuzzleHttp\Promise\Promise $promise */
+                $promise->resolve(new Response(200));
+            });
+            return $promise;
+        };
+        $notices = [];
+        $this->loggerServiceMock->method('notice')->willReturnCallback(
+            function (string $message) use (&$notices): void {
+                $notices[] = $message;
+            },
+        );
+
+        $this->mocked()->handle($associations, HandlerStack::create($handler));
+
+        $this->assertSame('ssssseeeeessee', $events);
+        // Each has a number of its own in the log.
+        $this->assertCount(1, preg_grep('/index 6\) - success/', $notices) ?: []);
+        $this->assertCount(7, preg_grep('/ - success/', $notices) ?: []);
     }
 
 

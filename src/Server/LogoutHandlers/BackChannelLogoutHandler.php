@@ -15,6 +15,7 @@ use GuzzleHttp\RequestOptions;
 use GuzzleHttp\Utils;
 use SimpleSAML\Module\oidc\Factories\DestinationPolicyFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
+use SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Services\LogoutTokenBuilder;
 use SimpleSAML\OpenID\Network\AddressPinner;
@@ -28,14 +29,21 @@ class BackChannelLogoutHandler
      * ModuleConfig::getBackChannelLogoutHttpClientOptions() are merged over these, so a deployment can override
      * any of them. Note that TLS verification is deliberately absent here: Guzzle verifies by default, and the
      * Logout Token carries the `sub` / `sid` claims, so it must not be sent over an unverified connection
-     * unless a deployment explicitly opts out.
+     * unless a deployment explicitly opts out. For the same reason no redirect is followed: a 307 or 308 repeats
+     * the request, the token included, wherever the client's endpoint points.
      *
      * @var array<string,mixed>
      */
     protected const array DEFAULT_HTTP_CLIENT_OPTIONS = [
         RequestOptions::CONNECT_TIMEOUT => 3,
         RequestOptions::TIMEOUT => 3,
+        RequestOptions::ALLOW_REDIRECTS => false,
     ];
+
+    /**
+     * How many requests are under way at a time.
+     */
+    protected const int CONCURRENCY = 5;
 
     /**
      * Name the destination guard is pushed under, so a stack that outlives one logout carries one guard
@@ -175,13 +183,11 @@ class BackChannelLogoutHandler
 
 
     /**
-     * @param \SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface[]
-     *   $relyingPartyAssociations
-     * @param \GuzzleHttp\HandlerStack|null $handlerStack For easier testing
-     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \SimpleSAML\Error\ConfigurationError
+     * @throws \SimpleSAML\OpenID\Exceptions\DestinationPolicyException
      * @throws \Exception
      */
-    public function handle(array $relyingPartyAssociations, ?HandlerStack $handlerStack = null): void
+    protected function buildClient(?HandlerStack $handlerStack): Client
     {
         $clientConfig = array_merge(
             self::DEFAULT_HTTP_CLIENT_OPTIONS,
@@ -202,11 +208,60 @@ class BackChannelLogoutHandler
 
         // Guarded whatever its origin, so the stack a test supplies goes through the same middleware as the
         // one Guzzle builds. A guard present only on the untested path is how one quietly stops existing.
-        $client = $this->guarded(new Client($clientConfig), $clientConfig, $hasSuppliedTransport);
+        return $this->guarded(new Client($clientConfig), $clientConfig, $hasSuppliedTransport);
+    }
 
+
+    /**
+     * @param \SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface[]
+     *   $relyingPartyAssociations
+     * @param \GuzzleHttp\HandlerStack|null $handlerStack For easier testing
+     */
+    public function handle(array $relyingPartyAssociations, ?HandlerStack $handlerStack = null): void
+    {
+        try {
+            $client = $this->buildClient($handlerStack);
+        } catch (Throwable $exception) {
+            // The user's own logout goes on.
+            $this->loggerService->error(
+                'Back-channel Logout: no request sent, the HTTP client can not be built: ' . $exception->getMessage(),
+            );
+            return;
+        }
+
+        $associations = array_values(array_filter(
+            $relyingPartyAssociations,
+            fn(RelyingPartyAssociationInterface $association): bool => $association->getBackChannelLogoutUri() !== null,
+        ));
+
+        // One group after another, and not one pool which starts a request whenever another ends: the destination
+        // policy looks up the host when a request starts, and nothing is transferred meanwhile. A lookup which takes
+        // long would let the requests already sent run into their timeout. In a group, all lookups come before the
+        // first transfer.
+        foreach (array_chunk($associations, self::CONCURRENCY, true) as $group) {
+            $this->send($client, $group);
+        }
+    }
+
+
+    /**
+     * @param array<int,\SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface>
+     *   $relyingPartyAssociations Each with a back-channel logout URI.
+     */
+    protected function send(Client $client, array $relyingPartyAssociations): void
+    {
         $pool = new Pool($client, $this->logoutRequestsGenerator($relyingPartyAssociations), [
-            'concurrency' => 5,
+            'concurrency' => self::CONCURRENCY,
             'fulfilled' => function (Response $response, mixed $index) {
+                // A redirect which is not followed ends here, and an error response if 'http_errors' is off.
+                if ($response->getStatusCode() < 200 || $response->getStatusCode() >= 300) {
+                    $this->loggerService->error(
+                        "Backchannel Logout (index $index) - error, status: {$response->getStatusCode()} " .
+                        $response->getReasonPhrase(),
+                    );
+                    return;
+                }
+
                 // this is delivered each successful response
                 $successMessage = "Backchannel Logout (index $index) - success, status: {$response->getStatusCode()} " .
                     "{$response->getReasonPhrase()}";
@@ -233,33 +288,27 @@ class BackChannelLogoutHandler
 
 
     /**
-     * @param \SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface[]
-     *   $relyingPartyAssociations
-     * @return \Generator
+     * @param array<int,\SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface>
+     *   $relyingPartyAssociations Each with a back-channel logout URI.
+     * @return \Generator<int,\GuzzleHttp\Psr7\Request>
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      */
     protected function logoutRequestsGenerator(array $relyingPartyAssociations): Generator
     {
-        $index = 0;
-        foreach ($relyingPartyAssociations as $association) {
-            if ($association->getBackChannelLogoutUri() !== null) {
-                $logMessage = "Backchannel Logout (index $index) - preparing request to: " .
-                ($association->getBackChannelLogoutUri() ?? '');
-                $this->loggerService->notice($logMessage);
-                $index++;
+        foreach ($relyingPartyAssociations as $index => $association) {
+            $uri = (string)$association->getBackChannelLogoutUri();
+            $this->loggerService->notice("Backchannel Logout (index $index) - preparing request to: $uri");
 
-                $query = http_build_query(
-                    ['logout_token' => $this->logoutTokenBuilder->forRelyingPartyAssociation($association)],
-                );
+            $query = http_build_query(
+                ['logout_token' => $this->logoutTokenBuilder->forRelyingPartyAssociation($association)],
+            );
 
-                /** @psalm-suppress PossiblyNullArgument We have checked for nulls... */
-                yield new Request(
-                    'POST',
-                    $association->getBackChannelLogoutUri(),
-                    ['Content-Type' => 'application/x-www-form-urlencoded'],
-                    $query,
-                );
-            }
+            yield $index => new Request(
+                'POST',
+                $uri,
+                ['Content-Type' => 'application/x-www-form-urlencoded'],
+                $query,
+            );
         }
     }
 }

@@ -900,6 +900,35 @@ not through an HTTP handler supplied by configuration.
 The current settings are shown in the admin area under `OIDC` > `Configuration`,
 in the Protocol screen's outbound HTTP section.
 
+### Back-channel logout requests
+
+A Logout Token says which user logs out, so the OP verifies the certificate of a
+client's `backchannel_logout_uri`. If the certificate is issued by a certificate
+authority (CA) the server does not trust, such as an internal one, name a file
+with all the CA certificates to trust. Some systems, such as Debian and Ubuntu,
+go on trusting the server's own as well:
+
+```php
+ModuleConfig::OPTION_BACKCHANNEL_LOGOUT_HTTP_CLIENT_OPTIONS => [
+    'verify' => '/etc/ssl/certs/ca-with-internal.pem',
+],
+```
+
+The option takes any [Guzzle request
+option](https://docs.guzzlephp.org/en/stable/request-options.html). These have a
+default which is not Guzzle's:
+
+- `timeout`: 3 seconds for each request, not including the time the check of the
+destination takes to look up the host name. The lookups run one after another,
+so if DNS does not answer, a logout which concerns several clients takes the sum
+of them.
+- `connect_timeout`: 3 seconds to connect, within the `timeout`. If you raise the
+`timeout` for a client which is slow to connect, raise this one as well.
+- `allow_redirects`: `false`, since a redirect could take the Logout Token to
+another party. A redirect is logged as an error.
+
+Only use `'verify' => false` for testing.
+
 ### DID resolution has a policy of its own
 
 Resolving a holder's `did:web` identifier is also an outbound fetch, but it is
