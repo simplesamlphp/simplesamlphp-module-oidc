@@ -126,6 +126,10 @@
           "PKSA-yw2x-ddss-bvnr": {
             "on-audit": false,
             "reason": "Temporary: this advisory covers every simplesamlphp/saml2 6.3 release so far, and the 6.3.7 it names as fixed is not released yet. Remove once simplesamlphp/saml2 6.3.7 is out. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-kjr1-kprf-hrnc": {
+            "on-audit": false,
+            "reason": "Temporary: this advisory covers every simplesamlphp/saml2 6.3 release so far, and the 6.3.7 it names as fixed is not released yet. Remove once simplesamlphp/saml2 6.3.7 is out. Ignored for blocking only: composer audit still reports it."
           }
         }
       }
