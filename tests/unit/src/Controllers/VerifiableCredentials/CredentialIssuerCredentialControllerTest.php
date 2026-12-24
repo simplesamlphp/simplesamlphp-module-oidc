@@ -1717,7 +1717,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             ->with($this->callback(
                 fn(array $data): bool => isset($data['credentials']) && count($data['credentials']) === 2,
             ))
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issue(proofJwts: ['jwt1', 'jwt2']);
     }
@@ -1768,6 +1768,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         $this->assertSame(200, $response->getStatusCode());
         $this->assertSame('application/json', $response->headers->get('Content-Type'));
+        $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
         // Decoded as objects first, where a JSON object and a JSON array stay apart: `credentials` is an array of
         // objects, not an object whose members happen to be numbered.
         $envelope = json_decode((string)$response->getContent(), false, 512, JSON_THROW_ON_ERROR);
@@ -2089,7 +2090,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->credentialStatusIssuerMock->method('issueFor')->willReturn(null);
 
         $this->routesMock->expects($this->once())->method('newJsonResponse')
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issue();
 
@@ -2110,7 +2111,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->routesMock->expects($this->once())
             ->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issue();
 
@@ -2145,7 +2146,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             ->willReturnCallback(function (): JsonResponse {
                 $this->offerEvents[] = 'respond';
 
-                return $this->createMock(JsonResponse::class);
+                return new JsonResponse();
             });
 
         $this->issueTwoRevocableCredentials();
@@ -2170,7 +2171,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     {
         $this->credentialStatusIssuerMock->method('issueFor')->willReturn(null);
         $this->routesMock->expects($this->once())->method('newJsonResponse')
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issue();
 
@@ -2191,7 +2192,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             },
         );
         $this->routesMock->expects($this->once())->method('newJsonResponse')
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issue(proofJwts: ['jwt1', 'jwt2']);
 
@@ -2213,7 +2214,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->routesMock->expects($this->never())->method('newJsonResponse');
         $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
 
@@ -2235,7 +2236,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->routesMock->expects($this->never())->method('newJsonResponse');
         $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
     }
@@ -2286,12 +2287,12 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         if ($isServed) {
             $this->routesMock->expects($this->once())->method('newJsonResponse')
-                ->willReturn($this->createMock(JsonResponse::class));
+                ->willReturn(new JsonResponse());
         } else {
             $this->routesMock->expects($this->never())->method('newJsonResponse');
             $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
                 ->with('invalid_token', $this->anything(), 401, $this->anything())
-                ->willReturn($this->createMock(JsonResponse::class));
+                ->willReturn(new JsonResponse());
         }
 
         $this->issueTwoRevocableCredentials();
@@ -2410,12 +2411,12 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         if ($isServed) {
             $this->routesMock->expects($this->once())->method('newJsonResponse')
-                ->willReturn($this->createMock(JsonResponse::class));
+                ->willReturn(new JsonResponse());
         } else {
             $this->routesMock->expects($this->never())->method('newJsonResponse');
             $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
                 ->with('invalid_token', $this->anything(), 401, $this->anything())
-                ->willReturn($this->createMock(JsonResponse::class));
+                ->willReturn(new JsonResponse());
         }
 
         $this->issueTwoRevocableCredentials();
@@ -2437,7 +2438,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->routesMock->expects($this->never())->method('newJsonResponse');
         $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
 
@@ -2453,7 +2454,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->routesMock->expects($this->never())->method('newJsonResponse');
         $this->routesMock->expects($this->once())->method('newJsonErrorResponse')
             ->with('server_error', $this->anything(), 500)
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
 
@@ -2633,7 +2634,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->issuerState = null;
         $this->tokenOfferId = null;
         $this->routesMock->expects($this->once())->method('newJsonResponse')
-            ->willReturn($this->createMock(JsonResponse::class));
+            ->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
 
@@ -2648,7 +2649,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
      */
     public function testLinksTheCredentialsOfEveryRequestOfOneTokenToTheSameOffer(): void
     {
-        $this->routesMock->method('newJsonResponse')->willReturn($this->createMock(JsonResponse::class));
+        $this->routesMock->method('newJsonResponse')->willReturn(new JsonResponse());
 
         $this->issueTwoRevocableCredentials();
         $this->signedPayloads = [];
@@ -2935,6 +2936,28 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         $this->assertAnsweredWithOAuthError('access_denied', 401);
         $this->assertSame('Bearer, DPoP algs="ES256 PS256"', $response->headers->get('WWW-Authenticate'));
+    }
+
+
+    /**
+     * The example of a Credential Error Response carries `Cache-Control: no-store` as the one of a Credential
+     * Response does (OpenID4VCI 1.0 section 8.3.1.2), whether the token was refused or what the request asked for.
+     */
+    public function testLetsNoRefusalBeStored(): void
+    {
+        $this->accessTokenIsRevoked = true;
+        $refusedToken = $this->dispatch();
+
+        $this->accessTokenIsRevoked = false;
+        $this->proofValidationException = new CredentialRequestException(
+            'invalid_proof',
+            'Key proof signature could not be verified.',
+        );
+        $refusedProof = $this->dispatch();
+
+        $this->assertSame(['invalid_token', 'invalid_proof'], array_column($this->errorResponses, 'error'));
+        $this->assertTrue($refusedToken->headers->hasCacheControlDirective('no-store'));
+        $this->assertTrue($refusedProof->headers->hasCacheControlDirective('no-store'));
     }
 
 

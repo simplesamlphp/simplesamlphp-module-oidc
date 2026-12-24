@@ -124,6 +124,10 @@ class CredentialIssuerCredentialController
      * from anywhere else gets both challenges with no error. The 403 for a token which does not grant the
      * credential asked for carries its challenge too, `error="insufficient_scope"` (tokenErrorResponse()).
      *
+     * No answer of this endpoint may be stored: a Credential Response holds the credentials themselves, and
+     * OpenID4VCI 1.0 shows `Cache-Control: no-store` on it and on the Credential Error Response alike (sections
+     * 8.3 and 8.3.1.2).
+     *
      * @throws \SimpleSAML\OpenID\Exceptions\JwsException
      * @throws \ReflectionException
      * @throws \SimpleSAML\OpenID\Exceptions\OpenIdException
@@ -146,6 +150,8 @@ class CredentialIssuerCredentialController
                 ),
             );
         }
+
+        $response->headers->addCacheControlDirective('no-store');
 
         return $response;
     }
