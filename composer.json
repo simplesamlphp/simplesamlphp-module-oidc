@@ -122,6 +122,10 @@
           "PKSA-39dn-m1mk-x55w": {
             "on-audit": false,
             "reason": "Temporary: this advisory covers every SimpleSAMLphp 2.5 release, and the 2.5.7 it names as fixed is not released yet. Remove once SimpleSAMLphp 2.5.7 is out. Ignored for blocking only: composer audit still reports it."
+          },
+          "PKSA-yw2x-ddss-bvnr": {
+            "on-audit": false,
+            "reason": "Temporary: this advisory covers every simplesamlphp/saml2 6.3 release so far, and the 6.3.7 it names as fixed is not released yet. Remove once simplesamlphp/saml2 6.3.7 is out. Ignored for blocking only: composer audit still reports it."
           }
         }
       }
