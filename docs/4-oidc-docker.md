@@ -45,7 +45,10 @@ certificate chain under a development CA, and a development wallet provider,
 whose two wallets the OpenID4VCI issuer HAIP conformance runs authenticate as
 (`docker/conformance-vci-haip.sql`, which the image is built with) and whose
 key attester signs the key attestations of those runs (the OP trusts its root,
-`docker/ssp/oidc_module_vci_key_attestation_trust_anchors.pem`). None is kept
+`docker/ssp/oidc_module_vci_key_attestation_trust_anchors.pem`). They also need
+what the OP signs mdoc credentials with: a root CA (an IACA), a document signer
+it issues, and the certificate revocation list (CRL) of that root, described
+[below](#the-mdoc-document-signer-and-its-crl). None is kept
 in Git, so a release archive never contains a private key.
 Run this once in a fresh checkout:
 
@@ -53,12 +56,48 @@ Run this once in a fresh checkout:
 ./docker/generate-dev-certs.sh
 ```
 
-Existing files are left alone; pass `--force` to replace them once the
+The script needs `openssl` and Python 3. Existing files are left alone; pass
+`--force` to replace them once the
 certificate expires. The OP image is built with them, so rebuild it
-(`up --build`) whenever the script has issued anything new. The TLS
+(`up --build`) whenever the script has issued a new key or certificate, or
+written the two wallets anew. A new CRL, which every run issues, needs no new
+image. The TLS
 certificate is self-signed, so browsers warn on the
 local OP — see [docker/nginx-certs/README.md](../docker/nginx-certs/README.md)
 if you would rather use a locally trusted certificate.
+
+### The mdoc document signer and its CRL
+
+| Path | What it holds |
+| --- | --- |
+| `docker/ssp/mdoc/active` | A symbolic link to the active document signer: its keys, its certificate chain and the root to trust. |
+| `docker/mdoc-crl/` | One CRL for each root which has an unexpired document signer. |
+| `docker/vci-pki/mdoc/` | The roots, with their private keys. |
+
+The certificates follow the ISO/IEC 18013-5 profiles as the OpenID conformance
+suite checks them. The document signer is provisional: its extended key usage is
+a placeholder, so expect to issue another one.
+
+The document signer names a CRL at
+`http://op.local.stack-dev.cirrusidentity.com/mdoc-crl/`, which the OP container
+serves on port 80 from the mounted `docker/mdoc-crl` directory. A CRL is valid
+for 60 days. To refresh it, run `./docker/generate-dev-certs.sh` again: the OP
+serves the new CRL at once, without a new image or a restart. The script also
+replaces a document signer with less than 30 days left, and says so; rebuild the
+image then.
+
+Do not run the script while you build the image: the build can fail when the active
+document signer changes under it.
+
+To issue only a new document signer, under the same root:
+
+```bash
+python3 docker/dev-pki.py mdoc --renew-signer
+```
+
+With `--force`, `generate-dev-certs.sh` issues a new root as well. The CRL of the
+old root stays, and is refreshed, until the last of its document signers
+expires, so credentials issued before can still be checked.
 
 ## Run with the current git branch (live mount)
 
@@ -148,13 +187,24 @@ GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
 IMAGE_TAG=$(tr '/' '_' <<< "$GIT_BRANCH")
 
 docker build -t "simplesamlphp/simplesamlphp-oidc:dev-$IMAGE_TAG" \
-  --build-arg OIDC_VERSION=dev-${GIT_BRANCH} \
+  --build-arg OIDC_VERSION=@dev \
   -f docker/Dockerfile .
 
 docker run --name ssp-oidc-dev-image \
+  --hostname op.local.stack-dev.cirrusidentity.com \
+  --mount type=bind,source="$(pwd)/docker/mdoc-crl",target=/srv/mdoc-crl,readonly \
   -e SSP_ADMIN_PASSWORD=secret1 \
   -p 443:443 simplesamlphp/simplesamlphp-oidc:dev-$IMAGE_TAG
 ```
+
+The image installs the module from the checkout it was built in, whichever
+branch that is on. `.git` is not part of the image, so Composer can not tell the
+branch, and `OIDC_VERSION` has to be `@dev`.
+
+The image holds the development signing keys in `/var/simplesamlphp/cert`, but
+not the CRLs. To let another container check the CRL of the mdoc document signer,
+put both on one Docker network (`--network`), where the host name above resolves
+to the OP.
 
 Publish the image where you can retrieve it. Example:
 
@@ -204,15 +254,15 @@ SSP_IMAGE=ssp-base:dev-simplesamlphp-2.5 OIDC_VERSION=@dev \
 # Use current branch/git checkout. Composer installs local checkout
 OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml --project-directory . up --build
 
-# Use a specific module version
-OIDC_VERSION=dev-master docker compose -f docker/docker-compose.yml --project-directory . up --build
-
 # Keep authorization codes, access tokens, pushed authorization requests and
 # issuer states in the protocol cache only, on a Memcached container which is
 # also the lock store
 OIDC_VERSION=@dev docker compose -f docker/docker-compose.yml \
   -f docker/docker-compose.cache-only.yml --project-directory . up --build
 ```
+
+To run another version of the module, check it out and build with `@dev`: the
+image installs the checkout.
 
 With `docker/docker-compose.cache-only.yml`, every later compose command
 takes it too. The Memcached container keeps its entries when the OP

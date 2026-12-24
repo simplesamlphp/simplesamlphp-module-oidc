@@ -171,6 +171,36 @@ for run in key-attestation attestation; do
 done
 ```
 
+### Keep one set of keys for a run
+
+`docker/generate-dev-certs.sh` can replace the keys the OP and the suite
+configuration share, and creating the OP container anew takes it away from a run
+which is using it. To protect a run from both, start it with
+`conformance-tests/with-op.py`:
+
+```bash
+python3 ${OIDC_MODULE_FOLDER}/conformance-tests/with-op.py --haip -- \
+  conformance-suite/scripts/run-test-plan.py \
+  --expected-failures-file ${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-warnings.json \
+  --expected-skips-file "${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-skips.json|${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-unattested-skips.json" \
+  "oid4vci-1_0-issuer-haip-test-plan[credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=wallet_initiated]" \
+  {configs}/conformance-vci-issuer-haip.json
+```
+
+The script:
+
+1. builds the OP image and creates the OP container anew, with a fresh database;
+2. refuses to go on if the image holds other keys or certificates than the
+   checkout, or if the OP does not serve a valid CRL;
+3. writes the suite configurations of the HAIP plan into a temporary directory,
+   which replaces `{configs}` in the command;
+4. runs the command, while the generator and other runs of the script, from any
+   checkout, wait.
+
+Leave `--haip` out for the other plans, and add `--cache-only` for a cache-only
+run. `--no-build` uses the image which is there. `with-op.py --check` only checks
+the OP which is running, as CI does.
+
 ### Dynamic Client Registration notes
 
 In `dynamic_client` mode the

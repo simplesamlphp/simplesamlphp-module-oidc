@@ -262,6 +262,14 @@ jobs:
         if: always()
         run: php vendor/bin/psalm --show-info=true
 
+  development-pki:
+    name: Development PKI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test the scripts which issue the development keys and certificates
+        run: python3 -m unittest discover docker/tests
+
   conformance-suite:
     # Named, since the default name would list every matrix value, the compose file arguments included.
     name: Conformance suite, SSP ${{ matrix.ssp-composer-version }}, ${{ matrix.protocol-storage }}
@@ -325,7 +333,8 @@ jobs:
         # signing key pairs, are generated per run instead of being kept in Git.
         # So is the wallet provider which attests the HAIP plan's two wallets
         # and their keys, the SQL registering them and the key attestation trust
-        # anchors, which the OP image is built with.
+        # anchors, which the OP image is built with, and the mdoc root CA, its
+        # document signer and its CRL, which the OP serves.
         run: ./docker/generate-dev-certs.sh
       - name: Write the HAIP conformance configuration
         working-directory: ./main
@@ -340,6 +349,10 @@ jobs:
           SSP_IMAGE=ssp-base:${{ matrix.ssp-composer-version }} OIDC_VERSION=@dev docker compose ${{ matrix.compose-files }} --project-directory . up -d --build
           sleep 30
         # while ! curl -skfail https://op.local.stack-dev.cirrusidentity.com/.well-known/openid-configuration >/dev/null; do sleep 2; done
+      - name: Check the OP image
+        working-directory: ./main
+        # The image holds what the generator issued, and the OP serves the CRL its mdoc document signer names.
+        run: python3 ./conformance-tests/with-op.py --check ${{ matrix.protocol-storage == 'cache-only' && '--cache-only' || '' }}
       - name: Run Basic conformance tests
         run: |
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/basic-warnings.json --expected-skips-file ./main/conformance-tests/basic-skips.json "oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]" ./main/conformance-tests/conformance-basic-ci.json

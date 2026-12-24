@@ -11,6 +11,8 @@ services:
       - oidc-op
 #      - oidc-rp
   oidc-op:
+    # The host the CRL URL of the mdoc document signer names (docker/dev-pki.py). The containers of this network,
+    # the conformance suite's included, reach the OP itself under it, not the proxy.
     hostname: op.local.stack-dev.cirrusidentity.com
     # The conformance suite tells the OP to fetch client jwks_uri / request_uri
     # from its own host (https://localhost.emobix.co.uk:8443/...). That hostname
@@ -43,6 +45,9 @@ services:
       - ./docker/ssp/modules/oidcconformance:/var/simplesamlphp/modules/oidcconformance:ro
       - ./docker/ssp/config-override.php:/var/simplesamlphp/config/config-override.php:ro
       - ./docker/apache-override.cf:/etc/apache2/sites-enabled/ssp-override.cf:ro
+      - ./docker/apache-mdoc-crl.conf:/etc/apache2/sites-enabled/000-crl.conf:ro
+      # The CRLs, as a directory: a file mounted by itself would stay the old one when it is replaced.
+      - ./docker/mdoc-crl:/srv/mdoc-crl:ro
   # Catches the mail the OP sends (docker/ssp/config-override.php) and delivers none of it. The OpenID4VCI
   # conformance runs read the transaction code of a pre-authorized Credential Offer from it, through its API
   # on the published port (conformance-tests/vci-offer-driver.py); its web UI is on the same port.

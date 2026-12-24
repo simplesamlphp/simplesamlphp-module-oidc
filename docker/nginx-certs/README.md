@@ -13,8 +13,8 @@ module's signing key pairs in `../ssp`, before starting the stack:
 ```
 
 The script leaves existing files alone; pass `--force` to replace them, for
-example once the certificate expires. It needs `openssl` 1.1.1 or newer on
-`PATH`.
+example once the certificate expires. It needs `openssl` 1.1.1 or newer and
+Python 3 on `PATH`.
 
 The generated certificate is self-signed, so a browser will warn the first time
 you open the local OP. Nothing in the Docker stack or in the conformance test

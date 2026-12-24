@@ -1,8 +1,24 @@
 # The build context of docker/Dockerfile is the checkout. The development CAs' private keys of
 # docker/generate-dev-certs.sh stay out of the image; it takes only their certificates, from docker/ssp.
 docker/vci-pki
+# The CRLs are mounted, so that a new one needs no new image.
+docker/mdoc-crl
+# The TLS key of the proxy in front of the OP.
+docker/nginx-certs/default.key
+# Earlier versions of this repository held private keys, and its history still does.
+.git
+# Local working files and tool settings.
+build
+.agents
+.aws
+.claude
+.codex
+.idea
+.junie
 # The suite configurations of the HAIP plan, which hold the wallet provider's attesters' private keys
 # (conformance-tests/vci-haip-config.py writes them): the OP never needs them.
 conformance-tests/conformance-vci-issuer-haip.json
 conformance-tests/conformance-vci-issuer-haip-key-attestation.json
 conformance-tests/conformance-vci-issuer-haip-attestation.json
+conformance-tests/conformance-vci-issuer-mdoc.json
+conformance-tests/conformance-vci-issuer-haip-mdoc.json

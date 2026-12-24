@@ -11,4 +11,12 @@ vendor
 composer.lock
 docker/nginx-certs
 docker/ssp/*.key
+docker/ssp/mdoc
+docker/mdoc-crl
 docker/vci-pki
+# The suite configurations of the HAIP plan, which hold private keys of the wallet provider's attesters.
+conformance-tests/conformance-vci-issuer-haip.json
+conformance-tests/conformance-vci-issuer-haip-key-attestation.json
+conformance-tests/conformance-vci-issuer-haip-attestation.json
+conformance-tests/conformance-vci-issuer-mdoc.json
+conformance-tests/conformance-vci-issuer-haip-mdoc.json

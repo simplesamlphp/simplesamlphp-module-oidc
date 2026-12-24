@@ -1,0 +1,4 @@
+# docker/dev-pki.py writes the CRLs here. The directory itself is kept, since docker-compose.yml mounts it: Docker would
+# make a missing one as root, and the script could not write to it.
+*
+!.gitignore

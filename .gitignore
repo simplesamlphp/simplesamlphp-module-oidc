@@ -17,9 +17,13 @@
 /docker/ssp/oidc_module_vci_ec_p256_01.chain.pem
 /docker/ssp/oidc_module_vci_trust_anchors.pem
 /docker/ssp/oidc_module_vci_key_attestation_trust_anchors.pem
+/docker/ssp/mdoc/
 /docker/vci-pki/
 /docker/conformance-vci-haip.sql*
 # The HAIP plan's suite configurations, written by conformance-tests/vci-haip-config.py.
 /conformance-tests/conformance-vci-issuer-haip.json
 /conformance-tests/conformance-vci-issuer-haip-key-attestation.json
 /conformance-tests/conformance-vci-issuer-haip-attestation.json
+# Those of the mdoc runs, which hold generated keys and certificates too.
+/conformance-tests/conformance-vci-issuer-mdoc.json
+/conformance-tests/conformance-vci-issuer-haip-mdoc.json

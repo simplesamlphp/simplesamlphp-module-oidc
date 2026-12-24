@@ -5,7 +5,9 @@
 # None of the generated files are kept in Git, so a release tree never ships a
 # private key. Run this once before "docker compose up"; see
 # docs/4-oidc-docker.md. Existing files are left alone, and an existing private
-# key is never replaced, unless --force is given.
+# key is never replaced, unless --force is given. The two exceptions are of the
+# mdoc credentials: every run issues new CRLs, and replaces a document signer
+# which is about to expire (docker/dev-pki.py).
 
 set -euo pipefail
 
@@ -20,6 +22,17 @@ case "${1:-}" in
 esac
 
 docker_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo 'python3 is required but was not found on PATH.' >&2
+    exit 1
+fi
+
+# Everything below runs under one lock, so that two runs do not mix what they write, and a conformance run which
+# holds the lock (conformance-tests/with-op.py) keeps the keys it started with.
+if [ "${DEV_PKI_LOCKED:-}" != exclusive ]; then
+    exec python3 "$docker_dir/dev-pki.py" run-locked -- bash "$docker_dir/${BASH_SOURCE[0]##*/}" "$@"
+fi
 
 tls_key="$docker_dir/nginx-certs/default.key"
 tls_certificate="$docker_dir/nginx-certs/default.crt"
@@ -357,6 +370,13 @@ retire_haip_suite_configuration() {
     done
 }
 
+# What mdoc credentials are signed with, and the CRLs, which every run issues anew.
+mdoc_arguments=()
+if [ "$force" = true ]; then
+    mdoc_arguments=(--force)
+fi
+python3 "$docker_dir/dev-pki.py" mdoc ${mdoc_arguments[@]+"${mdoc_arguments[@]}"}
+
 generated=false
 vci_key_replaced=false
 wallet_provider_issued=false
@@ -398,5 +418,5 @@ if needs_generating "$haip_clients_sql" || [ "$wallet_provider_issued" = true ];
 fi
 
 if [ "$generated" = false ]; then
-    echo 'Development certificates are already in place; pass --force to replace them.'
+    echo 'The other development certificates are already in place; pass --force to replace them.'
 fi
