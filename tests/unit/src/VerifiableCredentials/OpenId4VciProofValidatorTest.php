@@ -7,6 +7,7 @@ namespace SimpleSAML\Test\Module\oidc\unit\VerifiableCredentials;
 use Exception;
 use Jose\Component\Core\JWK;
 use Jose\Component\KeyManagement\JWKFactory;
+use JsonException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -3156,12 +3157,83 @@ class OpenId4VciProofValidatorTest extends TestCase
 
 
     /**
-     * A key sent inline goes into the did:jwk this module writes for the credential's subject, written down as JSON.
-     * The members of a public key are checked by name, not by value, so a member JSON reads in but no encoder writes
-     * out - a number too large for a float, which decodes as INF - reaches that step, and is refused there as the
-     * proof's fault.
+     * A key sent inline goes into the did:jwk this module writes for the credential's subject, and the library writes
+     * one only for a key it would resolve. The proof itself is held to less: its key's use can be any string there, and
+     * its kid an empty one. Such a key is the proof's fault, and the log has the reason.
+     *
+     * @param array<string,string> $members
+     */
+    #[DataProvider('membersNoDidJwkIsWrittenForProvider')]
+    public function testRefusesAnInlineKeyNoDidJwkCanBeWrittenFor(array $members, string $reason): void
+    {
+        $key = JWKFactory::createECKey('P-256');
+        $warnings = [];
+        $this->loggerServiceMock->method('warning')->willReturnCallback(
+            static function (string|Stringable $message, array $context = []) use (&$warnings): void {
+                $warnings[] = [(string)$message, $context];
+            },
+        );
+        $this->resolvesDidJwkForReal();
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWithRealProofs([
+                $this->realProof(
+                    [ClaimsEnum::Jwk->value => $key->toPublic()->all() + $members],
+                    without: [ClaimsEnum::Kid->value],
+                    key: $key,
+                ),
+            ]),
+            expectedMessageFragment: 'Key proof could not be validated.',
+        );
+
+        $this->assertCount(1, $warnings);
+        $this->assertStringContainsString($reason, (string)$warnings[0][1]['error']);
+    }
+
+
+    /**
+     * @return array<string,array{0: array<string,string>, 1: string}>
+     */
+    public static function membersNoDidJwkIsWrittenForProvider(): array
+    {
+        return [
+            'a use other than sig and enc' => [['use' => 'tls'], 'use'],
+            'an empty kid' => [['kid' => ''], 'kid'],
+        ];
+    }
+
+
+    /**
+     * Should the key not be writable as JSON at all, which the types the library holds its members to leave no example
+     * of, that is the proof's fault too.
      */
     public function testRefusesAnInlineKeyWhichCanNotBeWrittenDownAsADidJwk(): void
+    {
+        $key = JWKFactory::createECKey('P-256');
+        $this->didJwkResolverMock = $this->createMock(DidJwkResolver::class);
+        $this->didJwkResolverMock->expects($this->once())->method('generateDidJwkFromJwk')
+            ->willThrowException(new JsonException('Inf and NaN cannot be JSON encoded'));
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWithRealProofs([
+                $this->realProof(
+                    [ClaimsEnum::Jwk->value => $key->toPublic()->all()],
+                    without: [ClaimsEnum::Kid->value],
+                    key: $key,
+                ),
+            ]),
+            expectedMessageFragment: 'The jwk header of the key proof could not be read as a key.',
+        );
+    }
+
+
+    /**
+     * A member of the key which no encoder writes out as JSON - a number too large for a float, which decodes as INF -
+     * is refused by the library as the proof is parsed, since each member it accepts has a type.
+     */
+    public function testRefusesAnInlineKeyWithAMemberOfTheWrongType(): void
     {
         // By hand, since no encoder writes 1e400 either: a public key's members, and a kid which is that number.
         $header = sprintf(
@@ -3176,12 +3248,10 @@ class OpenId4VciProofValidatorTest extends TestCase
         $proofJwt = $base64Url->encode($header) . '.' . $base64Url->encode($payload) . '.' .
         $base64Url->encode('not a signature');
 
-        $this->resolvesDidJwkForReal();
-
         $this->assertRefusedWith(
             'invalid_proof',
             $this->requestWithRealProofs([$proofJwt]),
-            expectedMessageFragment: 'The jwk header of the key proof could not be read as a key.',
+            expectedMessageFragment: 'Key proof could not be parsed.',
         );
     }
 

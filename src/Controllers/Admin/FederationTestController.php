@@ -36,22 +36,37 @@ class FederationTestController
         $this->authorization->requireAdmin(true);
 
         $this->arrayLogger->setWeight(ArrayLogger::WEIGHT_WARNING);
-        // Let's create a new Federation instance so we can inject our debug logger and go without cache.
-        // The traversal limits, HTTP client options and outbound destination policy are taken from the
-        // deployment's own configuration, so that what this page reports matches what the protocol endpoints
-        // would actually do. Leaving the policy out would let this page reach destinations the endpoints
-        // refuse, which is the opposite of what a diagnostic is for.
-        $this->federationWithArrayLogger = new Federation(
+        $this->federationWithArrayLogger = $this->buildFederationWithArrayLogger();
+    }
+
+
+    /**
+     * A Federation instance of these pages' own, so we can inject our debug logger and go without cache. The
+     * traversal limits, clock skew, Trust Mark status policy, HTTP client options and outbound destination policy
+     * are taken from the deployment's own configuration, so that what a page reports matches what the protocol
+     * endpoints would actually do. Leaving the destination policy out would let a page reach destinations the
+     * endpoints refuse, which is the opposite of what a diagnostic is for. That policy reports to the page as well.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     * @throws \SimpleSAML\OpenID\Exceptions\DestinationPolicyException
+     * @throws \Exception
+     */
+    protected function buildFederationWithArrayLogger(): Federation
+    {
+        return new Federation(
             supportedAlgorithms: $this->federation->supportedAlgorithms(),
+            timestampValidationLeeway: $this->moduleConfig->getTimestampValidationLeeway(),
             maxTrustChainDepth: $this->moduleConfig->getFederationMaxTrustChainDepth(),
             cache: null,
             logger: $this->arrayLogger,
+            defaultTrustMarkStatusEndpointUsagePolicyEnum:
+            $this->moduleConfig->getFederationTrustMarkStatusEndpointUsagePolicy(),
             httpClientConfig: $this->moduleConfig->getFederationHttpClientOptions(),
             maxAuthorityHints: $this->moduleConfig->getFederationMaxAuthorityHints(),
             maxTrustChainFetches: $this->moduleConfig->getFederationMaxTrustChainFetches(),
             trustChainResolveTimeout: $this->moduleConfig->getFederationTrustChainResolveTimeout(),
             maxFetchSizeBytes: $this->moduleConfig->getFederationMaxFetchSizeBytes(),
-            destinationPolicy: $this->destinationPolicyFactory->build(),
+            destinationPolicy: $this->destinationPolicyFactory->build($this->arrayLogger),
         );
     }
 
@@ -148,7 +163,7 @@ class FederationTestController
 
             try {
                 // We should not try to validate Trust Marks until we have resolved a trust chain between leaf and TA.
-                $trustChain = $this->federation->trustChainResolver()->for(
+                $trustChain = $this->federationWithArrayLogger->trustChainResolver()->for(
                     $leafEntityId,
                     [$trustAnchorId],
                 )->getShortest();

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Controllers\Admin;
 
+use DateInterval;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Promise\Create;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -12,6 +13,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use ReflectionProperty;
 use RuntimeException;
 use SimpleSAML\Module\oidc\Admin\Authorization;
 use SimpleSAML\Module\oidc\Codebooks\RoutesEnum;
@@ -23,11 +25,14 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Utils\Debug\ArrayLogger;
 use SimpleSAML\OpenID\Codebooks\EntityTypesEnum;
+use SimpleSAML\OpenID\Codebooks\TrustMarkStatusEndpointUsagePolicyEnum;
 use SimpleSAML\OpenID\Exceptions\TrustChainException;
+use SimpleSAML\OpenID\Exceptions\TrustMarkException;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Federation\TrustChain;
 use SimpleSAML\OpenID\Federation\TrustChainBag;
 use SimpleSAML\OpenID\Federation\TrustChainResolver;
+use SimpleSAML\OpenID\Federation\TrustMarkValidator;
 use SimpleSAML\OpenID\Network\DestinationGuardMiddleware;
 use SimpleSAML\OpenID\Network\DestinationPolicy;
 use SimpleSAML\OpenID\SupportedAlgorithms;
@@ -81,7 +86,7 @@ class FederationTestControllerTest extends TestCase
     /** Thrown by the module configuration when it is asked for the Trust Anchors. */
     protected ?Throwable $trustAnchorIdsError = null;
 
-    /** Thrown by the injected federation's resolver, which only the Trust Mark page uses. */
+    /** Thrown by the mocked federation's resolver, see sutWithMockedFederation(). */
     protected ?Throwable $trustChainError = null;
 
 
@@ -106,6 +111,9 @@ class FederationTestControllerTest extends TestCase
                 return $this->trustAnchorIds;
             },
         );
+        $this->moduleConfigMock->method('getFederationTrustMarkStatusEndpointUsagePolicy')
+            ->willReturn(TrustMarkStatusEndpointUsagePolicyEnum::Required);
+        $this->moduleConfigMock->method('getTimestampValidationLeeway')->willReturn(new DateInterval('PT7S'));
         $this->moduleConfigMock->method('getFederationMaxTrustChainDepth')->willReturn(9);
         $this->moduleConfigMock->method('getFederationMaxAuthorityHints')->willReturn(6);
         $this->moduleConfigMock->method('getFederationMaxTrustChainFetches')->willReturn(100);
@@ -176,6 +184,28 @@ class FederationTestControllerTest extends TestCase
 
 
     /**
+     * A controller whose own Federation is the mock, for what comes after a trust chain which was resolved.
+     */
+    protected function sutWithMockedFederation(): FederationTestController
+    {
+        return new class (
+            $this->moduleConfigMock,
+            $this->templateFactoryMock,
+            $this->authorizationMock,
+            $this->federationMock,
+            $this->helpers,
+            $this->arrayLogger,
+            $this->destinationPolicyFactoryMock,
+        ) extends FederationTestController {
+            protected function buildFederationWithArrayLogger(): Federation
+            {
+                return $this->federation;
+            }
+        };
+    }
+
+
+    /**
      * @param array<string,mixed> $body
      */
     protected function request(array $body = []): Request
@@ -219,6 +249,52 @@ class FederationTestControllerTest extends TestCase
         $this->destinationPolicyFactoryMock->expects($this->once())->method('build');
 
         $this->sut();
+    }
+
+
+    /**
+     * A Trust Mark is valid here when it is valid for the registration of a client, so its status is checked as the
+     * deployment has it, and with the clock skew the deployment allows.
+     */
+    public function testValidatesTrustMarksUnderTheDeploymentsOwnStatusPolicyAndClockSkew(): void
+    {
+        $federation = (new ReflectionProperty(FederationTestController::class, 'federationWithArrayLogger'))
+            ->getValue($this->sut());
+
+        $this->assertInstanceOf(Federation::class, $federation);
+        $this->assertSame(
+            TrustMarkStatusEndpointUsagePolicyEnum::Required,
+            $federation->defaultTrustMarkStatusEndpointUsagePolicyEnum(),
+        );
+        $this->assertSame(7, $federation->timestampValidationLeewayDecorator()->getInSeconds());
+    }
+
+
+    /**
+     * The Trust Mark page resolves the chain with the Federation which reports to the page, so an administrator sees
+     * why it fails, here for a destination the policy refuses. An address needs no lookup, so nothing leaves the test.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
+     */
+    public function testTrustMarkValidationShowsWhyADestinationIsRefused(): void
+    {
+        $this->destinationPolicyFactoryMock = $this->createMock(DestinationPolicyFactory::class);
+        $this->destinationPolicyFactoryMock->expects($this->once())->method('build')
+            ->with($this->identicalTo($this->arrayLogger))
+            ->willReturn(new DestinationPolicy(logger: $this->arrayLogger));
+        $this->federationMock->expects($this->never())->method('trustChainResolver');
+
+        $this->sut()->trustMarkValidation($this->request([
+            'trustMarkType' => self::TRUST_MARK_TYPE,
+            'leafEntityId' => 'https://127.0.0.1',
+            'trustAnchorId' => self::TRUST_ANCHOR_ID,
+        ]));
+
+        $this->assertStringContainsString(
+            '127.0.0.1 is not a public address',
+            implode("\n", (array)($this->templateData['logMessages'] ?? [])),
+        );
     }
 
 
@@ -405,7 +481,7 @@ class FederationTestControllerTest extends TestCase
     {
         $this->trustChainError = new TrustChainException('No chain.');
 
-        $this->sut()->trustMarkValidation($this->request([
+        $this->sutWithMockedFederation()->trustMarkValidation($this->request([
             'trustMarkType' => self::TRUST_MARK_TYPE,
             'leafEntityId' => self::LEAF_ENTITY_ID,
             'trustAnchorId' => self::TRUST_ANCHOR_ID,
@@ -432,15 +508,23 @@ class FederationTestControllerTest extends TestCase
         $this->trustChainResolverMock->expects($this->once())
             ->method('for')
             ->with(self::LEAF_ENTITY_ID, [self::TRUST_ANCHOR_ID]);
+        $trustMarkValidatorMock = $this->createMock(TrustMarkValidator::class);
+        $trustMarkValidatorMock->expects($this->once())->method('doForTrustMarkType')
+            ->with(self::TRUST_MARK_TYPE)
+            ->willThrowException(new TrustMarkException('The Trust Mark is revoked.'));
+        $this->federationMock->method('trustMarkValidator')->willReturn($trustMarkValidatorMock);
 
-        $this->sut()->trustMarkValidation($this->request([
+        $this->sutWithMockedFederation()->trustMarkValidation($this->request([
             'trustMarkType' => self::TRUST_MARK_TYPE,
             'leafEntityId' => self::LEAF_ENTITY_ID,
             'trustAnchorId' => self::TRUST_ANCHOR_ID,
         ]));
 
         $this->assertSame(self::TRUST_MARK_TYPE, $this->templateData['trustMarkType'] ?? null);
-        $this->assertNotEmpty($this->templateData['logMessages'] ?? []);
+        $this->assertStringContainsString(
+            'Trust Mark validation error: The Trust Mark is revoked.',
+            implode("\n", (array)($this->templateData['logMessages'] ?? [])),
+        );
     }
 
 

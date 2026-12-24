@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Factories;
 
+use Psr\Log\LoggerInterface;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\OpenID\Network\DestinationPolicy;
@@ -27,20 +28,21 @@ class DestinationPolicyFactory
 
 
     /**
+     * @param ?\Psr\Log\LoggerInterface $logger Where the policy reports, if not to the OP's log.
      * @throws \SimpleSAML\Error\ConfigurationError
      * @throws \SimpleSAML\OpenID\Exceptions\DestinationPolicyException On unusable configuration, which the
      *         library refuses when the policy is built rather than letting a range that can never match pass
      *         for a working exemption.
      * @throws \Exception
      */
-    public function build(): DestinationPolicy
+    public function build(?LoggerInterface $logger = null): DestinationPolicy
     {
         return new DestinationPolicy(
             allowedSchemes: $this->moduleConfig->getOutboundAllowedSchemes(),
             allowedHosts: $this->moduleConfig->getOutboundAllowedHosts(),
             allowedCidrs: $this->moduleConfig->getOutboundAllowedCidrs(),
             addressPinningMode: $this->moduleConfig->getOutboundAddressPinningMode(),
-            logger: $this->loggerService,
+            logger: $logger ?? $this->loggerService,
         );
     }
 }

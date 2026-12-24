@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 use SimpleSAML\Module\oidc\Factories\DestinationPolicyFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Services\LoggerService;
@@ -66,6 +67,22 @@ class DestinationPolicyFactoryTest extends TestCase
     public function testBuildsAPolicy(): void
     {
         $this->assertInstanceOf(DestinationPolicy::class, $this->sut()->build());
+    }
+
+
+    /**
+     * To the OP's log, or to the logger a caller gives in its place, as the federation test page does. A host which is
+     * explicitly allowed is one thing the policy reports on its own.
+     */
+    public function testReportsToTheOpsLogOrToTheLoggerGivenInItsPlace(): void
+    {
+        $this->configure(allowedHosts: ['rp.internal.example']);
+        $loggerMock = $this->createMock(LoggerInterface::class);
+        $loggerMock->expects($this->once())->method('debug');
+        $this->loggerServiceMock->expects($this->once())->method('debug');
+
+        $this->sut()->build($loggerMock)->isUriAllowed('https://rp.internal.example/jwks');
+        $this->sut()->build()->isUriAllowed('https://rp.internal.example/jwks');
     }
 
 
