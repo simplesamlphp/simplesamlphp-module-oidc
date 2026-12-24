@@ -33,6 +33,7 @@ use SimpleSAML\OpenID\Exceptions\JwsException;
 use SimpleSAML\OpenID\Jar\RequestObject as JarRequestObject;
 use SimpleSAML\OpenID\RequestObject\RequestObjectBag;
 use Stringable;
+use TypeError;
 
 #[CoversClass(RequestObjectRule::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -344,6 +345,38 @@ class RequestObjectRuleTest extends TestCase
             [],
             $this->responseModeStub,
         );
+    }
+
+
+    /**
+     * What the client's jwks_uri or signed_jwks_uri serves is up to the client, and neither the library nor web-token
+     * promises one exception for it. The client is told that its keys can not be used, and only the log gets the
+     * reason.
+     */
+    public function testRefusesARequestObjectOfAClientWhoseJwksCanNotBeUsed(): void
+    {
+        $this->prepareOidcRequest();
+        $this->requestObjectMock->method('isProtected')->willReturn(true);
+        $this->requestObjectMock->expects($this->never())->method('verifyWithKeySet');
+        $failure = new TypeError('Not a key set.');
+        $this->jwksResolverMock->expects($this->once())->method('forClient')
+            ->with($this->clientStub)->willThrowException($failure);
+
+        try {
+            $this->sut()->checkRule(
+                $this->requestStub,
+                $this->resultBagStub,
+                $this->loggerServiceMock,
+                [],
+                $this->responseModeStub,
+            );
+            $this->fail('The request object must have been refused.');
+        } catch (OidcServerException $exception) {
+            $this->assertSame('access_denied', $exception->getErrorType());
+            $this->assertStringContainsString('client JWKS not usable', (string)$exception->getHint());
+            $this->assertStringNotContainsString($failure->getMessage(), (string)$exception->getHint());
+            $this->assertSame($failure, $exception->getPrevious());
+        }
     }
 
 

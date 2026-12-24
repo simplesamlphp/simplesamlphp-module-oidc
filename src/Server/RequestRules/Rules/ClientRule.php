@@ -24,14 +24,17 @@ use SimpleSAML\Module\oidc\Utils\FederationCache;
 use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
+use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\EntityTypesEnum;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
 use SimpleSAML\OpenID\Decorators\DateIntervalDecorator;
-use SimpleSAML\OpenID\Exceptions\JwsException;
+use SimpleSAML\OpenID\Exceptions\OpenIdException;
 use SimpleSAML\OpenID\Exceptions\TrustChainResolutionBudgetException;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Federation\RequestObject as FederationRequestObject;
+use SimpleSAML\OpenID\Federation\TrustChain;
+use SimpleSAML\OpenID\Federation\TrustChainBag;
 use Throwable;
 
 /**
@@ -253,10 +256,10 @@ class ClientRule extends AbstractRule
         // signature.
         try {
             $this->loggerService->debug('ClientRule: Resolving trust chain.');
-            $trustChain = $this->federation->trustChainResolver()->for(
+            $trustChain = $this->selectTrustChain($this->federation->trustChainResolver()->for(
                 $clientEntityId,
                 $this->moduleConfig->getFederationTrustAnchorIds(),
-            )->getShortest();
+            ));
         } catch (ConfigurationError $exception) {
             $this->loggerService->error('ClientRule: Invalid OIDC configuration: ' . $exception->getMessage());
             return null;
@@ -291,7 +294,15 @@ class ClientRule extends AbstractRule
                 );
                 return null;
             }
-            $trustAnchorEntityConfiguration->verifyWithKeySet($localTrustAnchorJwks);
+            try {
+                $trustAnchorEntityConfiguration->verifyWithKeySet($localTrustAnchorJwks);
+            } catch (Throwable $exception) {
+                $this->loggerService->error(
+                    'ClientRule: Trust Anchor not signed with its locally saved JWKS: ' . $exception->getMessage(),
+                    ['trust_anchor_id' => $trustAnchorEntityConfiguration->getIssuer()],
+                );
+                return null;
+            }
             $this->loggerService->debug('ClientRule: TA with locally saved JWKS validated successfully.');
         }
 
@@ -347,16 +358,25 @@ class ClientRule extends AbstractRule
             $clientFederationEntity->getJwks()->getValue(),
         );
 
-        $clientJwks = $this->jwksResolver->forClient($registrationClient);
+        // What the client's URIs serve is up to the client. The library and web-token have exceptions of their own
+        // for it.
+        try {
+            $clientJwks = $this->jwksResolver->forClient($registrationClient);
+        } catch (Throwable $exception) {
+            $this->loggerService->error('ClientRule: Client JWKS not usable: ' . $exception->getMessage());
+            return null;
+        }
+
         if (!is_array($clientJwks)) {
             $this->loggerService->debug('ClientRule: Client JWKS not available.');
             return null;
         }
 
-        // Verify signature on Request Object using client JWKS.
+        // Verify signature on Request Object using client JWKS. The keys the client's metadata has inline are read
+        // here for the first time, and web-token's own exceptions for ones it can not use are not wrapped.
         try {
             $requestObject->verifyWithKeySet($clientJwks);
-        } catch (JwsException $e) {
+        } catch (Throwable $e) {
             $this->loggerService->error(
                 'ClientRule: Request object signature verification failed: ' . $e->getMessage(),
             );
@@ -415,6 +435,32 @@ class ClientRule extends AbstractRule
         $currentResultBag->add(new Result(RequestObjectRule::class, $requestObject->getPayload()));
 
         return $registrationClient;
+    }
+
+
+    /**
+     * The shortest Trust Chain under which the client can be a Relying Party. The constraints of a chain can leave that
+     * entity type out, and its metadata policies can refuse the client, or leave it no redirect URI, while those of a
+     * longer one do not. If no chain will do, the shortest one, with which the request is then refused.
+     *
+     * @throws \SimpleSAML\OpenID\Exceptions\TrustChainException
+     */
+    protected function selectTrustChain(TrustChainBag $trustChainBag): TrustChain
+    {
+        foreach ($trustChainBag->getAll() as $trustChain) {
+            try {
+                $metadata = $trustChain->getResolvedMetadata(EntityTypesEnum::OpenIdRelyingParty);
+                /** @var mixed $redirectUris */
+                $redirectUris = $metadata[ClaimsEnum::RedirectUris->value] ?? null;
+                if (is_array($redirectUris) && $redirectUris !== []) {
+                    return $trustChain;
+                }
+            } catch (OpenIdException) {
+                continue;
+            }
+        }
+
+        return $trustChainBag->getShortest();
     }
 
 

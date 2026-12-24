@@ -34,6 +34,7 @@ use SimpleSAML\Module\oidc\Entities\Interfaces\AccessTokenEntityInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\RefreshTokenEntityInterface;
 use SimpleSAML\Module\oidc\Entities\ScopeEntity;
 use SimpleSAML\Module\oidc\Entities\UserEntity;
+use SimpleSAML\Module\oidc\Exceptions\TokenNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Repositories\Interfaces\AccessTokenRepositoryInterface;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
@@ -827,6 +828,56 @@ class RefreshTokenGrantTest extends TestCase
         $this->assertSame('invalid_grant', $exception->getErrorType());
         $this->assertSame('Refresh token has been revoked', $exception->getHint());
         $this->assertSame([], $this->emittedEventNames);
+    }
+
+
+    /**
+     * The repository answers for a token it has no record of with an exception of its own, for example one deleted
+     * together with its client. That is a verdict on the token, not a failure of the OP.
+     *
+     * @throws \Defuse\Crypto\Exception\EnvironmentIsBrokenException
+     * @throws \ReflectionException
+     */
+    public function testRejectsARefreshTokenWithNoRecord(): void
+    {
+        $notFound = new TokenNotFoundException('RefreshToken not found: ' . self::REFRESH_TOKEN_ID);
+        $this->refreshTokenRepositoryMock->method('isRefreshTokenRevoked')->willThrowException($notFound);
+
+        $this->loggerServiceMock->expects($this->once())
+            ->method('warning')
+            ->with(
+                'Refresh token request rejected: refresh token has no record.',
+                ['client_id' => self::CLIENT_ID, 'refresh_token_id' => self::REFRESH_TOKEN_ID],
+            );
+
+        $exception = $this->rejectionOf(
+            $this->sut(),
+            ['refresh_token' => self::encryptedPayload(self::refreshTokenPayload())],
+        );
+
+        $this->assertSame('invalid_grant', $exception->getErrorType());
+        $this->assertSame(400, $exception->getHttpStatusCode());
+        $this->assertSame($notFound, $exception->getPrevious());
+    }
+
+
+    /**
+     * A read which failed says nothing about the token, so it stays the OP's own failure.
+     *
+     * @throws \Defuse\Crypto\Exception\EnvironmentIsBrokenException
+     * @throws \ReflectionException
+     */
+    public function testDoesNotTakeAFailedReadForARefreshTokenWithNoRecord(): void
+    {
+        $failure = new RuntimeException('The database did not answer.');
+        $this->refreshTokenRepositoryMock->method('isRefreshTokenRevoked')->willThrowException($failure);
+
+        $this->expectExceptionObject($failure);
+
+        $this->callValidateOldRefreshToken(
+            $this->sut(),
+            ['refresh_token' => self::encryptedPayload(self::refreshTokenPayload())],
+        );
     }
 
 

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Controllers\Admin;
 
-use Exception;
 use InvalidArgumentException;
 use SimpleSAML\Locale\Translate;
 use SimpleSAML\Module\oidc\Admin\Authorization;
@@ -241,7 +240,7 @@ class ConfigController
                         $this->moduleConfig->getIssuer(),
                         $trustMarkIssuerConfigurationStatement,
                     );
-                } catch (Exception $e) {
+                } catch (Throwable $e) {
                     // Added as two messages rather than one concatenated string. The template
                     // translates each message whole, so a sentence with identifiers and an exception
                     // spliced into it can never match its catalog entry -- it would be marked for

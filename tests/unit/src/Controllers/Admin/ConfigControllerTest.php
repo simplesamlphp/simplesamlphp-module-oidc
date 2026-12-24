@@ -35,6 +35,7 @@ use SimpleSAML\OpenID\Federation\TrustMark;
 use SimpleSAML\OpenID\Federation\TrustMarkFetcher;
 use SimpleSAML\XHTML\Template;
 use Symfony\Component\HttpFoundation\RedirectResponse;
+use TypeError;
 
 /**
  * Every configuration screen is built the same way: the screen's template, the module config together with
@@ -495,6 +496,29 @@ class ConfigControllerTest extends TestCase
         );
         $this->assertFederationScreenRendered();
         $this->assertSame([self::FEDERATION_UNAVAILABLE_MESSAGE], $this->messages);
+    }
+
+
+    /**
+     * What an issuer answers is up to the issuer, and web-token fails on some of it with an error rather than an
+     * exception. That too costs only the trust mark, not the screen.
+     */
+    public function testReportsADynamicTrustMarkWhichFailsWithAnError(): void
+    {
+        $this->moduleConfigMock->method('getFederationDynamicTrustMarks')
+            ->willReturn(['trust-mark-type' => self::TRUST_MARK_ISSUER]);
+        $this->entityStatementFetcherMock->method('fromCacheOrWellKnownEndpoint')
+            ->willThrowException(new TypeError('Not a header.'));
+        $this->expectFederationOverviewOf([]);
+
+        $this->assertSame($this->template, $this->sut()->federationSettings());
+        $this->assertSame(
+            [
+                'Error fetching dynamic trust mark:',
+                'trust_mark_type => trust-mark-type, issuer_id => ' . self::TRUST_MARK_ISSUER . '. Not a header.',
+            ],
+            $this->messages,
+        );
     }
 
 

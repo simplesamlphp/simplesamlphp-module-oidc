@@ -372,7 +372,21 @@ class RequestObjectRule extends AbstractRule
         ResponseModeInterface $responseMode,
         bool $isVciHaipIssuanceRequest = false,
     ): void {
-        ($jwks = $this->jwksResolver->forClient($client)) || throw OidcServerException::accessDenied(
+        // What the client's URIs serve is up to the client. The library and web-token have exceptions of their own
+        // for it, which only the log gets.
+        try {
+            $jwks = $this->jwksResolver->forClient($client);
+        } catch (Throwable $exception) {
+            throw OidcServerException::accessDenied(
+                'can not validate request object, client JWKS not usable',
+                $redirectUri,
+                $exception,
+                $stateValue,
+                $responseMode,
+            );
+        }
+
+        $jwks || throw OidcServerException::accessDenied(
             'can not validate request object, client JWKS not available',
             $redirectUri,
             null,

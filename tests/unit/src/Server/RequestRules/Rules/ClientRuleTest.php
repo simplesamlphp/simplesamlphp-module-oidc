@@ -6,6 +6,7 @@ namespace SimpleSAML\Test\Module\oidc\unit\Server\RequestRules\Rules;
 
 use DateInterval;
 use DateTimeImmutable;
+use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -36,6 +37,7 @@ use SimpleSAML\Module\oidc\Utils\JwksResolver;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\OpenID\Core\RequestObject as ConnectRequestObject;
 use SimpleSAML\OpenID\Exceptions\JwsException;
+use SimpleSAML\OpenID\Exceptions\MetadataPolicyException;
 use SimpleSAML\OpenID\Exceptions\TrustChainResolutionBudgetException;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Federation\EntityStatement;
@@ -54,6 +56,7 @@ use Symfony\Component\Cache\Adapter\ChainAdapter;
 use Symfony\Component\Cache\Adapter\NullAdapter;
 use Symfony\Component\Cache\Psr16Cache;
 use Throwable;
+use TypeError;
 
 /**
  * Resolution of the client an authorization request is speaking for.
@@ -89,7 +92,10 @@ class ClientRuleTest extends TestCase
 
     private const int TRUST_CHAIN_EXPIRATION = 1893456000;
 
-    private const array CLIENT_METADATA = ['client_name' => 'Example RP'];
+    private const array CLIENT_METADATA = [
+        'client_name' => 'Example RP',
+        'redirect_uris' => ['https://rp.example.org/callback'],
+    ];
 
     private const array CLIENT_JWKS = ['keys' => [['kty' => 'RSA', 'kid' => 'client-key']]];
 
@@ -227,6 +233,13 @@ class ClientRuleTest extends TestCase
     private bool $trustMarksValidated = false;
 
     private ?array $trustAnchorVerifiedWithJwks = null;
+
+    private ?Throwable $trustAnchorVerificationFailure = null;
+
+    private ?Throwable $clientJwksFailure = null;
+
+    /** @var \SimpleSAML\OpenID\Federation\TrustChain[] The other chains the resolver found, shortest first. */
+    private array $trustChains = [];
 
     private array $logs = [];
 
@@ -412,6 +425,8 @@ class ClientRuleTest extends TestCase
             return $this->trustChainBagMock;
         });
         $this->trustChainBagMock->method('getShortest')->willReturn($this->trustChainMock);
+        $this->trustChainBagMock->method('getAll')
+            ->willReturnCallback(fn(): array => [$this->trustChainMock, ...$this->trustChains]);
 
         $this->trustChainMock->method('getResolvedTrustAnchor')->willReturn($this->trustAnchorStatementMock);
         $this->trustChainMock->method('getResolvedLeaf')->willReturn($this->leafStatementMock);
@@ -427,6 +442,10 @@ class ClientRuleTest extends TestCase
         $this->trustAnchorStatementMock->method('getIssuer')->willReturn(self::TRUST_ANCHOR_ID);
         $this->trustAnchorStatementMock->method('verifyWithKeySet')
             ->willReturnCallback(function (?array $jwks = null): void {
+                if ($this->trustAnchorVerificationFailure !== null) {
+                    throw $this->trustAnchorVerificationFailure;
+                }
+
                 $this->trustAnchorVerifiedWithJwks = $jwks;
             });
 
@@ -435,7 +454,9 @@ class ClientRuleTest extends TestCase
         $this->leafStatementMock->method('getIssuer')->willReturnCallback(fn(): string => $this->leafIssuer);
         $this->leafStatementMock->method('getJwks')->willReturn($jwksClaimMock);
 
-        $this->jwksResolverMock->method('forClient')->willReturnCallback(fn(): ?array => $this->clientJwks);
+        $this->jwksResolverMock->method('forClient')->willReturnCallback(
+            fn(): ?array => $this->clientJwksFailure === null ? $this->clientJwks : throw $this->clientJwksFailure,
+        );
 
         $this->participationValidatorMock->method('byTrustMarksFor')->willReturnCallback(function (): void {
             $this->trustMarksValidated = true;
@@ -783,6 +804,89 @@ class ClientRuleTest extends TestCase
     }
 
 
+    public function testRefusesATrustAnchorNotSignedWithItsLocallyConfiguredJwks(): void
+    {
+        $this->arrangeFederation();
+        $this->localTrustAnchorJwksJson = json_encode(self::FEDERATION_JWKS, JSON_THROW_ON_ERROR);
+        $this->trustAnchorVerificationFailure = new JwsException('Could not verify JWS signature.');
+
+        $this->assertClientIsRefused();
+
+        $this->logContaining('error', 'Trust Anchor not signed with its locally saved JWKS');
+    }
+
+
+    /**
+     * What one chain refuses the client: its constraints leave relying parties out, or the client does not satisfy its
+     * metadata policies, or they leave it no redirect URI.
+     *
+     * @return array<string,array{0: ?array, 1: ?\Throwable}>
+     */
+    public static function refusalByTheShortestTrustChainProvider(): array
+    {
+        return [
+            'constraints which leave relying parties out' => [null, null],
+            'metadata policies the client does not satisfy' => [null, new MetadataPolicyException('Not one of.')],
+            'metadata policies which remove the redirect URIs' => [['client_name' => 'From the shortest chain'], null],
+            'metadata policies which allow none of the redirect URIs' => [['redirect_uris' => []], null],
+        ];
+    }
+
+
+    #[DataProvider('refusalByTheShortestTrustChainProvider')]
+    public function testPassesOverATrustChainWhichRefusesTheClient(?array $metadata, ?Throwable $refusal): void
+    {
+        $this->arrangeFederation();
+        $this->resolvedClientMetadata = $metadata;
+        $this->metadataResolutionFailure = $refusal;
+        $longerChainMetadata = ['client_name' => 'From the longer chain'] + self::CLIENT_METADATA;
+        $this->trustChains = [
+            $this->otherTrustChain($longerChainMetadata),
+            $this->otherTrustChain(['client_name' => 'From the longest chain'] + self::CLIENT_METADATA),
+        ];
+
+        $this->assertSame($this->registrationClientMock, $this->check()?->getValue());
+        $this->assertSame($longerChainMetadata, $this->registrationArguments[0]);
+    }
+
+
+    public function testRegistersFromTheShortestTrustChainWhichAllowsTheClient(): void
+    {
+        $this->arrangeFederation();
+        $this->trustChains = [
+            $this->otherTrustChain(['client_name' => 'From the longer chain'] + self::CLIENT_METADATA),
+        ];
+
+        $this->check();
+
+        $this->assertSame(self::CLIENT_METADATA, $this->registrationArguments[0]);
+    }
+
+
+    public function testRefusesAClientNoTrustChainAllows(): void
+    {
+        $this->arrangeFederation();
+        $this->resolvedClientMetadata = null;
+        $this->trustChains = [$this->otherTrustChain(null)];
+
+        $this->assertClientIsRefused();
+
+        $this->logContaining('error', 'No relying party metadata available');
+    }
+
+
+    private function otherTrustChain(?array $relyingPartyMetadata): TrustChain
+    {
+        $trustChain = $this->createMock(TrustChain::class);
+        $trustChain->method('getResolvedTrustAnchor')->willReturn($this->trustAnchorStatementMock);
+        $trustChain->method('getResolvedLeaf')->willReturn($this->leafStatementMock);
+        $trustChain->method('getResolvedExpirationTime')->willReturn(self::TRUST_CHAIN_EXPIRATION);
+        $trustChain->method('getResolvedMetadata')->willReturn($relyingPartyMetadata);
+
+        return $trustChain;
+    }
+
+
     public function testRefusesWhenRelyingPartyMetadataResolutionFails(): void
     {
         $this->arrangeFederation();
@@ -833,6 +937,36 @@ class ClientRuleTest extends TestCase
         $this->clientJwks = null;
 
         $this->assertClientIsRefused();
+    }
+
+
+    /**
+     * What the client's jwks_uri or signed_jwks_uri serves is up to the client, and neither the library nor web-token
+     * promises one exception for it.
+     */
+    public function testRefusesWhenTheClientJwksCanNotBeUsed(): void
+    {
+        $this->arrangeFederation();
+        $this->clientJwksFailure = new TypeError('Not a key set.');
+
+        $this->assertClientIsRefused();
+
+        $this->logContaining('error', 'Client JWKS not usable: Not a key set.');
+    }
+
+
+    /**
+     * The keys in the client's own metadata are first read as the signature is verified, and web-token refuses a key
+     * without a type with an exception of its own.
+     */
+    public function testRefusesWhenTheInlineJwksOfTheClientCanNotBeRead(): void
+    {
+        $this->arrangeFederation();
+        $this->requestObjectSignatureFailure = new InvalidArgumentException('The parameter "kty" is mandatory.');
+
+        $this->assertClientIsRefused();
+
+        $this->logContaining('error', 'Request object signature verification failed: The parameter "kty"');
     }
 
 

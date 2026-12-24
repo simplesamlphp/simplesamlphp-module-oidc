@@ -19,6 +19,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\AccessTokenEntityInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
 use SimpleSAML\Module\oidc\Entities\Interfaces\RefreshTokenEntityInterface;
+use SimpleSAML\Module\oidc\Exceptions\TokenNotFoundException;
 use SimpleSAML\Module\oidc\Factories\Entities\AccessTokenEntityFactory;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
@@ -296,11 +297,23 @@ class RefreshTokenGrant extends OAuth2RefreshTokenGrant
             throw OidcServerException::invalidRefreshToken('Refresh token has expired');
         }
 
-        if (
-            $this->refreshTokenRepository->isRefreshTokenRevoked(
+        try {
+            $isRevoked = $this->refreshTokenRepository->isRefreshTokenRevoked(
                 (string)$refreshTokenData['refresh_token_id'],
-            ) === true
-        ) {
+            );
+        } catch (TokenNotFoundException $exception) {
+            // Deleted, for example together with its client or its user. A failed read is not this exception.
+            $this->loggerService->warning(
+                'Refresh token request rejected: refresh token has no record.',
+                [
+                    'client_id' => $clientId,
+                    'refresh_token_id' => $refreshTokenData['refresh_token_id'] ?? null,
+                ],
+            );
+            throw OidcServerException::invalidRefreshToken('Refresh token has no record', $exception);
+        }
+
+        if ($isRevoked) {
             $this->loggerService->warning(
                 'Refresh token request rejected: refresh token has been revoked.',
                 [
