@@ -18,10 +18,11 @@ use SimpleSAML\OpenID\X509\NameAttribute;
  * depends on the document type.
  *
  * What is found is advice for the administrator. A certificate which does not validate, one with a critical extension
- * nobody here knows among them, never gets this far: MdocSignerResolver refuses it. Nor does one the openid library
- * does not parse, or whose public key it does not read, so four of those checks have no counterpart here: that the
- * signature algorithm is the same outside and inside the signed part, that the country is a PrintableString, that every
- * extension can be read, and that the public key is in uncompressed form.
+ * nobody here knows or an authority key identifier other than its issuer's subject key identifier among them, never
+ * gets this far: MdocSignerResolver refuses it. Nor does one the openid library does not parse, or whose public key it
+ * does not read. So five of those checks have no counterpart here: that the key identifiers match, that the signature
+ * algorithm is the same outside and inside the signed part, that the country is a PrintableString, that every extension
+ * can be read, and that the public key is in uncompressed form.
  *
  * @see \SimpleSAML\Test\Module\oidc\unit\VerifiableCredentials\MdocSignerProfileTest
  */
@@ -83,7 +84,7 @@ class MdocSignerProfile
                 fn(): array => $this->checkKeyUsage($leaf->getDetails()),
                 fn(): array => $this->checkExtendedKeyUsage($leaf->getDetails()),
                 fn(): array => $this->checkOtherExtensions($leaf->getDetails()),
-                fn(): array => $this->checkKeyIdentifiers($leaf->getDetails(), $issuer?->getDetails()),
+                fn(): array => $this->checkKeyIdentifiers($leaf->getDetails()),
                 fn(): array => $this->checkSubject($leaf->getDetails(), $issuer?->getDetails()),
                 fn(): array => $this->checkIssuerNames($leaf->getDetails(), $issuer?->getDetails()),
                 fn(): array => $this->checkCrlDistributionPoints($leaf->getDetails()),
@@ -179,15 +180,17 @@ class MdocSignerProfile
             return ['It has no extended key usage extension.'];
         }
 
+        $deviations = [];
+
         if ($purposes === []) {
-            return ['Its extended key usage extension names no purpose.'];
+            $deviations[] = 'Its extended key usage extension names no purpose.';
         }
 
         if (!in_array(self::OID_EXTENDED_KEY_USAGE, $details->getCriticalExtensionOids(), true)) {
-            return ['Its extended key usage extension is not critical.'];
+            $deviations[] = 'Its extended key usage extension is not critical.';
         }
 
-        return [];
+        return $deviations;
     }
 
 
@@ -220,7 +223,7 @@ class MdocSignerProfile
      * @return list<string>
      * @throws \SimpleSAML\OpenID\Exceptions\X509Exception
      */
-    protected function checkKeyIdentifiers(CertificateDetails $details, ?CertificateDetails $issuerDetails): array
+    protected function checkKeyIdentifiers(CertificateDetails $details): array
     {
         $deviations = [];
         $subjectKeyIdentifier = $details->getSubjectKeyIdentifier();
@@ -231,18 +234,9 @@ class MdocSignerProfile
             $deviations[] = 'Its subject key identifier is not the SHA-1 hash of its public key.';
         }
 
-        // The extension may name the issuer by its name and serial number, and an issuer may have no identifier.
-        $authorityKeyIdentifier = $details->getAuthorityKeyIdentifier();
-        $issuerKeyIdentifier = $issuerDetails?->getSubjectKeyIdentifier();
-
+        // Only whether it is there, since the extension may name the issuer by its name and serial number instead.
         if (!array_key_exists(self::OID_AUTHORITY_KEY_IDENTIFIER, $details->getExtensions())) {
             $deviations[] = 'It has no authority key identifier.';
-        } elseif (
-            $authorityKeyIdentifier !== null &&
-            $issuerKeyIdentifier !== null &&
-            $authorityKeyIdentifier !== $issuerKeyIdentifier
-        ) {
-            $deviations[] = 'Its authority key identifier is not the subject key identifier of its issuer.';
         }
 
         return $deviations;

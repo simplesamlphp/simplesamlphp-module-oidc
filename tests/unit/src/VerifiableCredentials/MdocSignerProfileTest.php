@@ -150,7 +150,6 @@ class MdocSignerProfileTest extends TestCase
         ?array $issuerInLeaf = null,
         string $notAfter = '2026-03-01 00:00:00',
         ?callable $sign = null,
-        bool $hasIssuerKeyIdentifier = true,
     ): array {
         $issuerName = $issuer instanceof Name ? $issuer : self::distinguishedName($issuer);
         $root = TBSCertificate::create(
@@ -161,10 +160,8 @@ class MdocSignerProfileTest extends TestCase
         )
             ->withSerialNumber(1)
             ->withAdditionalExtensions(
+                SubjectKeyIdentifierExtension::create(false, self::$rootKey->publicKeyInfo()->keyIdentifier()),
                 ...CertificateBuilder::caExtensions(),
-                ...$hasIssuerKeyIdentifier ? [
-                    SubjectKeyIdentifierExtension::create(false, self::$rootKey->publicKeyInfo()->keyIdentifier()),
-                ] : [],
             )
             ->sign(ECDSAWithSHA256AlgorithmIdentifier::create(), self::$rootKey);
         $tbsCertificate = TBSCertificate::create(
@@ -270,6 +267,13 @@ class MdocSignerProfileTest extends TestCase
                 static fn(): array => ['extendedKeyUsage' => ExtendedKeyUsageExtension::create(true)],
                 ['Its extended key usage extension names no purpose.'],
             ],
+            'an extended key usage of nothing which is not critical' => [
+                static fn(): array => ['extendedKeyUsage' => ExtendedKeyUsageExtension::create(false)],
+                [
+                    'Its extended key usage extension names no purpose.',
+                    'Its extended key usage extension is not critical.',
+                ],
+            ],
             'another critical extension' => [
                 static fn(): array => ['basicConstraints' => BasicConstraintsExtension::create(true, false)],
                 ['Its extension 2.5.29.19 is critical, which only its key usages may be.'],
@@ -286,12 +290,6 @@ class MdocSignerProfileTest extends TestCase
             'another subject key identifier' => [
                 static fn(): array => ['subjectKeyIdentifier' => SubjectKeyIdentifierExtension::create(false, 'id')],
                 ['Its subject key identifier is not the SHA-1 hash of its public key.'],
-            ],
-            'another authority key identifier' => [
-                static fn(): array => [
-                    'authorityKeyIdentifier' => AuthorityKeyIdentifierExtension::create(false, 'id'),
-                ],
-                ['Its authority key identifier is not the subject key identifier of its issuer.'],
             ],
             'an authority key identifier which names the issuer and its serial number' => [
                 static fn(): array => [
@@ -414,12 +412,6 @@ class MdocSignerProfileTest extends TestCase
                 self::OID_COMMON_NAME => PrintableString::create('IACA'),
             ]),
         );
-    }
-
-
-    public function testComparesNoKeyIdentifierWithAnIssuerWhichHasNone(): void
-    {
-        $this->assertSame([], $this->deviations(hasIssuerKeyIdentifier: false));
     }
 
 

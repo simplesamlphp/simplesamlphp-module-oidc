@@ -978,6 +978,26 @@ class ModuleConfigTest extends TestCase
     }
 
 
+    /**
+     * Its faults are logged, for every key pair of the configuration.
+     */
+    public function testGetValidatedSignatureKeyPairArrayDoesNotRepeatAKeyInPlaceOfTheKeyPair(): void
+    {
+        try {
+            $this->sut()->getValidatedSignatureKeyPairArray(
+                '-----BEGIN PRIVATE KEY-----4711-----END PRIVATE KEY-----',
+            );
+        } catch (ConfigurationError $configurationError) {
+            $this->assertStringContainsString('Expected array', $configurationError->getMessage());
+            $this->assertStringNotContainsString('4711', $configurationError->getMessage());
+
+            return;
+        }
+
+        $this->fail('The key pair was taken.');
+    }
+
+
     public function testGetValidatedSignatureKeyPairArrayThrowsOnInvalidSignature(): void
     {
         $value = [
