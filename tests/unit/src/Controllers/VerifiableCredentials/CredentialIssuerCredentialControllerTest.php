@@ -107,6 +107,7 @@ use Symfony\Component\HttpFoundation\Response;
 use Throwable;
 
 #[CoversClass(CredentialIssuerCredentialController::class)]
+#[CoversClass(JwtCredentialFormatIssuer::class)]
 #[AllowMockObjectsWithoutExpectations]
 class CredentialIssuerCredentialControllerTest extends TestCase
 {

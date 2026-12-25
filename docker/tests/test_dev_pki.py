@@ -101,7 +101,8 @@ class Certificate:
             if line.startswith(" " * 12) and not line.startswith(" " * 13):
                 name, _, critical = line.strip().partition(":")
                 found[name] = [critical.strip()] if critical.strip() else []
-            else:
+            # OpenSSL 3.5 has an empty line after a CRL distribution point.
+            elif line.strip():
                 found[name].append(line.strip())
         return {name: " ".join(values) for name, values in found.items()}
 
