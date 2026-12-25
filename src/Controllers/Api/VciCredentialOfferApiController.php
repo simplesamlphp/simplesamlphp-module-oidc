@@ -30,6 +30,7 @@ use SimpleSAML\Module\oidc\VerifiableCredentials\Values\BuiltCredentialOffer;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
 use SimpleSAML\OpenID\Codebooks\StatusTypeEnum;
+use stdClass;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Throwable;
@@ -140,8 +141,18 @@ class VciCredentialOfferApiController
         CredentialConfigurationLimit::unlimited();
         $owner = $caller?->getPrincipal();
 
-        $input = $request->getPayload()->all();
+        $input = $this->readJsonBody($request);
 
+        if ($input === null) {
+            $this->loggerService->error('VciCredentialOfferApiController: The request body is not a JSON object.');
+            return $this->routes->newJsonErrorResponse(
+                error: 'invalid_request',
+                description: 'The request body is not a JSON object.',
+                httpCode: Response::HTTP_BAD_REQUEST,
+            );
+        }
+
+        /** @psalm-suppress MixedAssignment */
         $credentialConfigurationId = $input['credential_configuration_id'] ?? null;
 
         if (!is_string($credentialConfigurationId)) {
@@ -186,6 +197,7 @@ class VciCredentialOfferApiController
             );
         }
 
+        /** @psalm-suppress MixedAssignment */
         $grantType = $input['grant_type'] ?? null;
 
         if (!is_string($grantType)) {
@@ -247,10 +259,37 @@ class VciCredentialOfferApiController
                     'offer for Pre-authorized Code Flow.',
                 );
 
+                $userAttributes = $this->readUserAttributes($input);
+
+                if ($userAttributes === null) {
+                    $this->loggerService->error(
+                        'VciCredentialOfferApiController: user_attributes is not an object of strings or lists of ' .
+                        'strings.',
+                    );
+                    return $this->routes->newJsonErrorResponse(
+                        error: 'invalid_request',
+                        description: 'User attributes (user_attributes) have to be an object in which each value is ' .
+                        'a string or an array of strings.',
+                        httpCode: Response::HTTP_BAD_REQUEST,
+                    );
+                }
+
                 /** @psalm-suppress MixedAssignment */
-                $userAttributes = $input['user_attributes'] ?? [];
-                $userAttributes = is_array($userAttributes) ? $userAttributes : [];
-                $useTxCode = boolval($input['use_tx_code'] ?? false);
+                $useTxCode = $input['use_tx_code'] ?? false;
+
+                // Neither says yes or no, and an object would count as yes, an empty one too.
+                if (is_array($useTxCode) || is_object($useTxCode)) {
+                    $this->loggerService->error(
+                        'VciCredentialOfferApiController: use_tx_code is an array or an object.',
+                    );
+                    return $this->routes->newJsonErrorResponse(
+                        error: 'invalid_request',
+                        description: 'Transaction code usage (use_tx_code) has to be a boolean.',
+                        httpCode: Response::HTTP_BAD_REQUEST,
+                    );
+                }
+
+                $useTxCode = (bool)$useTxCode;
                 /** @psalm-suppress MixedAssignment */
                 $usersEmailAttributeName = $input['users_email_attribute_name'] ?? null;
                 $usersEmailAttributeName = is_string($usersEmailAttributeName) ? $usersEmailAttributeName : null;
@@ -340,6 +379,72 @@ class VciCredentialOfferApiController
             description: 'No implementation for provided Grant Type.',
             httpCode: Response::HTTP_BAD_REQUEST,
         );
+    }
+
+
+    /**
+     * The members of the JSON object the request's body is, or null when it is none: form or multipart parameters
+     * included. Objects in it stay objects, so that one can be told from an array.
+     *
+     * @return ?array<array-key,mixed>
+     */
+    protected function readJsonBody(Request $request): ?array
+    {
+        try {
+            /** @psalm-suppress MixedAssignment */
+            $body = json_decode($request->getContent(), false, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            return null;
+        }
+
+        return $body instanceof stdClass ? get_object_vars($body) : null;
+    }
+
+
+    /**
+     * The attributes the credentials of the offer are issued from, each a list of strings, as an authentication source
+     * gives them; a string alone stands for a list of one. None when the request names none, and null when what it
+     * names is not that: a credential could not state it (a value of another type is not turned into a string), so it
+     * is refused while the caller can still correct it, rather than when the wallet asks for the credential.
+     *
+     * @param array<array-key,mixed> $input
+     * @return ?array<array-key,list<string>>
+     */
+    protected function readUserAttributes(array $input): ?array
+    {
+        if (!array_key_exists('user_attributes', $input)) {
+            return [];
+        }
+
+        if (!$input['user_attributes'] instanceof stdClass) {
+            return null;
+        }
+
+        $userAttributes = [];
+
+        /** @psalm-suppress MixedAssignment */
+        foreach (get_object_vars($input['user_attributes']) as $name => $values) {
+            $values = is_string($values) ? [$values] : $values;
+
+            if (!is_array($values)) {
+                return null;
+            }
+
+            $strings = [];
+
+            /** @psalm-suppress MixedAssignment */
+            foreach ($values as $value) {
+                if (!is_string($value)) {
+                    return null;
+                }
+
+                $strings[] = $value;
+            }
+
+            $userAttributes[$name] = $strings;
+        }
+
+        return $userAttributes;
     }
 
 

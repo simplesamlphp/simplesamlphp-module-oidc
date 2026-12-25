@@ -153,7 +153,8 @@ ModuleConfig::OPTION_API_VCI_CREDENTIAL_OFFER_ENDPOINT_ENABLED => true,
 
 #### Request
 
-The request is sent as a JSON object in the body with the following parameters:
+The request is sent as a JSON object in the body with the following parameters. A body which is not a JSON object, form
+parameters included, is answered with `400` `invalid_request`:
 
 * __grant_type__ (string, mandatory): Specifies the type of grant (issuance flow) being requested. Allowed values are:
   * `urn:ietf:params:oauth:grant-type:pre-authorized_code`: Pre-authorized code grant.
@@ -162,14 +163,16 @@ The request is sent as a JSON object in the body with the following parameters:
 This must correspond to a predefined configuration ID for the VCI Issuer. Check the Credential Issuer Configuration URL
 `/.well-known/openid-credential-issuer`, under the `credential_configurations_supported` field.
 * __use_tx_code__ (boolean, optional, default being `false`): Indicates whether to use transaction code protection for
-pre-authorized code grant.
+pre-authorized code grant. An array or an object is answered with `400` `invalid_request`.
 * __users_email_attribute_name__ (string, optional, no default): The name of the attribute that holds the
 user's email address. Used when transaction code protection is enabled to send the transaction code to the user's email
 address.
 * __authentication_source_id__ (string, optional, no default): The identifier for the SimpleSAMLphp authentication
 source, that should be used to determine the user's email address attribute. Used if `users_email_attribute_name` is
 not specified, and transaction code protection is enabled.
-* __user_attributes__ (object, optional, no default): An object containing various user attributes. Used in
+* __user_attributes__ (object, optional, no default): An object containing various user attributes, each a string or an
+array of strings. A string alone is the same as an array holding only it. Any other value (a number, a boolean, `null`,
+an object) is answered with `400` `invalid_request`, since a credential could not be issued from it. Used in
 pre-authorized code grant to populate credential data. The offer's pre-authorized code, and the access token issued
 for it, carry these attributes, and the credentials they buy are issued from them. They are not written to the user
 record: an offer naming an existing user leaves what OpenID Connect releases for that user as it was, and two offers

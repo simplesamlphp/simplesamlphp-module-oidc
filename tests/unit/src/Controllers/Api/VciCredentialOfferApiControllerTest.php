@@ -172,11 +172,31 @@ class VciCredentialOfferApiControllerTest extends TestCase
             'grant_type' => GrantTypesEnum::AuthorizationCode->value,
         ] : $body;
 
-        $request = new Request([], [], [], [], [], [], (string)json_encode($body));
+        return $this->rawRequest((string)json_encode($body));
+    }
+
+
+    protected function rawRequest(string $body): Request
+    {
+        $request = new Request([], [], [], [], [], [], $body);
         $request->setMethod('POST');
         $request->headers->set('Content-Type', 'application/json');
 
         return $request;
+    }
+
+
+    /**
+     * @param string $userAttributes As JSON, which tells an empty object from an empty array.
+     */
+    protected function preAuthorizedBodyWith(string $userAttributes): string
+    {
+        return sprintf(
+            '{"credential_configuration_id": "%s", "grant_type": "%s", "user_attributes": %s}',
+            self::CONFIGURATION_ID,
+            GrantTypesEnum::PreAuthorizedCode->value,
+            $userAttributes,
+        );
     }
 
 
@@ -771,18 +791,236 @@ class VciCredentialOfferApiControllerTest extends TestCase
     }
 
 
-    public function testIgnoresUserAttributesWhichAreNotASetOfThem(): void
+    /**
+     * A credential states an attribute as a string or a list of them, so an offer holding anything else could not be
+     * redeemed. Told to the caller, who can correct it, before anything is built; without a transaction code, so
+     * that the lookup of the email address is not what refuses it.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    #[DataProvider('unusableUserAttributesProvider')]
+    public function testRefusesUserAttributesNoCredentialCouldState(string $userAttributes): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->never())->method('buildPreAuthorized');
+
+        $response = $this->sut()->credentialOffer($this->rawRequest(
+            $this->preAuthorizedBodyWith($userAttributes),
+        ));
+
+        $this->assertSame(Response::HTTP_BAD_REQUEST, $response->getStatusCode());
+        $this->assertSame(
+            [
+                'error' => 'invalid_request',
+                'error_description' => 'User attributes (user_attributes) have to be an object in which each value ' .
+                'is a string or an array of strings.',
+            ],
+            $this->jsonOf($response),
+        );
+    }
+
+
+    /**
+     * An empty object or array among them, of which PHP takes the one for true and the other for false.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    #[DataProvider('unusableTransactionCodeUsageProvider')]
+    public function testRefusesATransactionCodeUsageWhichSaysNeitherYesNorNo(string $useTxCode): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->never())->method('buildPreAuthorized');
+
+        $response = $this->sut()->credentialOffer($this->rawRequest(sprintf(
+            '{"grant_type": "%s", "credential_configuration_id": "%s", "use_tx_code": %s, ' .
+            '"user_attributes": {"mail": "john@example.org"}}',
+            GrantTypesEnum::PreAuthorizedCode->value,
+            self::CONFIGURATION_ID,
+            $useTxCode,
+        )));
+
+        $this->assertSame(Response::HTTP_BAD_REQUEST, $response->getStatusCode());
+        $this->assertSame(
+            [
+                'error' => 'invalid_request',
+                'error_description' => 'Transaction code usage (use_tx_code) has to be a boolean.',
+            ],
+            $this->jsonOf($response),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: string}>
+     */
+    public static function unusableTransactionCodeUsageProvider(): array
+    {
+        return [
+            'an empty object' => ['{}'],
+            'an object' => ['{"a": true}'],
+            'an empty array' => ['[]'],
+            'an array' => ['[true]'],
+        ];
+    }
+
+
+    /**
+     * @return array<string,array{0: string}>
+     */
+    public static function unusableUserAttributesProvider(): array
+    {
+        return [
+            'a string' => ['"not a set of attributes"'],
+            'a number' => ['1'],
+            'null' => ['null'],
+            'an empty array' => ['[]'],
+            'an array' => ['[["John"]]'],
+            'an attribute which is null' => ['{"givenName": null}'],
+            'an attribute which is a number' => ['{"age": 42}'],
+            'an attribute which is a boolean' => ['{"age_over_18": true}'],
+            'an attribute which is an object' => ['{"address": {"country": "FR"}}'],
+            'an attribute which is an object named like a list' => ['{"address": {"0": "FR"}}'],
+            'a list holding a number' => ['{"givenName": ["John", 42]}'],
+            'a list holding a number too long for an integer' => ['{"id": [123456789012345678901234567890]}'],
+            'a list holding a null' => ['{"givenName": [null]}'],
+            'a list holding a list' => ['{"givenName": [["John"]]}'],
+            'one unusable attribute after a usable one' => ['{"givenName": ["John"], "age": 42}'],
+        ];
+    }
+
+
+    /**
+     * @param array<string,list<string>> $expected
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    #[DataProvider('usableUserAttributesProvider')]
+    public function testMakesTheOfferFromListsOfStrings(string $userAttributes, array $expected): void
     {
         $this->credentialOfferUriFactoryMock->expects($this->once())
             ->method('buildPreAuthorized')
-            ->with([self::CONFIGURATION_ID], [], false, null)
+            ->with([self::CONFIGURATION_ID], $this->identicalTo($expected), false, null)
+            ->willReturn($this->builtOffer());
+
+        $response = $this->sut()->credentialOffer($this->rawRequest(
+            $this->preAuthorizedBodyWith($userAttributes),
+        ));
+
+        $this->assertSame(Response::HTTP_OK, $response->getStatusCode());
+    }
+
+
+    /**
+     * @return array<string,array{0: string, 1: array<string,list<string>>}>
+     */
+    public static function usableUserAttributesProvider(): array
+    {
+        return [
+            'none' => ['{}', []],
+            'a list' => ['{"givenName": ["John", "Johnny"]}', ['givenName' => ['John', 'Johnny']]],
+            'a string alone' => ['{"givenName": "John"}', ['givenName' => ['John']]],
+            'a list of none' => ['{"givenName": []}', ['givenName' => []]],
+            'empty and numeric strings' => ['{"a": "", "b": ["0"]}', ['a' => [''], 'b' => ['0']]],
+        ];
+    }
+
+
+    /**
+     * An address sent as a string alone is found as one in a list is.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function testLooksForTheEmailAddressInTheAttributesAsTheOfferCarriesThem(): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->once())
+            ->method('getUserEmail')
+            ->with('mail', ['mail' => ['user@example.org']])
+            ->willReturn('user@example.org');
+        $this->credentialOfferUriFactoryMock->expects($this->once())
+            ->method('buildPreAuthorized')
+            ->with([self::CONFIGURATION_ID], ['mail' => ['user@example.org']], true, 'mail')
             ->willReturn($this->builtOffer());
 
         $this->sut()->credentialOffer($this->request([
             'credential_configuration_id' => self::CONFIGURATION_ID,
             'grant_type' => GrantTypesEnum::PreAuthorizedCode->value,
-            'user_attributes' => 'not a set of attributes',
+            'user_attributes' => ['mail' => 'user@example.org'],
+            'use_tx_code' => true,
+            'users_email_attribute_name' => 'mail',
         ]));
+    }
+
+
+    /**
+     * An authorization code offer carries no attributes, so whatever the request sends as them is not read.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function testReadsNoUserAttributesForAnAuthorizationCodeOffer(): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->once())->method('buildForAuthorization');
+
+        $response = $this->sut()->credentialOffer($this->request([
+            'credential_configuration_id' => self::CONFIGURATION_ID,
+            'grant_type' => GrantTypesEnum::AuthorizationCode->value,
+            'user_attributes' => ['age' => 42],
+        ]));
+
+        $this->assertSame(Response::HTTP_OK, $response->getStatusCode());
+    }
+
+
+    /**
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    #[DataProvider('unusableBodyProvider')]
+    public function testRefusesABodyWhichIsNotAJsonObject(string $body): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->never())->method('buildForAuthorization');
+        $this->credentialOfferUriFactoryMock->expects($this->never())->method('buildPreAuthorized');
+
+        $response = $this->sut()->credentialOffer($this->rawRequest($body));
+
+        $this->assertSame(Response::HTTP_BAD_REQUEST, $response->getStatusCode());
+        $this->assertSame(
+            ['error' => 'invalid_request', 'error_description' => 'The request body is not a JSON object.'],
+            $this->jsonOf($response),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: string}>
+     */
+    public static function unusableBodyProvider(): array
+    {
+        return [
+            'none' => [''],
+            'malformed JSON' => ['{"grant_type": "authorization_code"'],
+            'an array' => ['[]'],
+            'a string' => ['"authorization_code"'],
+            'null' => ['null'],
+            'form parameters' => ['grant_type=authorization_code&credential_configuration_id=TestCredential'],
+        ];
+    }
+
+
+    /**
+     * Parameters PHP read from a form or a multipart body are no substitute for the JSON body the API documents.
+     *
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function testDoesNotReadFormParameters(): void
+    {
+        $this->credentialOfferUriFactoryMock->expects($this->never())->method('buildForAuthorization');
+
+        $request = new Request([], [
+            'credential_configuration_id' => self::CONFIGURATION_ID,
+            'grant_type' => GrantTypesEnum::AuthorizationCode->value,
+        ], [], [], [], [], '');
+        $request->setMethod('POST');
+
+        $this->assertSame(
+            Response::HTTP_BAD_REQUEST,
+            $this->sut()->credentialOffer($request)->getStatusCode(),
+        );
     }
 
 
