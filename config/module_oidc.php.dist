@@ -1400,6 +1400,44 @@ $config = [
 //    ModuleConfig::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME => 'oidc_module_vci_trust_anchors.pem',
 
     /**
+     * (optional) The document signers of mdoc credentials: key pairs in the
+     * format of OPTION_VCI_SIGNATURE_KEY_PAIRS, each with its certificate chain
+     * (KEY_CERTIFICATE_CHAIN_FILENAME), which is required here. The first one
+     * signs. The others are only validated for the configuration overview, so
+     * one can be prepared before it is moved to the front.
+     *
+     * These keys are not published: a credential carries the chain of the key
+     * which signed it, so an entry is needed only for as long as it signs. The
+     * algorithm is ES256, ES384, ES512 or EdDSA (Ed25519), with a key on its own
+     * curve. The certificate has to be one of the private key.
+     *
+     * Do not use a key of OPTION_VCI_SIGNATURE_KEY_PAIRS here. The chains are
+     * validated against OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME alone, whenever
+     * something is signed, so an expired one stops the issuance of mdoc
+     * credentials. The configuration overview says what else verifiers may
+     * refuse in a certificate.
+     */
+//    ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => [
+//        [
+//            ModuleConfig::KEY_ALGORITHM => \SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum::ES256,
+//            ModuleConfig::KEY_PRIVATE_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.key',
+//            ModuleConfig::KEY_PUBLIC_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.pub',
+//            ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.chain.pem',
+//        ],
+//    ],
+
+    /**
+     * (optional) The trust anchors the document signers of mdoc credentials are
+     * validated against: a PEM file of self-signed root CA certificates, more
+     * than one while a root is being replaced. Required as soon as there is a
+     * document signer. They are apart from
+     * OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME, so that no certificate issued
+     * for one of the two uses is taken for the other. Revocation is not checked:
+     * to stop using a signer, remove it.
+     */
+//    ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME => 'oidc_module_vci_mdoc_trust_anchors.pem',
+
+    /**
      * How issued credentials name the issuer which signed them, in the `iss`
      * claim and the `kid` header. Default is `did_jwk`.
      *

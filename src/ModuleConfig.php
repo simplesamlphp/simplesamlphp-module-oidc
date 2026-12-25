@@ -465,6 +465,10 @@ class ModuleConfig
 
     final public const string OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME = 'vci_issuer_trust_anchors_filename';
 
+    final public const string OPTION_VCI_MDOC_SIGNER_KEY_PAIRS = 'vci_mdoc_signer_key_pairs';
+
+    final public const string OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME = 'vci_mdoc_trust_anchors_filename';
+
     final public const string OPTION_VCI_ISSUER_IDENTIFIER_MODE = 'vci_issuer_identifier_mode';
 
     final public const string OPTION_VCI_ISSUER_DID_IDENTIFIER = 'vci_issuer_did_identifier';
@@ -4121,6 +4125,108 @@ class ModuleConfig
 
 
     /**
+     * The document signers of mdoc credentials as configured, each a key pair with its certificate chain, in the order
+     * they are listed: the first one signs. Empty when there are none. An entry is only checked when it is asked for
+     * by its position, so that a fault in one which does not sign does not concern the one which does.
+     *
+     * @return list<mixed>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocSignerKeyPairs(): array
+    {
+        return array_values(
+            $this->getOptionalArrayOption(self::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS, 'an array of document signers'),
+        );
+    }
+
+
+    /**
+     * The key pair of the document signer at the given position. Neither its public key nor its key ID is published:
+     * a verifier gets the key from the certificate a credential carries.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocSignerKeyPair(int $position): SignatureKeyPair
+    {
+        $signatureKeyPairConfigBag = $this->getSignatureKeyPairConfigBag([$this->getVciMdocSignerEntry($position)]);
+
+        return $this->valueAbstracts
+            ->signatureKeyPairBagFactory()
+            ->fromConfig($signatureKeyPairConfigBag)
+            ->getFirstOrFail();
+    }
+
+
+    /**
+     * The certificate chain file of the document signer at the given position, which every one has to have.
+     *
+     * @return non-empty-string
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocSignerCertificateChainFilename(int $position): string
+    {
+        return $this->resolveCertificateFilename(
+            $this->getVciMdocSignerEntry($position)[self::KEY_CERTIFICATE_CHAIN_FILENAME] ?? null,
+            sprintf(
+                '"%s" of document signer %d under "%s"',
+                self::KEY_CERTIFICATE_CHAIN_FILENAME,
+                $position + 1,
+                self::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+            ),
+        );
+    }
+
+
+    /**
+     * @return array<array-key,mixed>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function getVciMdocSignerEntry(int $position): array
+    {
+        /** @var mixed $entry */
+        $entry = $this->getVciMdocSignerKeyPairs()[$position] ?? null;
+
+        if (!is_array($entry)) {
+            throw new ConfigurationError(
+                sprintf(
+                    'Document signer %d under "%s" is not configured as an array.',
+                    $position + 1,
+                    self::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+                ),
+                self::DEFAULT_FILE_NAME,
+            );
+        }
+
+        return $entry;
+    }
+
+
+    /**
+     * The PEM file of the trust anchors the document signers of mdoc credentials are validated against: self-signed
+     * root certificates, more than one while a root is being replaced. An option of its own, since the roots of the
+     * certificates JWTs are signed under (getVciIssuerTrustAnchorsFilename()) are none for document signers, nor the
+     * other way around. Null when not configured, which MdocSignerResolver refuses as soon as there is a signer.
+     *
+     * @return ?non-empty-string
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocTrustAnchorsFilename(): ?string
+    {
+        /** @var mixed $configured */
+        $configured = $this->config()->getOptionalValue(self::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME, null);
+
+        if ($configured === null) {
+            return null;
+        }
+
+        return $this->resolveCertificateFilename(
+            $configured,
+            sprintf('option "%s"', self::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME),
+        );
+    }
+
+
+    /**
      * A configured file name, resolved the way the key pairs' files are: relative to SimpleSAMLphp's certificate
      * directory unless absolute.
      *
@@ -4135,7 +4241,7 @@ class ModuleConfig
                 sprintf(
                     'Unexpected value for %s. Expected a non-empty string, got "%s".',
                     $of,
-                    var_export($filename, true),
+                    $this->describeWrongValue($filename),
                 ),
                 self::DEFAULT_FILE_NAME,
             );
@@ -4145,7 +4251,7 @@ class ModuleConfig
 
         if ($path === '' || !file_exists($path)) {
             throw new ConfigurationError(
-                sprintf('The file of %s does not exist: %s', $of, $path),
+                sprintf('The file of %s does not exist: %s', $of, $this->describeKeyFilename($filename, $path)),
                 self::DEFAULT_FILE_NAME,
             );
         }
@@ -5727,7 +5833,7 @@ class ModuleConfig
         if (!is_array($signatureKeyPair)) {
             throw new ConfigurationError(
                 'Invalid value for signature key pair. Expected array, got "' .
-                var_export($signatureKeyPair, true) . '".',
+                $this->describeWrongValue($signatureKeyPair) . '".',
             );
         }
 
@@ -5744,16 +5850,17 @@ class ModuleConfig
             throw new ConfigurationError(
                 sprintf(
                     'Unexpected value for private key filename. Expected a non-empty string, got "%s".',
-                    var_export($privateKeyFilename, true),
+                    $this->describeWrongValue($privateKeyFilename),
                 ),
             );
         }
-        $privateKeyFilename = $this->sspBridge->utils()->config()->getCertPath($privateKeyFilename);
+        $configuredFilename = $privateKeyFilename;
+        $privateKeyFilename = $this->sspBridge->utils()->config()->getCertPath($configuredFilename);
         if (!file_exists($privateKeyFilename)) {
             throw new ConfigurationError(
                 sprintf(
                     'Private key file does not exist: %s',
-                    $privateKeyFilename,
+                    $this->describeKeyFilename($configuredFilename, $privateKeyFilename),
                 ),
             );
         }
@@ -5764,16 +5871,17 @@ class ModuleConfig
             throw new ConfigurationError(
                 sprintf(
                     'Unexpected value for public key filename. Expected a non-empty string, got "%s".',
-                    var_export($publicKeyFilename, true),
+                    $this->describeWrongValue($publicKeyFilename),
                 ),
             );
         }
-        $publicKeyFilename = $this->sspBridge->utils()->config()->getCertPath($publicKeyFilename);
+        $configuredFilename = $publicKeyFilename;
+        $publicKeyFilename = $this->sspBridge->utils()->config()->getCertPath($configuredFilename);
         if (!file_exists($publicKeyFilename)) {
             throw new ConfigurationError(
                 sprintf(
                     'Public key file does not exist: %s',
-                    $publicKeyFilename,
+                    $this->describeKeyFilename($configuredFilename, $publicKeyFilename),
                 ),
             );
         }
@@ -5787,7 +5895,7 @@ class ModuleConfig
             throw new ConfigurationError(
                 sprintf(
                     'Unexpected value for private key password. Expected a non-empty string or null, got "%s".',
-                    var_export($privateKeyPassword, true),
+                    $this->describeWrongValue($privateKeyPassword),
                 ),
             );
         }
@@ -5800,7 +5908,7 @@ class ModuleConfig
             throw new ConfigurationError(
                 sprintf(
                     'Unexpected value for key ID signature key pair. Expected a non-empty string or null, got "%s".',
-                    var_export($keyId, true),
+                    $this->describeWrongValue($keyId),
                 ),
             );
         }
@@ -5813,6 +5921,29 @@ class ModuleConfig
             self::KEY_PRIVATE_KEY_PASSWORD => $privateKeyPassword,
             self::KEY_KEY_ID => $keyId,
         ];
+    }
+
+
+    /**
+     * A value of a key pair, or of a certificate file, which is not what it has to be, as a fault may name it: by its
+     * type, since a fault is logged, and the value may be a key or a password in the wrong place.
+     */
+    protected function describeWrongValue(mixed $value): string
+    {
+        return $value === '' ? 'an empty one' : get_debug_type($value);
+    }
+
+
+    /**
+     * The path of a key or certificate file as a fault may repeat it. A fault is logged, and the setting may hold the
+     * key itself (a PEM, a JWK, or base64 alone) instead of the name. A long name without a dot is taken for base64:
+     * a key of 32 octets has 43 characters of it.
+     */
+    protected function describeKeyFilename(string $configured, string $path): string
+    {
+        return preg_match('~[\r\n{]|-----|\A[A-Za-z0-9+/_=\s-]{40,}+\z~', $configured) === 1 ?
+        'what is configured is not shown, since it may be the key itself' :
+        $path;
     }
 
 

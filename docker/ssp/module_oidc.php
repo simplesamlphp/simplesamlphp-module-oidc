@@ -268,6 +268,16 @@ $config = [
     ],
     // The development root CA the chain above is validated against.
     ModuleConfig::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME => 'oidc_module_vci_trust_anchors.pem',
+    // The document signer of mdoc credentials, and the root CA it is issued under, both of docker/dev-pki.py.
+    ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => [
+        [
+            ModuleConfig::KEY_ALGORITHM => SignatureAlgorithmEnum::ES256,
+            ModuleConfig::KEY_PRIVATE_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.key',
+            ModuleConfig::KEY_PUBLIC_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.pub',
+            ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.chain.pem',
+        ],
+    ],
+    ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME => 'oidc_module_vci_mdoc_trust_anchors.pem',
     ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
         'ResearchAndScholarshipCredentialDcSdJwt' =>
             $researchAndScholarshipCredential('ResearchAndScholarshipCredentialDcSdJwt'),

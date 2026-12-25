@@ -21,11 +21,14 @@ use SimpleSAML\Module\oidc\Codebooks\VciIssuerIdentifierModeEnum;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocSigner;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum;
 use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
 use SimpleSAML\OpenID\Codebooks\StatusTypeEnum;
+use SimpleSAML\OpenID\Cose\CoseAlgorithmEnum;
 use SimpleSAML\OpenID\ValueAbstracts;
 use SimpleSAML\OpenID\ValueAbstracts\Factories\SignatureKeyPairBagFactory;
 use SimpleSAML\OpenID\ValueAbstracts\KeyPair;
@@ -3536,6 +3539,161 @@ class VciOverviewBuilderTest extends TestCase
     }
 
 
+    public function testShowsNoMdocTrustAnchorsByDefault(): void
+    {
+        $row = $this->findRowForOption(
+            $this->buildVciOverviewBuilder()->build(),
+            ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+        );
+
+        $this->assertNotNull($row);
+        $this->assertSame('None configured', $row->getValue());
+        $this->assertNull($row->getWarning());
+    }
+
+
+    public function testShowsEachMdocTrustAnchorOrReportsInPlaceThatTheyCanNotBeUsed(): void
+    {
+        $root = (new X509())->certificateFactory()->fromDer(CertificateBuilder::root(CertificateBuilder::ecKey()));
+        $row = function (array|Throwable $trustAnchors): ?Row {
+            $resolverMock = $this->createMock(MdocSignerResolver::class);
+            $resolverMock->method('getTrustAnchors')->willReturnCallback(
+                static fn(): array => $trustAnchors instanceof Throwable ? throw $trustAnchors : $trustAnchors,
+            );
+
+            return $this->findRowForOption(
+                $this->buildVciOverviewBuilder(
+                    [ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME => 'oidc_module.crt'],
+                    mdocSignerResolver: $resolverMock,
+                )->build(),
+                ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+            );
+        };
+
+        $this->assertSame(ConfigOverviewValueTypeEnum::StringList, $row([$root])?->getValueType());
+        $this->assertSame([$this->described($root)], $row([$root])?->getValue());
+
+        $warning = $row(new RuntimeException('not a root'))?->getWarning();
+        $this->assertNotNull($warning);
+        $this->assertStringNotContainsString('not a root', $warning);
+    }
+
+
+    public function testReportsMdocSignersWhichAreNoArrayInPlace(): void
+    {
+        $row = $this->findRowForOption(
+            $this->buildVciOverviewBuilder([ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => 'none'])->build(),
+            ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+        );
+
+        $this->assertSame('N/A', $row?->getValue());
+        $this->assertNotNull($row?->getWarning());
+    }
+
+
+    /**
+     * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain|\Throwable> $chains What
+     * each configured signer resolves to.
+     * @return array{?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row,
+     * ?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row} The rows of the signers and of what deviates.
+     * @throws \Exception
+     */
+    protected function mdocSignerRows(array $chains): array
+    {
+        $resolverMock = $this->createMock(MdocSignerResolver::class);
+        $resolverMock->method('resolve')->willReturnCallback(function (int $position) use ($chains): MdocSigner {
+            $chain = $chains[$position];
+
+            return $chain instanceof Throwable ? throw $chain : new MdocSigner(
+                $this->createMock(SignatureKeyPair::class),
+                CoseAlgorithmEnum::ES256,
+                $chain,
+            );
+        });
+        $sections = $this->buildVciOverviewBuilder(
+            [ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => array_fill(0, count($chains), [])],
+            mdocSignerResolver: $resolverMock,
+        )->build();
+
+        return [
+            $this->findRowByLabel($sections, 'mdoc Document Signers'),
+            $this->findRowByLabel($sections, 'mdoc Document Signer Certificate Profile'),
+        ];
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testShowsNoMdocSignerByDefault(): void
+    {
+        [$signers, $deviations] = $this->mdocSignerRows([]);
+
+        $this->assertSame('None configured', $signers?->getValue());
+        $this->assertNull($signers->getWarning());
+        $this->assertNull($deviations);
+    }
+
+
+    /**
+     * The certificates used here have none of what the profile of a document signer asks for.
+     *
+     * @throws \Exception
+     */
+    public function testShowsEachMdocSignerWithWhatDeviatesInItsCertificate(): void
+    {
+        [$signers, $deviations] = $this->mdocSignerRows([
+            $this->certificateChain(leaf: 'CN=First Signer'),
+            $this->certificateChain(leaf: 'CN=Second Signer'),
+        ]);
+
+        $this->assertIsArray($signers?->getValue());
+        // From the leaf to the root.
+        $this->assertSame(
+            [
+                '#1' => ['cn=First Signer', 'cn=Test Intermediate CA', 'cn=Test Root CA'],
+                '#2' => ['cn=Second Signer', 'cn=Test Intermediate CA', 'cn=Test Root CA'],
+            ],
+            array_map(
+                static fn(array $certificates): array => array_map(
+                    static fn(string $certificate): string => (string)strstr($certificate, ' (valid until ', true),
+                    $certificates,
+                ),
+                $signers->getValue(),
+            ),
+        );
+        $this->assertNull($signers->getWarning());
+        $this->assertIsArray($deviations?->getValue());
+        $this->assertSame(['#1', '#2'], array_keys($deviations->getValue()));
+        $this->assertContains('It has no extended key usage extension.', $deviations->getValue()['#1']);
+        $this->assertNotNull($deviations->getWarning());
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testTellsAnMdocSignerWhichSignsFromOneWhichDoesNotWhenItCanNotBeUsed(): void
+    {
+        $fault = new RuntimeException('expired');
+
+        [$signers] = $this->mdocSignerRows([$fault, $this->certificateChain()]);
+        $this->assertIsArray($signers?->getValue());
+        $this->assertSame(['#2'], array_keys($signers->getValue()));
+        $this->assertStringContainsString('no mdoc credential can be issued', (string)$signers->getWarning());
+
+        [$signers] = $this->mdocSignerRows([$this->certificateChain(), $fault]);
+        $this->assertIsArray($signers?->getValue());
+        $this->assertSame(['#1'], array_keys($signers->getValue()));
+        $this->assertStringContainsString('It is not the one which signs', (string)$signers->getWarning());
+
+        [$signers, $deviations] = $this->mdocSignerRows([$fault]);
+        $this->assertSame('N/A', $signers?->getValue());
+        $this->assertStringContainsString('no mdoc credential can be issued', (string)$signers->getWarning());
+        $this->assertNull($deviations);
+    }
+
+
     /**
      * Only the configurations which set their own, each proof type with what it requires of key attestations, in the
      * words of the metadata.
@@ -3948,13 +4106,14 @@ class VciOverviewBuilderTest extends TestCase
     protected function certificateChain(
         array $uris = ['https://op.example.org'],
         array $dnsNames = [],
+        string $leaf = 'CN=Test Credential Issuer',
     ): VciCertificateChain {
         $rootKey = CertificateBuilder::ecKey();
         $intermediateKey = CertificateBuilder::ecKey();
         $x509 = new X509();
         $chain = $x509->certificateFactory()->chainFromPem(CertificateBuilder::pem(
             CertificateBuilder::certificate(
-                'CN=Test Credential Issuer',
+                $leaf,
                 CertificateBuilder::ecKey(),
                 'CN=Test Intermediate CA',
                 $intermediateKey,

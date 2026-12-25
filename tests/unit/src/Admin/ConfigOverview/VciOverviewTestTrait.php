@@ -11,6 +11,8 @@ use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerProfile;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\OpenID\ValueAbstracts;
 use Throwable;
@@ -40,6 +42,8 @@ trait VciOverviewTestTrait
      *        What the key pairs' certificate chains resolve to; none by default.
      * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier $keyAttestationVerifier What the
      *        key attestation trust anchors resolve to; none by default.
+     * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver $mdocSignerResolver What the
+     *        document signers of mdoc credentials resolve to; none by default.
      * @throws \Exception
      */
     protected function buildVciOverviewBuilder(
@@ -51,6 +55,7 @@ trait VciOverviewTestTrait
         ?ValueAbstracts $valueAbstracts = null,
         ?VciCertificateChainResolver $vciCertificateChainResolver = null,
         ?KeyAttestationVerifier $keyAttestationVerifier = null,
+        ?MdocSignerResolver $mdocSignerResolver = null,
     ): VciOverviewBuilder {
         $vciIssuerIdentityRepository = $this->createMock(VciIssuerIdentityRepository::class);
         $vciIssuerIdentityRepository->method('getAllUsed')->willReturn($usedIssuerIdentities);
@@ -79,6 +84,8 @@ trait VciOverviewTestTrait
             $vciIssuerIdentityRepository,
             $statusListRepository,
             $vciCertificateChainResolver ?? $this->createMock(VciCertificateChainResolver::class),
+            $mdocSignerResolver ?? $this->createMock(MdocSignerResolver::class),
+            new MdocSignerProfile(),
             $keyAttestationVerifier ?? $this->createMock(KeyAttestationVerifier::class),
         );
     }

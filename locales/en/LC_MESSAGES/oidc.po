@@ -1722,6 +1722,47 @@ msgid ""
 "not tie the certificate to this issuer by name."
 msgstr ""
 
+msgid "mdoc Trust Anchors"
+msgstr ""
+
+msgid ""
+"The root certificates the document signers of mdoc credentials are "
+"validated against, and which verifiers have to trust. Required as soon as "
+"there is a document signer."
+msgstr ""
+
+msgid "mdoc Document Signers"
+msgstr ""
+
+msgid ""
+"The keys mdoc credentials are signed with, by their position in the "
+"configuration, each with its certificate chain. Only the first one signs. "
+"None of them is published: a credential carries the certificate of its "
+"signer."
+msgstr ""
+
+msgid ""
+"The first document signer can not be used, so no mdoc credential can be "
+"issued. The reason was written to the SimpleSAMLphp log."
+msgstr ""
+
+msgid ""
+"A document signer not listed here can not be used. It is not the one which "
+"signs. The reason was written to the SimpleSAMLphp log."
+msgstr ""
+
+msgid "mdoc Document Signer Certificate Profile"
+msgstr ""
+
+msgid ""
+"What verifiers of mdoc credentials may refuse in the certificate of a "
+"document signer. Credentials are issued all the same."
+msgstr ""
+
+msgid ""
+"The certificate of a document signer is not as verifiers may expect it."
+msgstr ""
+
 msgid ""
 "Which released user attribute populates which claim path, per "
 "credential configuration. The effective mappings are also listed per "

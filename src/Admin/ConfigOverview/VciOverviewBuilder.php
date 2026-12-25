@@ -22,6 +22,8 @@ use SimpleSAML\Module\oidc\StatusList\Values\StatusListPoolBag;
 use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerProfile;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
@@ -67,6 +69,8 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         protected readonly VciIssuerIdentityRepository $vciIssuerIdentityRepository,
         protected readonly StatusListRepository $statusListRepository,
         protected readonly VciCertificateChainResolver $vciCertificateChainResolver,
+        protected readonly MdocSignerResolver $mdocSignerResolver,
+        protected readonly MdocSignerProfile $mdocSignerProfile,
         protected readonly KeyAttestationVerifier $keyAttestationVerifier,
     ) {
         parent::__construct($moduleConfig, $routes, $dateIntervalFormatter, $logger);
@@ -915,6 +919,8 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
             ),
             $this->buildIssuerTrustAnchorsRow(),
             $this->buildCertificateChainsRow(),
+            $this->buildMdocTrustAnchorsRow(),
+            ...$this->buildMdocSignerRows(),
         );
     }
 
@@ -1039,6 +1045,139 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         }
 
         return new Row($label, $chains, ConfigOverviewValueTypeEnum::StringMap, null, $note, $warning);
+    }
+
+
+    /**
+     * The trust anchors the document signers of mdoc credentials are validated against.
+     */
+    protected function buildMdocTrustAnchorsRow(): Row
+    {
+        $label = Translate::noop('mdoc Trust Anchors');
+        $note = Translate::noop(
+            'The root certificates the document signers of mdoc credentials are validated against, and which ' .
+            'verifiers have to trust. Required as soon as there is a document signer.',
+        );
+
+        return $this->guardRow(
+            $label,
+            ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+            function () use ($label, $note): Row {
+                $isConfigured = $this->moduleConfig->getVciMdocTrustAnchorsFilename() !== null;
+
+                return new Row(
+                    $label,
+                    $isConfigured ?
+                    array_map($this->describeCertificate(...), $this->mdocSignerResolver->getTrustAnchors()) :
+                    Translate::noop('None configured'),
+                    $isConfigured ? ConfigOverviewValueTypeEnum::StringList : ConfigOverviewValueTypeEnum::Text,
+                    ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+                    $note,
+                );
+            },
+        );
+    }
+
+
+    /**
+     * The document signers of mdoc credentials, by their position in the configuration, each with its certificates
+     * from the leaf to the trust anchor, as validated now; and, in a row of its own, what verifiers may refuse in the
+     * certificate of one which validates. A signer which can not be used is left out and reported by the warning, its
+     * reason only in the log, as in buildCertificateChainsRow().
+     *
+     * @return non-empty-list<\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row>
+     */
+    protected function buildMdocSignerRows(): array
+    {
+        $label = Translate::noop('mdoc Document Signers');
+        $option = ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS;
+        $note = Translate::noop(
+            'The keys mdoc credentials are signed with, by their position in the configuration, each with its ' .
+            'certificate chain. Only the first one signs. None of them is published: a credential carries the ' .
+            'certificate of its signer.',
+        );
+
+        try {
+            $positions = array_keys($this->moduleConfig->getVciMdocSignerKeyPairs());
+        } catch (Throwable $exception) {
+            return [new Row(
+                $label,
+                Translate::noop('N/A'),
+                ConfigOverviewValueTypeEnum::Text,
+                $option,
+                null,
+                $this->describeResolutionError($exception, $option),
+            )];
+        }
+
+        if ($positions === []) {
+            return [new Row(
+                $label,
+                Translate::noop('None configured'),
+                ConfigOverviewValueTypeEnum::Text,
+                $option,
+                $note,
+            )];
+        }
+
+        $signers = [];
+        $deviations = [];
+
+        foreach ($positions as $position) {
+            $name = '#' . ($position + 1);
+
+            try {
+                $chain = $this->mdocSignerResolver->resolve($position)->getCertificateChain();
+                $signers[$name] = array_map(
+                    $this->describeCertificate(...),
+                    $chain->getValidatedPath()->getCertificates(),
+                );
+            } catch (Throwable $exception) {
+                $this->describeResolutionError($exception, $option);
+
+                continue;
+            }
+
+            $deviations[$name] = $this->mdocSignerProfile->findDeviations($chain);
+        }
+
+        $warning = match (true) {
+            !array_key_exists('#1', $signers) => Translate::noop(
+                'The first document signer can not be used, so no mdoc credential can be issued. The reason was ' .
+                'written to the SimpleSAMLphp log.',
+            ),
+            count($signers) < count($positions) => Translate::noop(
+                'A document signer not listed here can not be used. It is not the one which signs. The reason was ' .
+                'written to the SimpleSAMLphp log.',
+            ),
+            default => null,
+        };
+
+        $rows = [new Row(
+            $label,
+            $signers === [] ? Translate::noop('N/A') : $signers,
+            $signers === [] ? ConfigOverviewValueTypeEnum::Text : ConfigOverviewValueTypeEnum::StringMap,
+            $option,
+            $note,
+            $warning,
+        )];
+        $deviations = array_filter($deviations);
+
+        if ($deviations !== []) {
+            $rows[] = new Row(
+                Translate::noop('mdoc Document Signer Certificate Profile'),
+                $deviations,
+                ConfigOverviewValueTypeEnum::StringMap,
+                null,
+                Translate::noop(
+                    'What verifiers of mdoc credentials may refuse in the certificate of a document signer. ' .
+                    'Credentials are issued all the same.',
+                ),
+                Translate::noop('The certificate of a document signer is not as verifiers may expect it.'),
+            );
+        }
+
+        return $rows;
     }
 
 

@@ -5585,6 +5585,190 @@ class ModuleConfigTest extends TestCase
     /**
      * @throws \Exception
      */
+    public function testNoMdocSignerIsConfiguredByDefault(): void
+    {
+        $this->assertSame([], $this->sut()->getVciMdocSignerKeyPairs());
+        $this->assertNull($this->sut()->getVciMdocTrustAnchorsFilename());
+    }
+
+
+    /**
+     * Two entries of one key ID stay two, each with its own files, and a faulty one is only a fault when asked for.
+     *
+     * @throws \Exception
+     */
+    public function testAnMdocSignerIsReadByItsPosition(): void
+    {
+        $directory = dirname(__DIR__, 2) . '/cert/';
+        $entry = $this->vciSignatureKeyPairEntry([
+            ModuleConfig::KEY_KEY_ID => 'signer',
+            ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME => 'oidc_module.crt',
+        ]);
+        $sut = $this->sut(overrides: $this->withOption(ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS, [
+            'active' => $entry,
+            'next' => [...$entry, ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME => 'oidc_module.key'],
+            'faulty' => 'no array',
+        ]), valueAbstracts: new ValueAbstracts());
+
+        $this->assertCount(3, $sut->getVciMdocSignerKeyPairs());
+        $this->assertSame($directory . 'oidc_module.crt', $sut->getVciMdocSignerCertificateChainFilename(0));
+        $this->assertSame($directory . 'oidc_module.key', $sut->getVciMdocSignerCertificateChainFilename(1));
+        $this->assertSame('signer', $sut->getVciMdocSignerKeyPair(0)->getKeyPair()->getKeyId());
+        $this->assertSame('signer', $sut->getVciMdocSignerKeyPair(1)->getKeyPair()->getKeyId());
+
+        foreach ([2, 3] as $position) {
+            try {
+                $sut->getVciMdocSignerKeyPair($position);
+                $this->fail('The entry was taken.');
+            } catch (ConfigurationError $configurationError) {
+                $this->assertStringContainsString(
+                    sprintf('Document signer %d under "vci_mdoc_signer_key_pairs" is not', $position + 1),
+                    $configurationError->getMessage(),
+                );
+            }
+        }
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testMdocSignersHaveToBeAnArray(): void
+    {
+        $sut = $this->sut(
+            overrides: $this->withOption(ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS, 'signer.key'),
+        );
+
+        // Not SimpleSAMLphp's assertion, which the Credential Endpoint does not answer.
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('Option "vci_mdoc_signer_key_pairs" is not an array of document signers.');
+
+        $sut->getVciMdocSignerKeyPairs();
+    }
+
+
+    /**
+     * Its faults are logged, and one who takes a setting for the key itself must not find the key there.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('keyMaterialInAKeyPairProvider')]
+    public function testDoesNotRepeatTheKeyMaterialOfAKeyPairItRefuses(?string $setting, mixed $value): void
+    {
+        $entry = $setting === null ? $value : [...$this->vciSignatureKeyPairEntry(), $setting => $value];
+        $sut = $this->sut(
+            overrides: $this->withOption(ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS, [$entry]),
+            valueAbstracts: new ValueAbstracts(),
+        );
+
+        try {
+            $setting === ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME ?
+            $sut->getVciMdocSignerCertificateChainFilename(0) :
+            $sut->getVciMdocSignerKeyPair(0);
+        } catch (ConfigurationError $configurationError) {
+            $this->assertStringNotContainsString('4711', $configurationError->getMessage());
+
+            return;
+        }
+
+        $this->fail('The key pair was taken.');
+    }
+
+
+    /**
+     * @return array<string,array{?string,mixed}> The setting, or null for the key pair itself.
+     */
+    public static function keyMaterialInAKeyPairProvider(): array
+    {
+        return [
+            'a PEM as the private key file' => [
+                ModuleConfig::KEY_PRIVATE_KEY_FILENAME,
+                "-----BEGIN PRIVATE KEY-----\n4711\n-----END PRIVATE KEY-----",
+            ],
+            'a PEM without its line breaks' => [
+                ModuleConfig::KEY_PRIVATE_KEY_FILENAME,
+                '-----BEGIN EC PRIVATE KEY-----Proc-Type: 4,ENCRYPTED 4711-----END EC PRIVATE KEY-----',
+            ],
+            'a JWK as the private key file' => [ModuleConfig::KEY_PRIVATE_KEY_FILENAME, '{"kty":"EC","d":"4711"}'],
+            'a JWK as an array' => [ModuleConfig::KEY_PRIVATE_KEY_FILENAME, ['kty' => 'EC', 'd' => '4711']],
+            'the private key as the public key file' => [
+                ModuleConfig::KEY_PUBLIC_KEY_FILENAME,
+                "-----BEGIN PRIVATE KEY-----\n4711\n-----END PRIVATE KEY-----",
+            ],
+            'the private key as an array in place of the public key file' => [
+                ModuleConfig::KEY_PUBLIC_KEY_FILENAME,
+                ['kty' => 'EC', 'd' => '4711'],
+            ],
+            'a key as the key ID' => [ModuleConfig::KEY_KEY_ID, ['kty' => 'EC', 'd' => '4711']],
+            'a password which is a number' => [ModuleConfig::KEY_PRIVATE_KEY_PASSWORD, 4711],
+            'the base64 of the private key alone' => [
+                ModuleConfig::KEY_PRIVATE_KEY_FILENAME,
+                'MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4711+/==',
+            ],
+            'the base64url of 32 octets as the public key file' => [
+                ModuleConfig::KEY_PUBLIC_KEY_FILENAME,
+                '4711_-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz',
+            ],
+            'a PEM with the private key as the certificate chain' => [
+                ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME,
+                "-----BEGIN PRIVATE KEY-----\n4711\n-----END PRIVATE KEY-----",
+            ],
+            'a JWK as an array in place of the certificate chain' => [
+                ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME,
+                ['kty' => 'EC', 'd' => '4711'],
+            ],
+            'a key in place of the key pair' => [null, '-----BEGIN PRIVATE KEY-----4711-----END PRIVATE KEY-----'],
+        ];
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testAnMdocSignerHasToHaveACertificateChain(): void
+    {
+        $sut = $this->sut(overrides: $this->withOption(
+            ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+            [$this->vciSignatureKeyPairEntry()],
+        ));
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'Unexpected value for "' . ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME . '" of document signer 1 under',
+        );
+
+        $sut->getVciMdocSignerCertificateChainFilename(0);
+    }
+
+
+    /**
+     * The trust anchors of the two uses of certificates have options of their own, and neither falls back to the other.
+     *
+     * @throws \Exception
+     */
+    public function testTheMdocTrustAnchorsAreNotThoseOfTheKeysWhichSignJwts(): void
+    {
+        $directory = dirname(__DIR__, 2) . '/cert/';
+        $sut = $this->sut(overrides: $this->withOption(
+            ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+            'oidc_module.crt',
+        ));
+
+        $this->assertSame($directory . 'oidc_module.crt', $sut->getVciMdocTrustAnchorsFilename());
+        $this->assertNull($sut->getVciIssuerTrustAnchorsFilename());
+
+        $sut = $this->sut(overrides: $this->withOption(
+            ModuleConfig::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME,
+            'oidc_module.crt',
+        ));
+
+        $this->assertNull($sut->getVciMdocTrustAnchorsFilename());
+    }
+
+
+    /**
+     * @throws \Exception
+     */
     public function testNoVciIssuerTrustAnchorsAreConfiguredByDefault(): void
     {
         $this->assertNull($this->sut()->getVciIssuerTrustAnchorsFilename());
@@ -5613,7 +5797,7 @@ class ModuleConfigTest extends TestCase
         $sut = $this->sut(overrides: $this->withOption(ModuleConfig::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME, 42));
 
         $this->expectException(ConfigurationError::class);
-        $this->expectExceptionMessage('Expected a non-empty string, got "42"');
+        $this->expectExceptionMessage('Expected a non-empty string, got "int"');
 
         $sut->getVciIssuerTrustAnchorsFilename();
     }

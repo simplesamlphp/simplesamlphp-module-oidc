@@ -181,6 +181,7 @@ services:
   # Reads and validates the certificate chains of the credential signing keys; the trust store of each validation is
   # written to the system's temporary directory.
   SimpleSAML\OpenID\X509: ~
+  SimpleSAML\OpenID\Cose: ~
   SimpleSAML\OpenID\Jws:
     factory: [ '@SimpleSAML\Module\oidc\Factories\JwsFactory', 'build' ]
   SimpleSAML\OpenID\OAuth2:

@@ -76,7 +76,10 @@ if you would rather use a locally trusted certificate.
 
 The certificates follow the ISO/IEC 18013-5 profiles as the OpenID conformance
 suite checks them. The document signer is provisional: its extended key usage is
-a placeholder, so expect to issue another one.
+a placeholder, so expect to issue another one. The configuration of the OP names
+it under `vci_mdoc_signer_key_pairs`, and its root under
+`vci_mdoc_trust_anchors_filename` (see
+[Document signers for mdoc credentials](3-oidc-configuration.md#document-signers-for-mdoc-credentials)).
 
 The document signer names a CRL at
 `http://op.local.stack-dev.cirrusidentity.com/mdoc-crl/`, which the OP container
@@ -125,6 +128,10 @@ docker run --name ssp-oidc-dev \
   --mount type=bind,source="$(pwd)/docker/ssp/oidc_module_vci_ec_p256_01.chain.pem",target=/var/simplesamlphp/cert/oidc_module_vci_ec_p256_01.chain.pem,readonly \
   --mount type=bind,source="$(pwd)/docker/ssp/oidc_module_vci_trust_anchors.pem",target=/var/simplesamlphp/cert/oidc_module_vci_trust_anchors.pem,readonly \
   --mount type=bind,source="$(pwd)/docker/ssp/oidc_module_vci_key_attestation_trust_anchors.pem",target=/var/simplesamlphp/cert/oidc_module_vci_key_attestation_trust_anchors.pem,readonly \
+  --mount type=bind,source="$(pwd)/docker/ssp/mdoc/active/oidc_module_vci_mdoc_ec_p256_01.pub",target=/var/simplesamlphp/cert/oidc_module_vci_mdoc_ec_p256_01.pub,readonly \
+  --mount type=bind,source="$(pwd)/docker/ssp/mdoc/active/oidc_module_vci_mdoc_ec_p256_01.key",target=/var/simplesamlphp/cert/oidc_module_vci_mdoc_ec_p256_01.key,readonly \
+  --mount type=bind,source="$(pwd)/docker/ssp/mdoc/active/oidc_module_vci_mdoc_ec_p256_01.chain.pem",target=/var/simplesamlphp/cert/oidc_module_vci_mdoc_ec_p256_01.chain.pem,readonly \
+  --mount type=bind,source="$(pwd)/docker/ssp/mdoc/active/oidc_module_vci_mdoc_trust_anchors.pem",target=/var/simplesamlphp/cert/oidc_module_vci_mdoc_trust_anchors.pem,readonly \
   --mount type=bind,source="$(pwd)/docker/apache-override.cf",target=/etc/apache2/sites-enabled/ssp-override.cf,readonly \
   -p 443:443 ssp-base:v2.5.3.1
 ```

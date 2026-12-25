@@ -1044,6 +1044,52 @@ checked; to stop trusting a CA, remove its root or the chains it issued. An
 intermediate CA can not be a trust anchor, since PHP's path validation accepts
 self-signed roots only.
 
+### Document signers for mdoc credentials
+
+A credential in the mdoc format (`mso_mdoc`) is signed by a document signer: a
+key with a certificate under a root CA of its own, called an IACA. No credential
+configuration can use that format, so these options only prepare for it.
+
+`OPTION_VCI_MDOC_SIGNER_KEY_PAIRS` lists the document signers, in the format of
+`OPTION_VCI_SIGNATURE_KEY_PAIRS`. Each needs a certificate chain
+(`KEY_CERTIFICATE_CHAIN_FILENAME`): the certificate of the key first, then that of
+each intermediate CA, without the root. Name the roots in
+`OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME`, a PEM file of self-signed root
+certificates.
+
+```php
+ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => [
+    [
+        ModuleConfig::KEY_ALGORITHM => \SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum::ES256,
+        ModuleConfig::KEY_PRIVATE_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.key',
+        ModuleConfig::KEY_PUBLIC_KEY_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.pub',
+        ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME => 'oidc_module_vci_mdoc_ec_p256_01.chain.pem',
+    ],
+],
+ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME => 'oidc_module_vci_mdoc_trust_anchors.pem',
+```
+
+These differ from the keys which sign JWTs in a few ways:
+
+- The algorithm is `ES256`, `ES384`, `ES512` or `EdDSA` with an Ed25519 key, each
+  with a key on its own curve.
+- The keys are not published, neither in the JWKS nor in the DID document, since
+  a credential carries the certificates of its signer. An entry is needed only
+  for as long as it signs, and two entries may have the same key or key ID.
+- The two kinds of certificates have separate trust anchors, so that one issued
+  for the one use is never taken for the other. Use separate keys as well.
+
+The first entry signs. To replace it, add the new one after it, look at the
+configuration screen, and then move it to the front. A fault in an entry which
+does not sign stops nothing.
+
+A document signer is validated as the chains above are, and its certificate has to
+be one of the private key. The Verifiable Credential configuration screen also
+lists what verifiers may refuse in a certificate which validates: it goes by what
+the OpenID Foundation conformance suite checks, such as critical key usage
+extensions, a validity of 457 days at most, and a CRL distribution point.
+Revocation is not checked: to stop using a signer, remove its entry.
+
 ### Keeping the `https` identity resolvable
 
 A verifier discovers the key set by inserting `.well-known/jwt-vc-issuer` into
