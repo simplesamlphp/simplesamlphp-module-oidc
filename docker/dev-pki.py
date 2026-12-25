@@ -266,8 +266,9 @@ class Root:
 class MdocPki:
     def __init__(self, pki, signers, crls):
         self.roots_directory = os.path.join(pki, "mdoc")
-        self.signers_directory = signers
-        self.active_link = os.path.join(signers, "active")
+        # Without links, as active_signer() gives the active one, which is compared with what is in here.
+        self.signers_directory = os.path.realpath(signers)
+        self.active_link = os.path.join(self.signers_directory, "active")
         self.crls_directory = crls
 
     def run(self, force=False, renew_signer=False):

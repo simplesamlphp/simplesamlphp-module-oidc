@@ -28,7 +28,7 @@ CHECKPOINT = """#!/bin/sh
 [ "$1" = "$STOP_AT" ] && exit 1
 if [ "$1" = "$PAUSE_AT" ]; then
     touch "$PAUSE_DIR/paused"
-    while [ ! -e "$PAUSE_DIR/go" ]; do sleep 0.02; done
+    while [ -d "$PAUSE_DIR" ] && [ ! -e "$PAUSE_DIR/go" ]; do sleep 0.02; done
 fi
 exit 0
 """
@@ -434,21 +434,49 @@ class RunsTest(PkiTestCase):
         self.assertFalse(os.path.exists(crl))
         self.assert_signer(self.signer())
 
+    def test_an_expired_signer_stays_until_there_is_another_active_one(self):
+        """Also in a checkout reached by a link, where its path is not the one the active signer resolves to."""
+        for is_linked in (False, True):
+            with self.subTest(is_linked=is_linked):
+                self.docker = self.directory
+                self.generate("--force")
+                expired, roots = self.signer(), self.roots()
+                self.write_expired_certificate(expired)
+                if is_linked:
+                    self.docker = os.path.join(self.directory, "link")
+                    os.symlink(self.directory, self.docker)
+
+                # Stopped once the new one is issued; it would be stopped sooner if anything was removed before that.
+                self.generate(STOP_AT="signer-published", fails=True)
+                self.assertEqual(expired, self.signer())
+                self.assertTrue(os.path.isdir(expired))
+
+                self.generate(STOP_AT="name-taken-away")
+                self.assertNotEqual(expired, self.signer())
+                self.assert_signer(self.signer())
+                self.assertEqual(roots, self.roots())
+
+                self.generate()
+                self.assertFalse(os.path.exists(expired))
+
+    def write_expired_certificate(self, signer):
+        """One which expired yesterday, issued by itself: only its expiry is read."""
+        dev_pki = load_dev_pki()
+        key = os.path.join(signer, SIGNER + ".key")
+        dev_pki.write(key, dev_pki.new_key())
+        with dev_pki.Authority(["keyUsage = critical, digitalSignature"]) as authority:
+            dev_pki.write(os.path.join(signer, SIGNER + ".chain.pem"), authority.issue(
+                key, "expired", ["-selfsign", "-keyfile", key], dev_pki.now() - 3 * dev_pki.DAY, 2))
+
     def test_a_removal_which_was_stopped_does_not_stop_the_next_run(self):
         self.generate()
         old_root = self.roots()[0]
         self.generate("--force")
         with open(self.path("vci-pki", "mdoc", old_root, "signers-not-after"), "w", encoding="ascii") as file:
             file.write("1\n")
-        # A signer which expired yesterday, issued by itself: only its expiry is read.
-        dev_pki = load_dev_pki()
         expired = self.path("ssp", "mdoc", "20200101T000000Z-00000000")
         os.mkdir(expired)
-        key = os.path.join(expired, SIGNER + ".key")
-        dev_pki.write(key, dev_pki.new_key())
-        with dev_pki.Authority(["keyUsage = critical, digitalSignature"]) as authority:
-            dev_pki.write(os.path.join(expired, SIGNER + ".chain.pem"), authority.issue(
-                key, "expired", ["-selfsign", "-keyfile", key], dev_pki.now() - 3 * dev_pki.DAY, 2))
+        self.write_expired_certificate(expired)
 
         for left in (self.path("ssp", "mdoc", "old-" + os.path.basename(expired)),
                      self.path("vci-pki", "mdoc", "old-" + old_root)):
@@ -488,7 +516,8 @@ class RunsTest(PkiTestCase):
         self.generate()
         number = self.crl_number(self.signer())
         go = os.path.join(self.directory, "go")
-        holder = self.start("--shared", "--", "sh", "-c", 'touch "$PAUSE_DIR/paused"; while [ ! -e "$PAUSE_DIR/go" ]; '
+        holder = self.start("--shared", "--", "sh", "-c", 'touch "$PAUSE_DIR/paused"; '
+                            'while [ -d "$PAUSE_DIR" ] && [ ! -e "$PAUSE_DIR/go" ]; '
                             "do sleep 0.02; done", command=("run-locked",))
         wait_for(lambda: os.path.exists(os.path.join(self.directory, "paused")), holder)
         self.finish(self.start("--shared", "--", "true", command=("run-locked",)))
@@ -507,7 +536,8 @@ class RunsTest(PkiTestCase):
             with self.subTest(options):
                 paused, go = os.path.join(self.directory, "paused"), os.path.join(self.directory, "go")
                 holder = self.start(*options, "--", "sh", "-c", 'touch "$PAUSE_DIR/paused"; '
-                                    'while [ ! -e "$PAUSE_DIR/go" ]; do sleep 0.02; done', command=("run-locked",))
+                                    'while [ -d "$PAUSE_DIR" ] && [ ! -e "$PAUSE_DIR/go" ]; '
+                                    "do sleep 0.02; done", command=("run-locked",))
                 wait_for(lambda: os.path.exists(paused), holder)
                 holder.kill()
                 holder.wait(20)
@@ -688,7 +718,8 @@ class WithOpTest(CheckoutTestCase):
 
         first = start("first", self.command("--", "sh", "-c", 'echo $PPID > "$PAUSE_DIR/parent"; '
                                             'touch "$PAUSE_DIR/paused"; '
-                                            'while [ ! -e "$PAUSE_DIR/go" ]; do sleep 0.02; done'))
+                                            'while [ -d "$PAUSE_DIR" ] && [ ! -e "$PAUSE_DIR/go" ]; '
+                                            "do sleep 0.02; done"))
         wait_for(lambda: os.path.exists(os.path.join(self.directory, "paused")), first)
         if kill:
             with open(os.path.join(self.directory, "parent"), encoding="ascii") as file:
