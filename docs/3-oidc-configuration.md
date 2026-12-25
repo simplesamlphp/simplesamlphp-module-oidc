@@ -1509,9 +1509,10 @@ requires `openid`, since its response types deliver an ID token.
 
 The UserInfo endpoint refuses any access token without the `openid` scope in
 the same way, whatever this option says, so also one a refresh narrowed to
-scopes without it. A token of the OpenID4VCI authorization code flow, which
-need not carry the scope, is the exception. A token of the pre-authorized code
-flow is refused whatever its scopes: no user authenticated for it, and it is
+scopes without it, and a token of the OpenID4VCI authorization code flow which
+was not granted it: such a token is for the credentials. The `claims` request
+parameter is ignored without the scope as well. A token of the pre-authorized
+code flow is refused whatever its scopes: no user authenticated for it, and it is
 about the attributes its Credential Offer was made with, not about the user
 record it names.
 
@@ -2151,7 +2152,10 @@ adds nothing.
 **Access token claims** (`access_token_claims`) are the user claims placed in
 the JWT access token in addition to `sub` and the identity claims. A claim
 listed here is placed in the token only when a granted scope carries it, so
-the token never says more than the UserInfo endpoint would for the same grant;
+the token never says more than the UserInfo endpoint would for the same grant
+(a credential configuration granted for [the credential
+alone](1-oidc.md#note-on-openid-for-verifiable-credential-issuance-openid4vci-support)
+carries none);
 the `claims` request parameter (OpenID Connect Core 1.0 section 5.5) targets
 the ID token and the UserInfo endpoint and does not authorise a claim for the
 access token. Keep the list short: the access token is a bearer credential
@@ -2337,6 +2341,14 @@ Additional OIDC data in the state:
 - \['Oidc'\]\['OpenIdProviderMetadata'\]
 - \['Oidc'\]\['RelyingPartyMetadata'\]
 - \['Oidc'\]\['AuthorizationRequestParameters'\]
+
+The authorization request itself, as the module validated it, is under
+\['authorizationRequest'\]. A filter which asks the End-User to consent to
+credentials has to read it: the parameters above leave out
+`authorization_details`, and a credential configuration may be requested by
+those alone. `getScopes()` has every configuration requested, either way, and
+`getAuthorizationDetails()` the details, with the claims a wallet selects in
+their `claims` (all of a configuration's when a detail has none).
 
 A filter which lets the End-User cancel ends the authentication with
 SimpleSAMLphp's `\SimpleSAML\Error\UserAborted`: thrown from `process()`, or,

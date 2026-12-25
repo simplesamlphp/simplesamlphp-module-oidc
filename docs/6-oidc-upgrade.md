@@ -1010,8 +1010,11 @@ since it answers for tokens obtained by an OpenID Connect request (OpenID
 Connect Core 1.0 section 5.3). Before the new
 `plain_oauth2_authorization_code_enabled` option, such a token came only from a
 refresh request which narrowed the scopes to leave `openid` out; it used to get
-the claims of its remaining scopes. A token of an OpenID4VCI flow is answered
-as before.
+the claims of its remaining scopes.
+- An attribute translated to a claim named as one the ID token states itself
+(`acr`, `nonce`, `auth_time`, `sid` and the like) no longer replaces that claim
+in the ID token. The attribute's value is still used when the token has no such
+claim of its own, for example `acr` after a login which reported none.
 - The token endpoint and the end session endpoint now read a request's
 parameters as it sends them: a `request` parameter (a Request Object) in one
 is ignored, as a parameter they do not recognize is (RFC 6749 section 3.2 for

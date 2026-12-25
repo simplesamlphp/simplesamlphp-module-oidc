@@ -894,7 +894,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
                 bound_redirect_uri,
                 issuer_state,
                 offer_claims,
-                offer_id
+                offer_id,
+                credential_only_scopes
                 ) "
             . "VALUES (
                           :id,
@@ -911,7 +912,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
                           :bound_redirect_uri,
                           :issuer_state,
                           :offer_claims,
-                          :offer_id
+                          :offer_id,
+                          :credential_only_scopes
                           )",
             $this->getTableName(),
         );
@@ -934,7 +936,8 @@ class AccessTokenRepository extends AbstractDatabaseRepository implements Access
                 . "requested_claims = :requested_claims, flow_type = :flow_type, " .
             "authorization_details = :authorization_details, bound_client_id = :bound_client_id, " .
             "bound_redirect_uri = :bound_redirect_uri, issuer_state = :issuer_state, " .
-            "offer_claims = :offer_claims, offer_id = :offer_id WHERE id = :id",
+            "offer_claims = :offer_claims, offer_id = :offer_id, " .
+            "credential_only_scopes = :credential_only_scopes WHERE id = :id",
             $this->getTableName(),
         );
 

@@ -62,6 +62,7 @@ use SimpleSAML\Module\oidc\Server\Validators\DpopProofVerifier;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\PreAuthorizedCodeClient;
@@ -1097,12 +1098,12 @@ class PreAuthCodeGrantTest extends TestCase
             ->method('resolve')
             ->with($isTheOfferUser)
             ->willReturn('holder-subject');
-        // The claims released next to the subject are those the granted scopes carry.
+        // The offer supplied the scopes, and they release no claims next to the subject.
         $this->accessTokenClaimsResolverMock->expects($holder === null ? $this->never() : $this->once())
             ->method('resolve')
             ->with(
                 $isTheOfferUser,
-                $this->callback(fn(array $scopes): bool => $this->scopeIdentifiers($scopes) === [self::OFFERED]),
+                [],
             )
             ->willReturn([]);
         $accessToken = $this->createMock(AccessTokenEntity::class);
@@ -1126,6 +1127,8 @@ class PreAuthCodeGrantTest extends TestCase
                 array $userClaims,
                 ?string $dpopJkt = null,
                 ?array $offerClaims = null,
+                ?string $offerId = null,
+                array $credentialOnlyScopes = [],
             ) use (
                 &$tokenData,
                 $accessToken,
@@ -1147,6 +1150,7 @@ class PreAuthCodeGrantTest extends TestCase
                     'subject',
                     'userClaims',
                     'offerClaims',
+                    'credentialOnlyScopes',
                 );
 
                 return $accessToken;
@@ -1185,6 +1189,7 @@ class PreAuthCodeGrantTest extends TestCase
         $this->assertSame($holder === null ? null : 'holder-subject', $tokenData['subject']);
         $this->assertSame([], $tokenData['userClaims']);
         $this->assertSame($offerClaims, $tokenData['offerClaims']);
+        $this->assertSame([self::OFFERED], $tokenData['credentialOnlyScopes']);
         $this->assertSame([$this->requestMock], $emitted);
         $this->assertLogged(
             'notice',
@@ -2005,6 +2010,7 @@ class PreAuthCodeGrantTest extends TestCase
             $this->credentialOfferRepositoryMock,
             $issuanceContext ?? new IssuanceContext(),
             new ClaimsSelector(),
+            $this->createStub(RequestedClaimsFilter::class),
             $this->txCodeAttemptLimiterMock,
         );
         $grant->setScopeRepository(

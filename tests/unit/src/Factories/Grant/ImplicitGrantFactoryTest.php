@@ -22,6 +22,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Services\IdTokenBuilder;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
@@ -31,7 +32,7 @@ use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
  *
  * `routing/services/services.yml` names `build` as the factory of the ImplicitGrant service, which the
  * AuthorizationServerFactory takes in its constructor; nothing else calls it. The factory's whole job is to
- * hand the grant its nine collaborators and the configured access token lifetime. That lifetime is the
+ * hand the grant its collaborators and the configured access token lifetime. That lifetime is the
  * grant's own: the implicit grant issues its tokens at the authorization endpoint, where no server hands it
  * one, so what the factory gives its constructor is what its tokens get.
  *
@@ -65,6 +66,8 @@ class ImplicitGrantFactoryTest extends TestCase
 
     protected MockObject $responseModeResolverMock;
 
+    protected MockObject $requestedClaimsFilterMock;
+
     protected DateInterval $accessTokenDuration;
 
 
@@ -85,6 +88,7 @@ class ImplicitGrantFactoryTest extends TestCase
         $this->subjectResolverMock = $this->createMock(SubjectResolver::class);
         $this->accessTokenClaimsResolverMock = $this->createMock(AccessTokenClaimsResolver::class);
         $this->responseModeResolverMock = $this->createMock(ResponseModeResolver::class);
+        $this->requestedClaimsFilterMock = $this->createMock(RequestedClaimsFilter::class);
     }
 
 
@@ -102,6 +106,7 @@ class ImplicitGrantFactoryTest extends TestCase
             $this->subjectResolverMock,
             $this->accessTokenClaimsResolverMock,
             $this->responseModeResolverMock,
+            $this->requestedClaimsFilterMock,
         );
     }
 
@@ -139,6 +144,7 @@ class ImplicitGrantFactoryTest extends TestCase
         $this->assertSame($this->accessTokenClaimsResolverMock, $this->propertyOf($grant, 'accessTokenClaimsResolver'));
         $this->assertSame($this->moduleConfigMock, $this->propertyOf($grant, 'moduleConfig'));
         $this->assertSame($this->responseModeResolverMock, $this->propertyOf($grant, 'responseModeResolver'));
+        $this->assertSame($this->requestedClaimsFilterMock, $this->propertyOf($grant, 'requestedClaimsFilter'));
     }
 
 

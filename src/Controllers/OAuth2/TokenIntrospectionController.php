@@ -325,7 +325,13 @@ class TokenIntrospectionController
             return null;
         }
 
-        $resourceOwner = $this->resolveResourceOwner($accessToken);
+        $accessTokenEntity = $this->resolveAccessTokenEntity($accessToken);
+
+        if ($accessTokenEntity === null) {
+            return null;
+        }
+
+        $resourceOwner = $this->resolveResourceOwner($accessTokenEntity);
 
         if ($resourceOwner === false) {
             return null;
@@ -389,14 +395,17 @@ class TokenIntrospectionController
         // The user claims of the released scopes, and only of those, so that a scope the decision took away can
         // not leave its claims behind. They are read from the resource owner's record as it is now: the claims
         // the UserInfo endpoint releases for the same token, from the same record, so a resource server learns the
-        // same about the user whichever endpoint it asks. A token of the pre-authorized code flow, which UserInfo
-        // refuses, releases the attributes of its Credential Offer instead (resolveResourceOwner()). The 'claims'
-        // request parameter (OpenID Connect Core 1.0 section 5.5) targets the ID token and the UserInfo endpoint
-        // and plays no part here, as it plays none in the access token's own user claims. Nothing is read from the
+        // same about the user whichever endpoint it asks. The 'claims' request parameter (OpenID Connect Core 1.0
+        // section 5.5) targets the ID token and the UserInfo endpoint and plays no part here, as it plays none in the
+        // access token's own user claims. Nothing is read from the
         // presented token: it is a snapshot taken when it was minted. A released identity claim which is not a
-        // non-empty string throws, and is answered as the OP's failure.
+        // non-empty string throws, and is answered as the OP's failure. A scope the token holds for the credentials
+        // alone releases none, as at the UserInfo endpoint; every scope of a pre-authorized code token is one.
         $userClaims = $resourceOwner instanceof UserEntity ?
-        $this->claimTranslatorExtractor->extract($releasedScopes, $resourceOwner->getClaims()) :
+        $this->claimTranslatorExtractor->extract(
+            array_values(array_diff($releasedScopes, $accessTokenEntity->getCredentialOnlyScopes())),
+            $resourceOwner->getClaims(),
+        ) :
         [];
 
         // The binding is the token's own. A custom scope can release a user claim named 'cnf' (ModuleConfig reserves
@@ -448,31 +457,18 @@ class TokenIntrospectionController
 
 
     /**
-     * The resource owner whose user claims an active access token releases, as their record is now.
+     * The record of an active access token. Null when it is gone, and the token is then not to be reported as active:
+     * the validator has already looked it up, so it went between the two reads.
      *
-     * A token of the pre-authorized code flow is about the attributes its Credential Offer was made with, which it
-     * carries (PreAuthCodeGrant), and never about the claims of the record it names: that may be an existing user's,
-     * holding that user's own. Its resource owner is a user built from the offer's attributes; the record still
-     * decides whether the user exists. A token stored before tokens carried the attributes releases none.
-     *
-     * Null for a token issued without a user (a client credentials token, a pre-authorized code with no holder).
-     * False when the token is not to be reported as active: its own record is gone, or its resource owner's is. The
-     * validator has already looked the token's record up, so the former only happens when the record went between
-     * the two reads. The latter is decided, not incidental: deleting a user deletes the tokens issued to them (the
-     * database cascades it), which is a revocation RFC 7662 section 4 has the authorization server "determine
-     * whether or not such a revocation has taken place"; a copy of the token's row in the protocol cache can answer
-     * for it until the token expires, and this is where that copy stops passing the token as active.
-     *
-     * @throws \Throwable When a record can not be read; not a verdict on the token, and answered as the OP's
-     * failure.
+     * @throws \Throwable When it can not be read; not a verdict on the token, and answered as the OP's failure.
      */
-    protected function resolveResourceOwner(ParsedJws $accessToken): UserEntity|false|null
+    protected function resolveAccessTokenEntity(ParsedJws $accessToken): ?AccessTokenEntity
     {
         $jti = $accessToken->getJwtId();
 
         // The validator refuses a token without one; a null here would mean it was not run.
         if (is_null($jti)) {
-            return false;
+            return null;
         }
 
         $accessTokenEntity = $this->accessTokenRepository->findById($jti);
@@ -485,8 +481,34 @@ class TokenIntrospectionController
                     $jti,
                 ),
             );
-            return false;
+            return null;
         }
+
+        return $accessTokenEntity;
+    }
+
+
+    /**
+     * The resource owner whose user claims an active access token releases, as their record is now.
+     *
+     * A token of the pre-authorized code flow is about the attributes its Credential Offer was made with, which it
+     * carries (PreAuthCodeGrant), and never about the claims of the record it names: that may be an existing user's,
+     * holding that user's own. Its resource owner is a user built from the offer's attributes; the record still
+     * decides whether the user exists. A token stored before tokens carried the attributes releases none.
+     *
+     * Null for a token issued without a user (a client credentials token, a pre-authorized code with no holder).
+     * False when the token is not to be reported as active, its resource owner's record being gone. That is decided,
+     * not incidental: deleting a user deletes the tokens issued to them (the database cascades it), which is a
+     * revocation RFC 7662 section 4 has the authorization server "determine whether or not such a revocation has taken
+     * place"; a copy of the token's row in the protocol cache can answer for it until the token expires, and this is
+     * where that copy stops passing the token as active.
+     *
+     * @throws \Throwable When a record can not be read; not a verdict on the token, and answered as the OP's
+     * failure.
+     */
+    protected function resolveResourceOwner(AccessTokenEntity $accessTokenEntity): UserEntity|false|null
+    {
+        $jti = $accessTokenEntity->getIdentifier();
 
         // Null for a token issued without a user; the entity keeps no empty identifier.
         $userIdentifier = $accessTokenEntity->getUserIdentifier();

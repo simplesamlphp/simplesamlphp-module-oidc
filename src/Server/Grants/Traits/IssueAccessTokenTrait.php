@@ -7,6 +7,7 @@ namespace SimpleSAML\Module\oidc\Server\Grants\Traits;
 use DateInterval;
 use DateTimeImmutable;
 use League\OAuth2\Server\Entities\ClientEntityInterface;
+use League\OAuth2\Server\Entities\ScopeEntityInterface;
 use League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException;
 use Psr\Http\Message\ServerRequestInterface;
 use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
@@ -69,6 +70,8 @@ trait IssueAccessTokenTrait
      * @param bool $storeInDatabase True to store the token in the database whatever the protocol cache options say
      * (AccessTokenRepositoryInterface::persistNewAccessTokenInDatabase()): the refresh grant's, issued once the old
      * refresh token is revoked.
+     * @param string[] $credentialOnlyScopes Those of the scopes which the token holds for the credentials alone, and
+     * which release no user claims (AccessTokenEntity::getCredentialOnlyScopes()).
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      * @throws \League\OAuth2\Server\Exception\UniqueTokenIdentifierConstraintViolationException
      */
@@ -92,6 +95,7 @@ trait IssueAccessTokenTrait
         bool $persist = true,
         ?DateTimeImmutable $expiresAt = null,
         bool $storeInDatabase = false,
+        array $credentialOnlyScopes = [],
     ): AccessTokenEntity {
         $maxGenerationAttempts = self::MAX_RANDOM_TOKEN_GENERATION_ATTEMPTS;
         $accessTokenRepository = $this->accessTokenRepository;
@@ -118,7 +122,11 @@ trait IssueAccessTokenTrait
 
             if ($user instanceof UserEntity) {
                 $subject ??= $this->subjectResolver->resolve($user);
-                $userClaims = $this->accessTokenClaimsResolver->resolve($user, $scopes);
+                $userClaims = $this->accessTokenClaimsResolver->resolve($user, array_filter(
+                    $scopes,
+                    static fn(ScopeEntityInterface $scope): bool =>
+                        !in_array($scope->getIdentifier(), $credentialOnlyScopes, true),
+                ));
             } else {
                 $this->loggerService->warning(
                     'Access token issued for a user whose record is not in storage: it carries no user claims, and ' .
@@ -149,6 +157,7 @@ trait IssueAccessTokenTrait
                     dpopJkt: $dpopJkt,
                     offerClaims: $offerClaims,
                     offerId: $offerId,
+                    credentialOnlyScopes: $credentialOnlyScopes,
                 );
                 if ($persist && $storeInDatabase) {
                     $accessTokenRepository->persistNewAccessTokenInDatabase($accessToken);

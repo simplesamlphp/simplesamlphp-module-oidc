@@ -94,6 +94,8 @@ class IdTokenBuilder
             ClaimsEnum::Sid->value => $sessionId,
         ], fn(mixed $value): bool => $value !== null && $value !== '');
 
+        $protocolClaims = $payload;
+
         // The rest of the 'openid' claim set is the configured identity claims (ModuleConfig::getIdentityClaims()),
         // which identify the End-User next to 'sub' and go wherever it goes: placed like 'sub', whatever the
         // client's claim-release setting below says, and kept for a falsy value (no filter) for the same reason.
@@ -109,7 +111,7 @@ class IdTokenBuilder
         // left to the UserInfo endpoint, and an attribute value of theirs which can not be converted must not fail
         // an ID token which does not carry them.
         $claims = $addClaimsFromScopes ?
-        $this->claimExtractor->extract($accessToken->getScopes(), $userEntity->getClaims()) :
+        $this->claimExtractor->extract($accessToken->getClaimScopes(), $userEntity->getClaims()) :
         [];
         $requestedClaims =  $accessToken->getRequestedClaims();
         $additionalClaims = $this->claimExtractor->extractAdditionalIdTokenClaims(
@@ -119,9 +121,12 @@ class IdTokenBuilder
         $claims = array_merge($additionalClaims, $claims);
 
         foreach ($claims as $claimName => $claimValue) {
+            // What the token itself states (its nonce, the acr of the authentication) is not for an attribute
+            // translated to a claim of the same name to replace.
             if (
                 is_string($claimName) &&
                 $claimName !== '' &&
+                !array_key_exists($claimName, $protocolClaims) &&
                 ($addClaimsFromScopes || array_key_exists($claimName, $additionalClaims))
             ) {
                 $payload[$claimName] = $claimValue;

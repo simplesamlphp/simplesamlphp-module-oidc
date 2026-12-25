@@ -26,6 +26,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 use ReflectionMethod;
@@ -38,6 +39,7 @@ use SimpleSAML\Module\oidc\Codebooks\FlowTypeEnum;
 use SimpleSAML\Module\oidc\Codebooks\ProtocolArtifactEnum;
 use SimpleSAML\Module\oidc\Entities\AccessTokenEntity;
 use SimpleSAML\Module\oidc\Entities\AuthCodeEntity;
+use SimpleSAML\Module\oidc\Entities\ClaimSetEntity;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\RefreshTokenEntityInterface;
 use SimpleSAML\Module\oidc\Entities\IssuerStateEntity;
@@ -95,7 +97,9 @@ use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Server\Validators\DpopProofVerifier;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
@@ -243,6 +247,8 @@ class AuthCodeGrantTest extends TestCase
     /** The issuance nonce of the grant the test builds. */
     private IssuanceContext $issuanceContext;
 
+    private ClaimTranslatorExtractor&Stub $claimTranslatorExtractorStub;
+
     /** @var mixed[]|null What AuthorizationDetailsRule answers for the token request. */
     private ?array $requestedAuthorizationDetails = null;
 
@@ -284,6 +290,7 @@ class AuthCodeGrantTest extends TestCase
         $this->authCodeRepositoryMock->method('isAuthCodeRevoked')
             ->willReturnCallback(fn(): bool => $this->codeShowsUse);
         $this->issuanceContext = new IssuanceContext();
+        $this->claimTranslatorExtractorStub = $this->createStub(ClaimTranslatorExtractor::class);
         $this->accessTokenRepositoryMock = $this->createMock(AccessTokenRepositoryInterface::class);
         $this->refreshTokenRepositoryMock = $this->createMock(RefreshTokenRepositoryInterface::class);
         $this->requestRulesManagerMock = $this->createMock(RequestRulesManager::class);
@@ -2852,6 +2859,30 @@ class AuthCodeGrantTest extends TestCase
         $this->assertSame($authorizationDetails, $request->getAuthorizationDetails());
     }
 
+
+    /**
+     * A configuration only an authorization detail names is granted for the credential alone. One the client asked for
+     * as a scope besides is not, and is granted once.
+     */
+    public function testHoldsAConfigurationOnlyADetailNamesForTheCredentialAlone(): void
+    {
+        $request = $this->validatedAuthorizationRequest(
+            scopes: [new ScopeEntity('openid'), new ScopeEntity('pid')],
+            ruleResults: [AuthorizationDetailsRule::class => [
+                self::detail('pid'),
+                self::detail('diploma'),
+                self::detail('diploma'),
+            ]],
+        );
+
+        $this->assertInstanceOf(AuthorizationRequest::class, $request);
+        $this->assertSame(['openid', 'pid', 'diploma'], array_map(
+            static fn(ScopeEntityInterface $scope): string => $scope->getIdentifier(),
+            $request->getScopes(),
+        ));
+        $this->assertSame(['diploma'], $request->getCredentialOnlyScopes());
+    }
+
     // Authorization request completion.
 
     public function testRefusesToCompleteAnAuthorizationRequestWithoutThisModulesUserEntity(): void
@@ -3240,6 +3271,9 @@ class AuthCodeGrantTest extends TestCase
     public function testACodeIssuedForAnAuthorizationRequestIsRedeemableAtTheTokenEndpoint(): void
     {
         $client = $this->clientMock();
+        $client->method('getScopes')->willReturn(['openid', 'email']);
+        $this->claimTranslatorExtractorStub->method('getClaimSet')
+            ->willReturnCallback(static fn(string $scope): ClaimSetEntity => new ClaimSetEntity($scope, [$scope]));
         $authCode = $this->expectAuthCodeToBeIssued($client);
 
         // Every optional field is populated. The reader skips a field it cannot find rather than failing,
@@ -4899,6 +4933,7 @@ class AuthCodeGrantTest extends TestCase
             $this->credentialOfferRepositoryMock,
             $this->issuanceContext,
             new ClaimsSelector(),
+            new RequestedClaimsFilter($this->claimTranslatorExtractorStub, $this->moduleConfigMock),
         );
 
         $grant->setEncryptionKey($this->encryptionKey);
@@ -5091,8 +5126,11 @@ class AuthCodeGrantTest extends TestCase
         ?array $authorizationDetails = null,
         ?DateTimeImmutable $clientCreatedAt = null,
         ?string $offerId = null,
+        array $credentialOnlyScopes = [],
+        array $clientScopes = [],
     ): AuthCodeEntity {
         $client = $this->createMock(ClientEntity::class);
+        $client->method('getScopes')->willReturn($clientScopes);
         $client->method('getIdentifier')->willReturn(self::CLIENT_ID);
         $client->method('getCreatedAt')->willReturn($clientCreatedAt);
         $client->method('isGeneric')->willReturn($isGeneric);
@@ -5114,6 +5152,7 @@ class AuthCodeGrantTest extends TestCase
             issuerState: $issuerState,
             dpopJkt: $dpopJkt,
             offerId: $offerId,
+            credentialOnlyScopes: $credentialOnlyScopes,
         );
 
         $this->authCodeRepositoryMock->method('findById')->willReturn($authCode);
@@ -5731,5 +5770,105 @@ class AuthCodeGrantTest extends TestCase
         foreach ($secrets as $secret) {
             $this->assertStringNotContainsString($secret, $logs);
         }
+    }
+
+
+    public function testRecordsTheScopesHeldForTheCredentialsAloneWithTheCode(): void
+    {
+        $authorizationRequest = $this->approvedAuthorizationRequest();
+        $authorizationRequest->setCredentialOnlyScopes(['diploma']);
+
+        $this->assertSame(['diploma'], $this->argumentsTheAuthCodeWasBuiltFrom($authorizationRequest)[17]);
+    }
+
+
+    /**
+     * What the token releases of the user beside the credentials follows what the client asked for itself: a scope
+     * held for the credentials alone gives the token no claims, and a claim asked for one by one is dropped when only
+     * such a scope, or one the token no longer grants, would allow it. A claim named as a protocol claim is no
+     * exception here, where it could only be a translated attribute.
+     *
+     * @param mixed[]|null $requestedDetails
+     * @param string[] $claimScopes
+     * @param string[] $claimNames
+     */
+    #[DataProvider('grantsWithRequestedClaims')]
+    public function testReleasesOnlyWhatTheClientAskedForItself(
+        array $scopes,
+        ?array $requestedDetails,
+        array $claimScopes,
+        array $credentialOnlyScopes,
+        ?array $claimNames,
+    ): void {
+        $this->moduleConfigMock->method('getVciEnabled')->willReturn(true);
+        $claimSets = ['profile' => ['name'], 'pid' => ['pid_claim'], 'diploma' => ['diploma_claim', 'acr']];
+        $this->claimTranslatorExtractorStub->method('getClaimSet')->willReturnCallback(
+            static fn(string $scope): ?ClaimSetEntity => isset($claimSets[$scope]) ?
+                new ClaimSetEntity($scope, $claimSets[$scope]) :
+                null,
+        );
+        $this->storedAuthCode(
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            authorizationDetails: [self::detail('diploma'), self::detail('pid')],
+            credentialOnlyScopes: ['diploma', 'not-granted'],
+            clientScopes: ['openid', 'profile', 'pid', 'diploma'],
+        );
+        $this->requestedAuthorizationDetails = $requestedDetails;
+        $this->userRepositoryMock->method('getUserEntityByIdentifier')
+            ->willReturn($this->createStub(UserEntity::class));
+        $this->accessTokenClaimsResolverMock->expects($this->once())->method('resolve')->with(
+            $this->anything(),
+            $this->callback(static fn(array $scopes): bool => array_values(array_map(
+                static fn(ScopeEntityInterface $scope): string => $scope->getIdentifier(),
+                $scopes,
+            )) === $claimScopes),
+        )->willReturn([]);
+        $this->expectAccessTokenToBeIssued();
+
+        $asked = array_fill_keys(['name', 'pid_claim', 'diploma_claim', 'acr', 'auth_time'], null);
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestFor($this->payload([
+                'scopes' => $scopes,
+                'claims' => ['userinfo' => $asked, 'id_token' => $asked],
+            ])),
+            $this->responseType(),
+            new DateInterval('PT5M'),
+        );
+
+        $this->assertSame($credentialOnlyScopes, $this->accessTokenFactoryArguments[18]);
+        $left = $claimNames === null ? null : array_fill_keys($claimNames, null);
+        $this->assertSame(
+            $left === null ? null : ['userinfo' => $left, 'id_token' => $left],
+            $this->accessTokenFactoryArguments[6],
+        );
+    }
+
+
+    public static function grantsWithRequestedClaims(): array
+    {
+        return [
+            'a scope the client asked for beside one it did not' => [
+                ['openid', 'pid', 'diploma'],
+                null,
+                ['openid', 'pid'],
+                ['diploma'],
+                ['name', 'pid_claim', 'auth_time'],
+            ],
+            'the scope it asked for is given up at the token endpoint' => [
+                ['openid', 'pid', 'diploma'],
+                [self::detail('diploma')],
+                ['openid'],
+                ['diploma'],
+                ['name', 'auth_time'],
+            ],
+            'the one it did not ask for is given up' => [
+                ['openid', 'pid', 'diploma'],
+                [self::detail('pid')],
+                ['openid', 'pid'],
+                [],
+                ['name', 'pid_claim', 'auth_time'],
+            ],
+            'without openid' => [['pid', 'diploma'], null, ['pid'], ['diploma'], null],
+        ];
     }
 }

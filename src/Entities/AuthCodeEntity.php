@@ -38,6 +38,7 @@ class AuthCodeEntity implements AuthCodeEntityInterface, MementoInterface
      * issuer state the authorization request of an issuance flow followed (IssuerStateRule), which tells a state found
      * nowhere apart at the token endpoint while states are kept in the cache only; null for any other code, and for
      * one stored before codes named their offer.
+     * @param string[] $credentialOnlyScopes See getCredentialOnlyScopes(). Empty for one stored before it was recorded.
      */
     public function __construct(
         string $id,
@@ -57,6 +58,7 @@ class AuthCodeEntity implements AuthCodeEntityInterface, MementoInterface
         protected readonly ?string $dpopJkt = null,
         protected readonly ?array $offerClaims = null,
         protected readonly ?string $offerId = null,
+        protected readonly array $credentialOnlyScopes = [],
     ) {
         if ($id === '') {
             throw new InvalidArgumentException('Authorization code identifier cannot be empty.');
@@ -101,6 +103,9 @@ class AuthCodeEntity implements AuthCodeEntityInterface, MementoInterface
                 json_encode($this->offerClaims, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) :
                 null,
             'offer_id' => $this->offerId,
+            'credential_only_scopes' => $this->credentialOnlyScopes === [] ?
+                null :
+                json_encode($this->credentialOnlyScopes, JSON_THROW_ON_ERROR),
         ];
     }
 
@@ -162,5 +167,17 @@ class AuthCodeEntity implements AuthCodeEntityInterface, MementoInterface
     public function getOfferId(): ?string
     {
         return $this->offerId;
+    }
+
+
+    /**
+     * The scopes held for the credentials alone: credential configurations the client did not ask for as scopes, but
+     * by authorization details, or which a Credential Offer offered. They release no user claims.
+     *
+     * @return string[]
+     */
+    public function getCredentialOnlyScopes(): array
+    {
+        return $this->credentialOnlyScopes;
     }
 }

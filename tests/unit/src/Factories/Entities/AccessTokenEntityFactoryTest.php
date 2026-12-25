@@ -66,6 +66,10 @@ class AccessTokenEntityFactoryTest extends TestCase
 
     protected const string ISSUER_STATE = 'issuer-state-value';
 
+    protected const array CREDENTIAL_ONLY_SCOPES = ['ResearchCredential', '42'];
+
+    protected const string CREDENTIAL_ONLY_SCOPES_JSON = '["ResearchCredential","42"]';
+
     protected const string OFFER_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
 
     protected const string SUBJECT = 'resolved-subject';
@@ -160,6 +164,7 @@ class AccessTokenEntityFactoryTest extends TestCase
             'dpopJkt' => self::DPOP_JKT,
             'offerClaims' => self::OFFER_CLAIMS,
             'offerId' => self::OFFER_ID,
+            'credentialOnlyScopes' => self::CREDENTIAL_ONLY_SCOPES,
         ];
     }
 
@@ -190,6 +195,7 @@ class AccessTokenEntityFactoryTest extends TestCase
                 'issuer_state' => self::ISSUER_STATE,
                 'offer_claims' => self::OFFER_CLAIMS_JSON,
                 'offer_id' => self::OFFER_ID,
+                'credential_only_scopes' => self::CREDENTIAL_ONLY_SCOPES_JSON,
                 'client' => $this->clientMock,
             ],
             $overrides,
@@ -230,6 +236,7 @@ class AccessTokenEntityFactoryTest extends TestCase
         // Persisted, unlike the subject and the user claims: the Credential Endpoint reads it from storage.
         $this->assertSame(self::OFFER_CLAIMS, $entity->getOfferClaims());
         $this->assertSame(self::OFFER_ID, $entity->getOfferId());
+        $this->assertSame(self::CREDENTIAL_ONLY_SCOPES, $entity->getCredentialOnlyScopes());
     }
 
 
@@ -323,6 +330,7 @@ class AccessTokenEntityFactoryTest extends TestCase
         $this->assertNull($entity->getIssuerState());
         $this->assertNull($entity->getOfferClaims());
         $this->assertNull($entity->getOfferId());
+        $this->assertSame([], $entity->getCredentialOnlyScopes());
         $this->assertNull($entity->getSubject());
         $this->assertSame([], $entity->getUserClaims());
         $this->assertNull($entity->getDpopJkt());
@@ -748,6 +756,7 @@ class AccessTokenEntityFactoryTest extends TestCase
             'issuer_state' => ['issuer_state', 'getIssuerState', null],
             'offer_claims' => ['offer_claims', 'getOfferClaims', null],
             'offer_id' => ['offer_id', 'getOfferId', null],
+            'credential_only_scopes' => ['credential_only_scopes', 'getCredentialOnlyScopes', []],
         ];
     }
 
@@ -839,5 +848,18 @@ class AccessTokenEntityFactoryTest extends TestCase
         $this->expectException(JsonException::class);
 
         $this->sut()->fromState($this->row(['offer_claims' => '{"uid":']));
+    }
+
+
+    /**
+     * As the offer's attributes: read as none, the scopes would release the claims they are to withhold.
+     */
+    #[DataProvider('offerClaimsNotDecodingToAnArrayProvider')]
+    public function testFromStateRejectsCredentialOnlyScopesWhichDoNotDecodeToAnArray(mixed $value): void
+    {
+        $this->assertServerError(
+            'Invalid Access Token Entity state: credential only scopes',
+            fn() => $this->sut()->fromState($this->row(['credential_only_scopes' => $value])),
+        );
     }
 }

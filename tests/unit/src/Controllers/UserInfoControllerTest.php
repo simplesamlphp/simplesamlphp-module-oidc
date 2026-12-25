@@ -758,18 +758,36 @@ class UserInfoControllerTest extends TestCase
 
 
     /**
-     * A token of the OpenID4VCI authorization code flow need not carry the openid scope, and is answered as before:
-     * a user authenticated for it.
+     * A token of the OpenID4VCI authorization code flow need not carry the openid scope, and is for the credentials
+     * then: what the wallet may be told of the user was settled by its request for them.
      */
-    public function testAnswersATokenOfTheCredentialAuthorizationCodeFlowWithoutTheOpenIdScope(): void
+    public function testRefusesATokenOfTheCredentialAuthorizationCodeFlowWithoutTheOpenIdScope(): void
     {
+        $this->userRepositoryMock->expects($this->never())->method('getUserEntityByIdentifier');
+
         $response = $this->userInfoResponseFor(['ResearchCredential'], FlowTypeEnum::VciAuthorizationCode, 'Bearer');
 
-        $this->assertSame(200, $response->getStatusCode());
-        $this->assertSame(
-            ['email' => 'userid@localhost.localdomain', 'sub' => 'the-subject'],
-            json_decode((string)$response->getContent(), true, 512, JSON_THROW_ON_ERROR),
+        $this->assertSame(403, $response->getStatusCode());
+        $this->assertStringNotContainsString('userid@localhost.localdomain', (string)$response->getContent());
+    }
+
+
+    /**
+     * With the openid scope it is answered, but a scope it holds for the credentials alone releases no claims.
+     */
+    public function testReleasesNoClaimsForAScopeHeldForTheCredentialsAlone(): void
+    {
+        $this->accessTokenEntityMock->method('getCredentialOnlyScopes')->willReturn(['added']);
+        $this->claimTranslatorExtractorMock->expects($this->once())->method('extract')
+            ->with(['openid', 'requested'], ['uid' => ['userid']]);
+
+        $response = $this->userInfoResponseFor(
+            ['openid', 'added', 'requested'],
+            FlowTypeEnum::VciAuthorizationCode,
+            'Bearer',
         );
+
+        $this->assertSame(200, $response->getStatusCode());
     }
 
 

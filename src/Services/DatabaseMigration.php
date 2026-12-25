@@ -338,6 +338,11 @@ class DatabaseMigration
             $this->version20261221000001();
             $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261221000001')");
         }
+
+        if (!in_array('20261225000001', $versions, true)) {
+            $this->version20261225000001();
+            $this->database->write("INSERT INTO $versionsTablename (version) VALUES ('20261225000001')");
+        }
     }
 
 
@@ -1663,6 +1668,30 @@ EOT
             'DELETE FROM ' . $this->database->applyPrefix(RefreshTokenRepository::TABLE_NAME) .
             " WHERE access_token_id NOT IN (SELECT id FROM $accessTokenTableName)",
         );
+    }
+
+
+    /**
+     * An authorization code and an access token record, as a JSON list, which of their scopes they hold for the
+     * credentials alone: credential configurations the client did not ask for as scopes, which release no user claims.
+     * One stored before has none (NULL). Each column is guarded by hasColumn() so that a run interrupted before its
+     * version was recorded can be repeated (see version20260801000004()).
+     */
+    private function version20261225000001(): void
+    {
+        foreach ([AuthCodeRepository::TABLE_NAME, AccessTokenRepository::TABLE_NAME] as $table) {
+            $tableName = $this->database->applyPrefix($table);
+
+            if ($this->hasColumn($tableName, 'credential_only_scopes')) {
+                continue;
+            }
+
+            $this->database->write(<<< EOT
+            ALTER TABLE {$tableName}
+                ADD credential_only_scopes TEXT NULL
+EOT
+                ,);
+        }
     }
 
 

@@ -48,6 +48,8 @@ class DatabaseMigrationTest extends TestCase
 
     protected const string ORPHANED_CLIENT_ROWS_VERSION = '20261221000001';
 
+    protected const string CREDENTIAL_ONLY_SCOPES_VERSION = '20261225000001';
+
 
     protected Database $database;
 
@@ -713,5 +715,40 @@ class DatabaseMigrationTest extends TestCase
         )->fetchAll(PDO::FETCH_ASSOC);
 
         return implode("\n", array_column($rows, 'detail'));
+    }
+
+
+    /**
+     * Codes and tokens get the column, and a run interrupted between the two is completed by the next.
+     *
+     * @throws \Exception
+     */
+    public function testAddsTheCredentialOnlyScopesColumnAnInterruptedRunLeftOut(): void
+    {
+        $migration = new DatabaseMigration($this->database);
+        $migration->migrate();
+
+        $columnOf = fn(string $table): array => $this->database->read(
+            "SELECT name FROM pragma_table_info('" . $this->database->applyPrefix($table) . "') " .
+            "WHERE name = 'credential_only_scopes'",
+        )->fetchAll(PDO::FETCH_COLUMN);
+
+        $this->assertSame(['credential_only_scopes'], $columnOf(AuthCodeRepository::TABLE_NAME));
+        $this->assertSame(['credential_only_scopes'], $columnOf(AccessTokenRepository::TABLE_NAME));
+
+        $this->database->write(
+            'ALTER TABLE ' . $this->database->applyPrefix(AccessTokenRepository::TABLE_NAME) .
+            ' DROP COLUMN credential_only_scopes',
+        );
+        $this->database->write(
+            'DELETE FROM ' . $this->database->applyPrefix('oidc_migration_versions') . ' WHERE version = :version',
+            ['version' => self::CREDENTIAL_ONLY_SCOPES_VERSION],
+        );
+
+        $migration->migrate();
+
+        $this->assertTrue($migration->isMigrated());
+        $this->assertSame(['credential_only_scopes'], $columnOf(AuthCodeRepository::TABLE_NAME));
+        $this->assertSame(['credential_only_scopes'], $columnOf(AccessTokenRepository::TABLE_NAME));
     }
 }

@@ -61,6 +61,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Services\IdTokenBuilder;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
@@ -127,6 +128,8 @@ class ImplicitGrantTest extends TestCase
     protected SubjectResolver&MockObject $subjectResolverMock;
 
     protected AccessTokenClaimsResolver&MockObject $accessTokenClaimsResolverMock;
+
+    protected RequestedClaimsFilter&MockObject $requestedClaimsFilterMock;
 
     protected DateInterval $accessTokenTtl1h;
 
@@ -196,6 +199,7 @@ class ImplicitGrantTest extends TestCase
         $this->userRepositoryMock = $this->createMock(UserRepository::class);
         $this->subjectResolverMock = $this->createMock(SubjectResolver::class);
         $this->accessTokenClaimsResolverMock = $this->createMock(AccessTokenClaimsResolver::class);
+        $this->requestedClaimsFilterMock = $this->createMock(RequestedClaimsFilter::class);
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
 
@@ -238,6 +242,7 @@ class ImplicitGrantTest extends TestCase
             $this->accessTokenClaimsResolverMock,
             $this->moduleConfigMock,
             $this->responseModeResolver(),
+            $this->requestedClaimsFilterMock,
         );
 
         $implicitGrant->setScopeRepository($scopeRepository);
@@ -1113,20 +1118,24 @@ class ImplicitGrantTest extends TestCase
 
 
     /**
-     * The rest of what the token is built from: the client it belongs to, the claims the request asked for --
-     * which is how a request for claims survives as far as the UserInfo endpoint -- and an expiry taken from
-     * the grant's own configured access token lifetime rather than from anything on the request.
+     * The rest of what the token is built from: the client it belongs to, the claims the request asked for which
+     * the scopes granted allow -- which is how a request for claims survives as far as the UserInfo endpoint -- and
+     * an expiry taken from the grant's own configured access token lifetime rather than from anything on the request.
      */
     public function testTheAccessTokenIsIssuedForTheClientTheRequestedClaimsAndTheConfiguredLifetime(): void
     {
         $client = $this->clientMock();
 
-        $this->scopesAreFinalizedAs(new ScopeEntity('openid'));
+        $this->scopesAreFinalizedAs(new ScopeEntity('openid'), new ScopeEntity('email'));
         $this->accessTokenIsIssued();
         $this->idTokenIsBuilt();
+        $this->requestedClaimsFilterMock->expects($this->once())
+            ->method('forGrant')
+            ->with(['userinfo' => ['email' => null, 'amr' => null]], $this->identicalTo($client), ['openid', 'email'])
+            ->willReturn(['userinfo' => ['email' => null]]);
 
         $authorizationRequest = $this->authorizationRequest(client: $client);
-        $authorizationRequest->setClaims(['userinfo' => ['email' => null]]);
+        $authorizationRequest->setClaims(['userinfo' => ['email' => null, 'amr' => null]]);
 
         // A lifetime which is not the one hour every other test here uses, so that issuance ignoring the
         // interval it was built with and hardcoding an hour would show up.

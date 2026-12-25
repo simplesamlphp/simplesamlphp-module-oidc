@@ -42,6 +42,7 @@ use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
@@ -83,6 +84,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
         CredentialOfferRepository $credentialOfferRepository,
         IssuanceContext $issuanceContext,
         ClaimsSelector $claimsSelector,
+        RequestedClaimsFilter $requestedClaimsFilter,
         protected readonly TxCodeAttemptLimiter $txCodeAttemptLimiter,
     ) {
         parent::__construct(
@@ -106,6 +108,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
             $credentialOfferRepository,
             $issuanceContext,
             $claimsSelector,
+            $requestedClaimsFilter,
         );
     }
 
@@ -449,6 +452,8 @@ class PreAuthCodeGrant extends AuthCodeGrant
             offerClaims: $offerClaims,
             offerId: $offerId,
             expiresAt: $accessTokenExpiresAt,
+            // The offer supplies every one of them, and the wallet asked for none.
+            credentialOnlyScopes: $this->identifiersOf($scopes),
         );
 
         // The offer's record is kept at least until the token expires. Should that fail, or the offer have been

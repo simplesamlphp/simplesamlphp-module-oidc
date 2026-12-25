@@ -61,6 +61,8 @@ class IdTokenBuilderTest extends TestCase
 
     protected MockObject $scopeEntityMock;
 
+    protected MockObject $claimScopeEntityMock;
+
     protected MockObject $subjectResolverMock;
 
 
@@ -97,7 +99,10 @@ class IdTokenBuilderTest extends TestCase
             ->willReturn($this->accessTokenExpiryDateTimeMock);
 
         $this->scopeEntityMock = $this->createMock(ScopeEntity::class);
+        $this->claimScopeEntityMock = $this->createMock(ScopeEntity::class);
         $this->accessTokenEntityMock->method('getScopes')->willReturn([$this->scopeEntityMock]);
+        // Not the scopes above, which may hold one that releases no claims.
+        $this->accessTokenEntityMock->method('getClaimScopes')->willReturn([$this->claimScopeEntityMock]);
     }
 
 
@@ -465,7 +470,7 @@ class IdTokenBuilderTest extends TestCase
         );
 
         $this->assertSame(
-            $addClaimsFromScopes ? [['openid'], [$this->scopeEntityMock]] : [['openid']],
+            $addClaimsFromScopes ? [['openid'], [$this->claimScopeEntityMock]] : [['openid']],
             $extractedFor,
         );
     }
@@ -604,5 +609,49 @@ class IdTokenBuilderTest extends TestCase
         $this->expectExceptionMessage('AccessTokenEntity must implement');
 
         $this->sut()->generateAccessTokenHash($accessTokenMock, 'RS256');
+    }
+
+
+    /**
+     * The acr is the authentication's and the nonce the request's: an attribute translated to a claim of that name
+     * takes the place of neither, whether a scope releases it or the request asks for it.
+     */
+    public function testWritesNoTranslatedClaimOverAProtocolClaim(): void
+    {
+        $this->userEntityMock->method('getIdentifier')->willReturn('raw-identifier');
+        $this->userEntityMock->method('getClaims')->willReturn(['uid' => ['raw-identifier']]);
+        $this->accessTokenEntityMock->method('getSubject')->willReturn('mapped-subject');
+        $this->stubOpenIdHelpers();
+
+        $this->claimTranslatorExtractorMock->method('extract')
+            ->willReturnCallback(fn(array $scopes): array => $scopes === ['openid'] ?
+                ['sub' => 'mapped-subject'] :
+                ['nonce' => 'from-an-attribute', 'email' => 'u1@example.org']);
+        $this->claimTranslatorExtractorMock->method('extractAdditionalIdTokenClaims')
+            ->willReturn(['acr' => 'from-an-attribute', 'name' => 'Firsty Lasty']);
+
+        $payloads = [];
+        $this->idTokenFactoryMock->expects($this->once())->method('fromData')
+            ->willReturnCallback(function (mixed $key, mixed $algorithm, array $payload) use (&$payloads): IdToken {
+                $payloads[] = $payload;
+
+                return $this->createStub(IdToken::class);
+            });
+
+        $this->sut()->buildFor(
+            $this->userEntityMock,
+            $this->accessTokenEntityMock,
+            true,
+            false,
+            'the-nonce',
+            null,
+            'the-acr',
+            null,
+        );
+
+        $this->assertSame('the-nonce', $payloads[0]['nonce']);
+        $this->assertSame('the-acr', $payloads[0]['acr']);
+        $this->assertSame('u1@example.org', $payloads[0]['email']);
+        $this->assertSame('Firsty Lasty', $payloads[0]['name']);
     }
 }

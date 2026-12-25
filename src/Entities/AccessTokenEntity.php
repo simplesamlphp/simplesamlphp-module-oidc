@@ -68,6 +68,7 @@ class AccessTokenEntity implements AccessTokenEntityInterface, EntityStringRepre
      * @param string|null $offerId The Credential Offer the token was minted for, copied from the pre-authorized code
      * or the issuer state it was redeemed with (PreAuthCodeGrant, AuthCodeGrant); the Credential Endpoint links the
      * credentials it buys to that offer. Null for a token of no offer.
+     * @param string[] $credentialOnlyScopes See getCredentialOnlyScopes(). Empty for one stored before it was recorded.
      */
     public function __construct(
         string $id,
@@ -90,6 +91,7 @@ class AccessTokenEntity implements AccessTokenEntityInterface, EntityStringRepre
         protected readonly ?string $dpopJkt = null,
         protected readonly ?array $offerClaims = null,
         protected readonly ?string $offerId = null,
+        protected readonly array $credentialOnlyScopes = [],
     ) {
         if ($id === '') {
             throw new InvalidArgumentException('Access token identifier cannot be empty.');
@@ -185,6 +187,9 @@ class AccessTokenEntity implements AccessTokenEntityInterface, EntityStringRepre
                 json_encode($this->offerClaims, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) :
                 null,
             'offer_id' => $this->offerId,
+            'credential_only_scopes' => $this->credentialOnlyScopes === [] ?
+                null :
+                json_encode($this->credentialOnlyScopes, JSON_THROW_ON_ERROR),
         ];
     }
 
@@ -327,5 +332,32 @@ class AccessTokenEntity implements AccessTokenEntityInterface, EntityStringRepre
     public function getOfferId(): ?string
     {
         return $this->offerId;
+    }
+
+
+    /**
+     * The scopes held for the credentials alone: credential configurations the client did not ask for as scopes, but
+     * by authorization details, or which a Credential Offer offered. They release no user claims.
+     *
+     * @return string[]
+     */
+    public function getCredentialOnlyScopes(): array
+    {
+        return $this->credentialOnlyScopes;
+    }
+
+
+    /**
+     * The scopes which release user claims, which is every other one.
+     *
+     * @return \League\OAuth2\Server\Entities\ScopeEntityInterface[]
+     */
+    public function getClaimScopes(): array
+    {
+        return array_values(array_filter(
+            $this->getScopes(),
+            fn(ScopeEntityInterface $scope): bool =>
+                !in_array($scope->getIdentifier(), $this->credentialOnlyScopes, true),
+        ));
     }
 }

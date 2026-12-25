@@ -44,6 +44,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Services\IdTokenBuilder;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
@@ -75,6 +76,7 @@ class ImplicitGrant extends OAuth2ImplicitGrant implements AuthorizationValidata
         AccessTokenClaimsResolver $accessTokenClaimsResolver,
         protected readonly ModuleConfig $moduleConfig,
         protected readonly ResponseModeResolver $responseModeResolver,
+        protected readonly RequestedClaimsFilter $requestedClaimsFilter,
     ) {
         parent::__construct($accessTokenTTL);
 
@@ -334,6 +336,20 @@ class ImplicitGrant extends OAuth2ImplicitGrant implements AuthorizationValidata
             $user->getIdentifier(),
         );
 
+        // The claims asked for one by one which the scopes granted still allow, as in the authorization code flow.
+        $client = $authorizationRequest->getClient();
+        $requestedClaims = $authorizationRequest->getClaims();
+        $requestedClaims = is_array($requestedClaims) && $client instanceof ClientEntityInterface ?
+        $this->requestedClaimsFilter->forGrant(
+            $requestedClaims,
+            $client,
+            array_values(array_map(
+                static fn(ScopeEntityInterface $scope): string => $scope->getIdentifier(),
+                $finalizedScopes,
+            )),
+        ) :
+        null;
+
         $responseParams = [
             'state' => $authorizationRequest->getState(),
         ];
@@ -350,7 +366,7 @@ class ImplicitGrant extends OAuth2ImplicitGrant implements AuthorizationValidata
             $user->getIdentifier(),
             $finalizedScopes,
             null,
-            $authorizationRequest->getClaims(),
+            $requestedClaims,
             user: $user,
             persist: $returnAccessToken,
         );

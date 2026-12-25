@@ -51,10 +51,10 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\QueryResponseMode;
 use SimpleSAML\Module\oidc\Services\AuthenticationService;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AuthenticatedOAuth2ClientResolver;
-use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\FederationCache;
 use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
@@ -72,7 +72,6 @@ class RequestRulesManagerFactory
         private readonly AuthenticationService $authenticationService,
         private readonly ScopeRepository $scopeRepository,
         private readonly CodeChallengeVerifiersRepository $codeChallengeVerifiersRepository,
-        private readonly ClaimTranslatorExtractor $claimTranslatorExtractor,
         private readonly RequestParamsResolver $requestParamsResolver,
         private readonly ClientEntityFactory $clientEntityFactory,
         private readonly Federation $federation,
@@ -91,6 +90,7 @@ class RequestRulesManagerFactory
         private readonly ClaimsDescriptionValidator $claimsDescriptionValidator,
         private readonly CredentialOfferRepository $credentialOfferRepository,
         private readonly ClaimsSelector $claimsSelector,
+        private readonly RequestedClaimsFilter $requestedClaimsFilter,
         private readonly ?FederationCache $federationCache = null,
     ) {
     }
@@ -181,7 +181,7 @@ class RequestRulesManagerFactory
                 $this->codeChallengeVerifiersRepository,
             ),
             new DpopJktRule($this->requestParamsResolver, $this->helpers),
-            new RequestedClaimsRule($this->requestParamsResolver, $this->helpers, $this->claimTranslatorExtractor),
+            new RequestedClaimsRule($this->requestParamsResolver, $this->helpers, $this->requestedClaimsFilter),
             new AddClaimsToIdTokenRule($this->requestParamsResolver, $this->helpers),
             new RequiredNonceRule($this->requestParamsResolver, $this->helpers),
             new ResponseTypeRule($this->requestParamsResolver, $this->helpers, $this->moduleConfig),

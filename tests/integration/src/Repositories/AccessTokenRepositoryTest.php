@@ -136,6 +136,7 @@ class AccessTokenRepositoryTest extends TestCase
             'issuer_state' => null,
             'offer_claims' => null,
             'offer_id' => null,
+            'credential_only_scopes' => null,
         ];
 
         $this->accessTokenEntityMock = $this->createMock(AccessTokenEntity::class);

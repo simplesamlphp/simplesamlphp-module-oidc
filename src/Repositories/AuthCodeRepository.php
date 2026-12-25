@@ -166,7 +166,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
                 issuer_state,
                 dpop_jkt,
                 offer_claims,
-                offer_id
+                offer_id,
+                credential_only_scopes
             ) VALUES (
                 :id,
                 :scopes,
@@ -184,7 +185,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
                 :issuer_state,
                 :dpop_jkt,
                 :offer_claims,
-                :offer_id
+                :offer_id,
+                :credential_only_scopes
             )
             EOS,
             $this->getTableName(),
@@ -1124,7 +1126,8 @@ class AuthCodeRepository extends AbstractDatabaseRepository implements AuthCodeR
                 issuer_state = :issuer_state,
                 dpop_jkt = :dpop_jkt,
                 offer_claims = :offer_claims,
-                offer_id = :offer_id
+                offer_id = :offer_id,
+                credential_only_scopes = :credential_only_scopes
             WHERE id = :id
 EOS
             ,

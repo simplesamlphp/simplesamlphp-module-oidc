@@ -14,6 +14,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeResolver;
 use SimpleSAML\Module\oidc\Services\IdTokenBuilder;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 
@@ -31,6 +32,7 @@ class ImplicitGrantFactory
         private readonly SubjectResolver $subjectResolver,
         private readonly AccessTokenClaimsResolver $accessTokenClaimsResolver,
         private readonly ResponseModeResolver $responseModeResolver,
+        private readonly RequestedClaimsFilter $requestedClaimsFilter,
     ) {
     }
 
@@ -50,6 +52,7 @@ class ImplicitGrantFactory
             $this->accessTokenClaimsResolver,
             $this->moduleConfig,
             $this->responseModeResolver,
+            $this->requestedClaimsFilter,
         );
     }
 }

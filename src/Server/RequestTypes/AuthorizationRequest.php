@@ -98,6 +98,13 @@ class AuthorizationRequest extends OAuth2AuthorizationRequest
     protected ?string $offerId = null;
 
     /**
+     * The scopes the request holds for the credentials alone (AuthCodeEntity::getCredentialOnlyScopes()).
+     *
+     * @var string[]
+     */
+    protected array $credentialOnlyScopes = [];
+
+    /**
      * The Pushed Authorization Request URI (urn form) the request was made with, if any. It travels with the
      * request through the login and the authproc round trips, so that the PAR can be consumed when the
      * authorization response is issued rather than when the request is first validated.
@@ -380,6 +387,24 @@ class AuthorizationRequest extends OAuth2AuthorizationRequest
     public function setIssuerState(?string $issuerState): void
     {
         $this->issuerState = $issuerState;
+    }
+
+
+    /**
+     * @return string[]
+     */
+    public function getCredentialOnlyScopes(): array
+    {
+        return $this->credentialOnlyScopes;
+    }
+
+
+    /**
+     * @param string[] $credentialOnlyScopes
+     */
+    public function setCredentialOnlyScopes(array $credentialOnlyScopes): void
+    {
+        $this->credentialOnlyScopes = $credentialOnlyScopes;
     }
 
 

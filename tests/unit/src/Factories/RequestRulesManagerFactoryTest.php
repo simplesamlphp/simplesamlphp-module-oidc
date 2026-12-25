@@ -34,10 +34,10 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\QueryResponseMode;
 use SimpleSAML\Module\oidc\Services\AuthenticationService;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AuthenticatedOAuth2ClientResolver;
-use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\FederationCache;
 use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
@@ -98,7 +98,7 @@ class RequestRulesManagerFactoryTest extends TestCase
 
     private CodeChallengeVerifiersRepository&MockObject $codeChallengeVerifiersRepositoryMock;
 
-    private ClaimTranslatorExtractor&MockObject $claimTranslatorExtractorMock;
+    private RequestedClaimsFilter&MockObject $requestedClaimsFilterMock;
 
     private RequestParamsResolver&MockObject $requestParamsResolverMock;
 
@@ -148,7 +148,7 @@ class RequestRulesManagerFactoryTest extends TestCase
         $this->authenticationServiceMock = $this->createMock(AuthenticationService::class);
         $this->scopeRepositoryMock = $this->createMock(ScopeRepository::class);
         $this->codeChallengeVerifiersRepositoryMock = $this->createMock(CodeChallengeVerifiersRepository::class);
-        $this->claimTranslatorExtractorMock = $this->createMock(ClaimTranslatorExtractor::class);
+        $this->requestedClaimsFilterMock = $this->createMock(RequestedClaimsFilter::class);
         $this->requestParamsResolverMock = $this->createMock(RequestParamsResolver::class);
         $this->clientEntityFactoryMock = $this->createMock(ClientEntityFactory::class);
         $this->federationMock = $this->createMock(Federation::class);
@@ -188,7 +188,6 @@ class RequestRulesManagerFactoryTest extends TestCase
             $this->authenticationServiceMock,
             $this->scopeRepositoryMock,
             $this->codeChallengeVerifiersRepositoryMock,
-            $this->claimTranslatorExtractorMock,
             $this->requestParamsResolverMock,
             $this->clientEntityFactoryMock,
             $this->federationMock,
@@ -207,6 +206,7 @@ class RequestRulesManagerFactoryTest extends TestCase
             $this->claimsDescriptionValidatorMock,
             $this->credentialOfferRepositoryMock,
             $this->claimsSelectorMock,
+            $this->requestedClaimsFilterMock,
             $withFederationCache ? $this->federationCacheMock : null,
         );
     }
@@ -226,7 +226,7 @@ class RequestRulesManagerFactoryTest extends TestCase
             AuthenticatedOAuth2ClientResolver::class => $this->authenticatedOAuth2ClientResolverMock,
             AuthenticationService::class => $this->authenticationServiceMock,
             AuthSimpleFactory::class => $this->authSimpleFactoryMock,
-            ClaimTranslatorExtractor::class => $this->claimTranslatorExtractorMock,
+            RequestedClaimsFilter::class => $this->requestedClaimsFilterMock,
             ClaimsDescriptionValidator::class => $this->claimsDescriptionValidatorMock,
             ClaimsSelector::class => $this->claimsSelectorMock,
             ClientEntityFactory::class => $this->clientEntityFactoryMock,

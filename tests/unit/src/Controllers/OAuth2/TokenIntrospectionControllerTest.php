@@ -187,9 +187,12 @@ class TokenIntrospectionControllerTest extends TestCase
         ?string $userIdentifier = null,
         ?FlowTypeEnum $flowType = null,
         ?array $offerClaims = null,
+        array $credentialOnlyScopes = [],
     ): void {
         $accessTokenEntityMock = $this->createMock(AccessTokenEntity::class);
+        $accessTokenEntityMock->method('getIdentifier')->willReturn($jti);
         $accessTokenEntityMock->method('getUserIdentifier')->willReturn($userIdentifier);
+        $accessTokenEntityMock->method('getCredentialOnlyScopes')->willReturn($credentialOnlyScopes);
         $accessTokenEntityMock->method('getFlowTypeEnum')->willReturn($flowType);
         $accessTokenEntityMock->method('getOfferClaims')->willReturn($offerClaims);
 
@@ -2946,5 +2949,43 @@ class TokenIntrospectionControllerTest extends TestCase
             ->willReturn($responseMock);
 
         $this->assertSame($responseMock, $this->sut()->__invoke($requestMock));
+    }
+
+
+    /**
+     * A scope the token holds for the credentials alone is reported as granted and releases no user claims, whichever
+     * flow the token is of.
+     */
+    #[DataProvider('issuanceFlowProvider')]
+    public function testInvokeReleasesNoUserClaimsForAScopeHeldForTheCredentialsAlone(
+        FlowTypeEnum $flowType,
+        ?array $offerClaims,
+    ): void {
+        $requestMock = $this->createMock(Request::class);
+        $this->givenIntrospectableAccessToken($requestMock, 'jti1', ['added', 'requested']);
+        $this->givenAccessTokenRecord('jti1', 'user1', $flowType, $offerClaims, ['added']);
+        $this->givenUserRecord('user1', ['mail' => ['ada@example.org']]);
+
+        $this->claimTranslatorExtractorMock->expects($this->once())
+            ->method('extract')
+            ->with(['requested'], ['mail' => ['ada@example.org']])
+            ->willReturn([]);
+
+        $responseMock = $this->createMock(JsonResponse::class);
+        $this->routesMock->expects($this->once())
+            ->method('newJsonResponse')
+            ->with($this->callback(fn(array $data): bool => $data['scope'] === 'added requested'))
+            ->willReturn($responseMock);
+
+        $this->assertSame($responseMock, $this->sut()->__invoke($requestMock));
+    }
+
+
+    public static function issuanceFlowProvider(): array
+    {
+        return [
+            'authorization code' => [FlowTypeEnum::VciAuthorizationCode, null],
+            'pre-authorized code' => [FlowTypeEnum::VciPreAuthorizedCode, ['mail' => ['ada@example.org']]],
+        ];
     }
 }

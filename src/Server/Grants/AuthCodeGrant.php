@@ -91,6 +91,7 @@ use SimpleSAML\Module\oidc\Server\TokenIssuers\RefreshTokenIssuer;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
+use SimpleSAML\Module\oidc\Utils\RequestedClaimsFilter;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
@@ -182,6 +183,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         protected readonly CredentialOfferRepository $credentialOfferRepository,
         protected readonly IssuanceContext $issuanceContext,
         protected readonly ClaimsSelector $claimsSelector,
+        protected readonly RequestedClaimsFilter $requestedClaimsFilter,
     ) {
         parent::__construct($authCodeRepository, $refreshTokenRepository, $authCodeTTL);
 
@@ -387,6 +389,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                     boundRedirectUri: $authorizationRequest->getBoundRedirectUri(),
                     dpopJkt: $authorizationRequest->getDpopJkt(),
                     offerId: $authorizationRequest->getOfferId(),
+                    credentialOnlyScopes: $authorizationRequest->getCredentialOnlyScopes(),
                 );
                 $this->authCodeRepository->persistNewAuthCode($authCode);
 
@@ -934,10 +937,26 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             $offeredState?->getCredentialConfigurationIds(),
         );
 
-        /** @var array $claims */
+        /** @var ?array $claims */
         $claims = property_exists($authCodePayload, 'claims') ?
         json_decode(json_encode($authCodePayload->claims, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR)
         : null;
+
+        // What the token holds for the credentials alone, and the claims asked for one by one which the scopes it
+        // grants still allow: the client's registration, or the token request, may have taken some away since the
+        // authorization request.
+        $credentialOnlyScopes = array_values(array_intersect(
+            $storedAuthCodeEntity->getCredentialOnlyScopes(),
+            $this->identifiersOf($scopes),
+        ));
+
+        if (is_array($claims) && $client instanceof ClientEntityInterface) {
+            $claims = $this->requestedClaimsFilter->forGrant(
+                $claims,
+                $client,
+                array_values(array_diff($this->identifiersOf($scopes), $credentialOnlyScopes)),
+            );
+        }
 
         // A Credential Offer is redeemed once: its issuer state is spent here, with the first code carrying it,
         // and any other code obtained with the same offer gets no token. Spent at this point rather than at the
@@ -1037,6 +1056,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                 $issuerState,
                 dpopJkt: $dpopJkt,
                 offerId: $offerId,
+                credentialOnlyScopes: $credentialOnlyScopes,
             );
 
             // A token minted for an offer keeps the offer's record at least until it expires. A failure here, or an
@@ -1453,6 +1473,19 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         }
 
         return [$scopes, $authorizationDetails === [] ? null : array_values($authorizationDetails)];
+    }
+
+
+    /**
+     * @param \League\OAuth2\Server\Entities\ScopeEntityInterface[] $scopes
+     * @return list<string>
+     */
+    protected function identifiersOf(array $scopes): array
+    {
+        return array_values(array_map(
+            static fn(ScopeEntityInterface $scope): string => $scope->getIdentifier(),
+            $scopes,
+        ));
     }
 
 
@@ -2325,26 +2358,28 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         );
         $authorizationRequest->setResponseMode($responseMode->getMode());
 
-        // TODO This is a band-aid fix for having credential claims in the userinfo endpoint when
-        // only VCI authorizationDetails are supplied. This requires configuring a matching OIDC scope
-        // that has all the credential type claims as well.
+        // A credential configuration named by an authorization detail is granted as the scope of its id. One the
+        // client did not ask for as a scope is held for the credential alone: it releases no user claims in a token
+        // or at an endpoint, where a selection of claims in the detail would not hold.
         if (is_array($authorizationDetails)) {
+            $requestedScopes = $this->identifiersOf($scopes);
+            $credentialOnlyScopes = [];
+
             /** @psalm-suppress MixedAssignment */
             foreach ($authorizationDetails as $authorizationDetail) {
+                $credentialConfigurationId = $this->credentialConfigurationIdOf($authorizationDetail);
+
                 if (
-                    is_array($authorizationDetail) &&
-                    (isset($authorizationDetail['type'])) &&
-                    ($authorizationDetail['type']) === 'openid_credential'
+                    $credentialConfigurationId !== null &&
+                    !in_array($credentialConfigurationId, [...$requestedScopes, ...$credentialOnlyScopes], true)
                 ) {
-                    /** @psalm-suppress MixedAssignment */
-                    $credentialConfigurationId = $authorizationDetail['credential_configuration_id'] ?? null;
-                    if (is_string($credentialConfigurationId)) {
-                        $scopes[] = new ScopeEntity($credentialConfigurationId);
-                    }
+                    $credentialOnlyScopes[] = $credentialConfigurationId;
+                    $scopes[] = new ScopeEntity($credentialConfigurationId);
                 }
             }
             $this->loggerService->debug('authorizationDetails Resolved Scopes: ', ['scopes' => $scopes]);
             $authorizationRequest->setScopes($scopes);
+            $authorizationRequest->setCredentialOnlyScopes($credentialOnlyScopes);
         }
 
         // Check if we are using a generic client for this request. This can happen for non-registered clients

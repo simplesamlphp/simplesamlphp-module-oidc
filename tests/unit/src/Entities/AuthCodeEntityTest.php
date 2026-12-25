@@ -126,6 +126,7 @@ class AuthCodeEntityTest extends TestCase
                 'dpop_jkt' => null,
                 'offer_claims' => null,
                 'offer_id' => null,
+                'credential_only_scopes' => null,
             ],
         );
     }

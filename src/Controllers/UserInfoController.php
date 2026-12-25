@@ -90,9 +90,10 @@ class UserInfoController
         // The endpoint answers for an access token obtained by an OpenID Connect request (OpenID Connect Core 1.0
         // section 5.3), one granted the 'openid' scope. A plain OAuth 2.0 token
         // (ModuleConfig::OPTION_PLAIN_OAUTH2_AUTHORIZATION_CODE_ENABLED), or one a refresh narrowed to scopes
-        // without 'openid', is refused as RFC 6750 section 3.1 has it, under the scheme it was presented under. A
-        // token of the OpenID4VCI authorization code flow, which need not carry the scope, is answered as before: a
-        // user authenticated for it. A token of the pre-authorized code flow is refused whatever its scopes: nobody
+        // without 'openid', is refused as RFC 6750 section 3.1 has it, under the scheme it was presented under. So is
+        // one of the OpenID4VCI authorization code flow which was not granted the scope: it is for the credentials,
+        // and what those may say was settled by its request. A token of the pre-authorized code flow is refused
+        // whatever its scopes: nobody
         // authenticated, it is about the attributes its Credential Offer was made with (which it carries for the
         // Credential Endpoint), and its user record, which may be an existing user's, is not what it is about.
         $flowType = $accessToken->getFlowTypeEnum();
@@ -102,7 +103,7 @@ class UserInfoController
         if ($flowType === FlowTypeEnum::VciPreAuthorizedCode) {
             $refusal = 'The access token was issued for a pre-authorized Credential Offer, for credential issuance ' .
             'only.';
-        } elseif (!$isGrantedOpenId && $flowType !== FlowTypeEnum::VciAuthorizationCode) {
+        } elseif (!$isGrantedOpenId) {
             $refusal = "The access token was not granted the 'openid' scope.";
         }
 
@@ -120,8 +121,12 @@ class UserInfoController
         $user = $this->getUser($accessToken);
 
         // The claims are read from the user record as it is now; the response is the fresher statement when an
-        // attribute has changed since the token was minted.
-        $claims = $this->claimTranslatorExtractor->extract($scopes, $user->getClaims());
+        // attribute has changed since the token was minted. A scope the token holds for the credentials alone releases
+        // none.
+        $claims = $this->claimTranslatorExtractor->extract(
+            array_values(array_diff($scopes, $accessToken->getCredentialOnlyScopes())),
+            $user->getClaims(),
+        );
         $requestedClaims =  $accessToken->getRequestedClaims();
         $additionalClaims = $this->claimTranslatorExtractor->extractAdditionalUserInfoClaims(
             $requestedClaims,

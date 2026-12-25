@@ -781,9 +781,10 @@ UserInfo endpoint releases for that token, so a resource server which enforces
 its policy on the introspection response (RFC 7662 section 2.2 lets an
 implementation extend it with members of its own) sees what it would see at the
 UserInfo endpoint. An access token of the OpenID4VCI pre-authorized code flow,
-which the UserInfo endpoint refuses, releases the claims of the attributes its
-Credential Offer was made with, which the token's record carries, instead,
-never those of the user record it names. Nothing is read from the token
+which the UserInfo endpoint refuses, releases none: its scopes are the
+credential configurations its Credential Offer offered, which the wallet did
+not ask for. In the authorization code flow that holds for a configuration the
+wallet named in its authorization details only. Nothing is read from the token
 itself, which is a snapshot taken when it was minted, and the `claims` request
 parameter plays no part. The
 `sub` reported is the token's own, the subject it was minted with (see [the

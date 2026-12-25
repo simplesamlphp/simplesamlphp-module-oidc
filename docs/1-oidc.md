@@ -292,8 +292,16 @@ Currently implemented OpenID4VCI features:
   OpenID4VCI 1.0 Appendix B and select the claims of the credential (see below);
   the token response leaves `claims` out of the details it returns. Two details
   for one credential configuration have to select the same claims. A credential
-  configuration whose metadata states no
-  `scope` can be requested through authorization details only.
+  configuration whose metadata states no `scope` can be requested through
+  authorization details only.
+  - A credential configuration granted because of authorization details, or
+  because a Credential Offer offered it, is granted for the credential alone.
+  It releases no user claims in the access token or the ID token, at the
+  UserInfo endpoint or at token introspection, also if a private scope of the
+  same name lists some. A client which wants those claims asks for the
+  configuration as a `scope` itself, and at the UserInfo endpoint for `openid`
+  too. A claim in the OpenID Connect `claims` parameter which only a credential
+  configuration would allow the client is held to the same.
   - Scopes: a scope value the issuer does not support is ignored (OpenID4VCI
   1.0 section 5.1.2), and a credential request which is then left naming no
   credential configuration, by `scope` or by authorization details, is refused

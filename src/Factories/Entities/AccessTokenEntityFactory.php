@@ -33,6 +33,7 @@ class AccessTokenEntityFactory
      * entity rehydrated from storage.
      * @param array|null $offerClaims The attributes of the pre-authorized Credential Offer the token was issued for;
      * null for a token of any other flow.
+     * @param string[] $credentialOnlyScopes
      */
     public function fromData(
         string $id,
@@ -53,6 +54,7 @@ class AccessTokenEntityFactory
         ?string $dpopJkt = null,
         ?array $offerClaims = null,
         ?string $offerId = null,
+        array $credentialOnlyScopes = [],
     ): AccessTokenEntity {
         return new AccessTokenEntity(
             $id,
@@ -75,6 +77,7 @@ class AccessTokenEntityFactory
             dpopJkt: $dpopJkt,
             offerClaims: $offerClaims,
             offerId: $offerId,
+            credentialOnlyScopes: $credentialOnlyScopes,
         );
     }
 
@@ -131,6 +134,7 @@ class AccessTokenEntityFactory
         $issuerState = empty($state['issuer_state']) ? null : (string)$state['issuer_state'];
         $offerClaims = $this->offerClaimsFromState($state);
         $offerId = empty($state['offer_id']) ? null : (string)$state['offer_id'];
+        $credentialOnlyScopes = $this->credentialOnlyScopesFromState($state);
 
         return $this->fromData(
             $id,
@@ -148,6 +152,7 @@ class AccessTokenEntityFactory
             $issuerState,
             offerClaims: $offerClaims,
             offerId: $offerId,
+            credentialOnlyScopes: $credentialOnlyScopes,
         );
     }
 
@@ -176,5 +181,32 @@ class AccessTokenEntityFactory
         }
 
         return $offerClaims;
+    }
+
+
+    /**
+     * None for a state written before they were recorded (a cached one included), which has no such entry.
+     *
+     * @return string[]
+     * @throws \JsonException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    protected function credentialOnlyScopesFromState(array $state): array
+    {
+        if (!isset($state['credential_only_scopes'])) {
+            return [];
+        }
+
+        /** @psalm-suppress MixedAssignment */
+        $credentialOnlyScopes = is_string($state['credential_only_scopes']) ?
+        json_decode($state['credential_only_scopes'], true, 512, JSON_THROW_ON_ERROR) :
+        null;
+
+        // Refused rather than read as none, which would release the claims they are to withhold.
+        if (!is_array($credentialOnlyScopes)) {
+            throw OidcServerException::serverError('Invalid Access Token Entity state: credential only scopes');
+        }
+
+        return array_values(array_map(strval(...), $credentialOnlyScopes));
     }
 }

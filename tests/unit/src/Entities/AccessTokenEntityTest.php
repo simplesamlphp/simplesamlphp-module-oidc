@@ -140,6 +140,7 @@ class AccessTokenEntityTest extends TestCase
         ?string $dpopJkt = null,
         ?array $offerClaims = null,
         ?string $offerId = null,
+        array $credentialOnlyScopes = [],
     ): AccessTokenEntity {
         return new AccessTokenEntity(
             $this->id,
@@ -157,6 +158,7 @@ class AccessTokenEntityTest extends TestCase
             dpopJkt: $dpopJkt,
             offerClaims: $offerClaims,
             offerId: $offerId,
+            credentialOnlyScopes: $credentialOnlyScopes,
         );
     }
 
@@ -319,7 +321,7 @@ class AccessTokenEntityTest extends TestCase
         $this->assertSame(
             ['id', 'scopes', 'expires_at', 'user_id', 'client_id', 'is_revoked', 'auth_code_id', 'requested_claims',
                 'flow_type', 'authorization_details', 'bound_client_id', 'bound_redirect_uri', 'issuer_state',
-                'offer_claims', 'offer_id'],
+                'offer_claims', 'offer_id', 'credential_only_scopes'],
             array_keys($accessTokenEntity->getState()),
         );
     }
@@ -653,5 +655,25 @@ class AccessTokenEntityTest extends TestCase
         $this->expectExceptionMessage('Value is not a list');
 
         $accessTokenEntity->toString();
+    }
+
+
+    /**
+     * The scopes it holds for the credentials alone are stored, stay among its scopes, and release no user claims.
+     */
+    public function testTellsTheScopesWhichReleaseClaimsFromThoseHeldForTheCredentialsAlone(): void
+    {
+        $scopes = [new ScopeEntity('openid'), new ScopeEntity('added'), new ScopeEntity('requested')];
+
+        $default = $this->mock(scopes: $scopes);
+        $this->assertSame([], $default->getCredentialOnlyScopes());
+        $this->assertNull($default->getState()['credential_only_scopes']);
+        $this->assertSame($scopes, $default->getClaimScopes());
+
+        $accessTokenEntity = $this->mock(scopes: $scopes, credentialOnlyScopes: ['added']);
+        $this->assertSame(['added'], $accessTokenEntity->getCredentialOnlyScopes());
+        $this->assertSame('["added"]', $accessTokenEntity->getState()['credential_only_scopes']);
+        $this->assertSame($scopes, $accessTokenEntity->getScopes());
+        $this->assertSame([$scopes[0], $scopes[2]], $accessTokenEntity->getClaimScopes());
     }
 }
