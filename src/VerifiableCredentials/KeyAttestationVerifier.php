@@ -15,6 +15,7 @@ use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Exceptions\X509Exception;
 use SimpleSAML\OpenID\Exceptions\X509TrustStoreException;
 use SimpleSAML\OpenID\VerifiableCredentials;
+use SimpleSAML\OpenID\VerifiableCredentials\Factories\KeyAttestationFactory;
 use SimpleSAML\OpenID\VerifiableCredentials\KeyAttestation;
 use SimpleSAML\OpenID\X509;
 use SimpleSAML\OpenID\X509\Certificate;
@@ -25,18 +26,26 @@ use Throwable;
  * Verifies a key attestation (OpenID4VCI 1.0 Appendix D.1) sent with a Credential Request: in the `key_attestation`
  * header of a `jwt` proof (Appendix F.1), or as an `attestation` proof (Appendix F.3).
  *
- * What is checked here is what holds of the attestation on its own: what the library checks on parsing it (`typ`,
- * an asymmetric `alg`, an integer `iat` not ahead, `attested_keys` public keys, an `exp` which has not passed, the
- * shapes of the other claims); its signature, by the key of an `x5c` certificate chain which validates against the
- * trust anchors of ModuleConfig::OPTION_VCI_KEY_ATTESTATION_TRUST_ANCHORS_FILENAME, the anchors not in the chain
- * and its first certificate not self-signed (HAIP 1.0 section 4.5.1); an `exp` when it comes with a `jwt` proof
- * (Appendix D.1); the levels the credential configuration accepts (section 12.2.4); and that it carries a nonce,
- * since this issuer has a Nonce Endpoint (Appendices F.1, F.3). An attestation trusted any other way (a `kid`, a
- * `trust_chain`) is refused: no other trust is configured.
+ * In steps, each for the caller (OpenId4VciProofValidator) to take in this order, so that nothing costly is done for
+ * an attestation a cheaper check refuses:
  *
- * What depends on the request stays with the caller (OpenId4VciProofValidator): which `alg` is advertised, whether
- * the proof's key is one of the attested keys, and whether the nonce is one this issuer gave, which it asks of
- * NonceService once everything else holds, so that `invalid_nonce` is only ever said of an otherwise sound proof.
+ * 1. checkAsSent(), on the JWT as sent: its length, its three segments, that its payload is a JSON object, and its
+ *    protected header, of which the `alg` has to be an advertised one, and which has to carry an `x5c` array where the
+ *    attestation is to be verified.
+ * 2. parse(): what the library checks on parsing it (`typ`, an asymmetric `alg`, an integer `iat` not ahead,
+ *    `attested_keys` public keys and not too many, an `exp` which has not passed, the JSON types of the other claims).
+ * 3. verify(), for an attestation the credential configuration requires or which is the proof: its signature, by the
+ *    key of an `x5c` certificate chain which validates against the trust anchors of
+ *    ModuleConfig::OPTION_VCI_KEY_ATTESTATION_TRUST_ANCHORS_FILENAME, the anchors not in the chain and its first
+ *    certificate not self-signed (HAIP 1.0 section 4.5.1), and then checkClaims(). An attestation trusted any other way
+ *    (a `kid`, a `trust_chain`) is refused: no other trust is configured.
+ * 4. checkClaims(), on its own for an attestation nothing requires, whose signature is not verified: an `exp` when it
+ *    comes with a `jwt` proof (Appendix D.1); the levels the credential configuration accepts (section 12.2.4); and
+ *    that it carries a nonce, since this issuer has a Nonce Endpoint (Appendices F.1, F.3).
+ *
+ * What depends on the request stays with the caller: which `alg` is advertised, whether the proof's key is one of the
+ * attested keys, and whether the nonce is one this issuer gave, which it asks of NonceService once everything else
+ * holds, so that `invalid_nonce` is only ever said of an otherwise sound proof.
  *
  * Not checked: revocation, of the certificates or through the attestation's `status` (D37 (a) of the HAIP plan).
  *
@@ -44,6 +53,21 @@ use Throwable;
  */
 class KeyAttestationVerifier
 {
+    /**
+     * The longest key attestation which is read, in bytes of the JWT as sent. Room for a certificate chain and
+     * MAX_ATTESTED_KEYS_OF_JWT_PROOF attested RSA keys of 2048 bits.
+     */
+    final public const int MAX_LENGTH = 65536;
+
+    /**
+     * How many keys the key attestation of a `jwt` proof may attest. More than the batch size: a credential is issued
+     * for the proof's own key, not for each attested one, and a wallet may send one attestation of all its keys with
+     * every request. An `attestation` proof is held to ModuleConfig::VCI_BATCH_SIZE instead, each of its keys getting a
+     * credential.
+     */
+    final public const int MAX_ATTESTED_KEYS_OF_JWT_PROOF = 100;
+
+
     /**
      * @var ?non-empty-list<\SimpleSAML\OpenID\X509\Certificate>
      */
@@ -136,29 +160,98 @@ class KeyAttestationVerifier
 
 
     /**
-     * The key attestation, verified as the class description has it.
+     * What can be told from the JWT as sent, before it is parsed: that it is not too long, that it is a JWS in compact
+     * serialization with a signature and a JSON object as its payload, that its `alg` is one of those given, and, where
+     * it is to be verified, that it carries an `x5c` array. So what can't be a key attestation at all is refused before
+     * the key of the proof carrying it is resolved, which may take a request to another host.
      *
-     * @param non-empty-string $keyAttestationJwt
-     * @param \SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum $proofType The proof type it came with: with `jwt`
-     * it has to carry an `exp`.
-     * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements $requirements What the
-     * proof type requires of the levels it states, or null for nothing.
+     * The header is decoded into objects, which tells an array from an object whose members are named 0, 1 and so on,
+     * and which refuses some headers the library, decoding them into arrays, takes: one with a member name starting
+     * with a NUL character, for one. Such a header is refused as one which can not be read, rather than for a member
+     * which may well be in order.
+     *
+     * @param \SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum $proofType The proof type it came with.
+     * @param string[] $algorithms The algorithms this issuer advertises for key proofs.
+     * @param bool $isToBeVerified Whether verify() follows, which takes the key from the `x5c` header.
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is refused (`invalid_proof`).
-     * @throws \SimpleSAML\Error\ConfigurationError When the trust anchors can not be used, or the credential tooling
-     * can not be built.
-     * @throws \SimpleSAML\OpenID\Exceptions\X509TrustStoreException When the path validation can not run.
+     * @throws \SimpleSAML\Error\ConfigurationError When the credential tooling can not be built.
      */
-    public function verify(
+    public function checkAsSent(
         string $keyAttestationJwt,
         VciProofTypeEnum $proofType,
-        ?VciKeyAttestationRequirements $requirements,
-    ): KeyAttestation {
-        $trustAnchors = $this->getTrustAnchors();
+        array $algorithms,
+        bool $isToBeVerified,
+    ): void {
+        if (strlen($keyAttestationJwt) > self::MAX_LENGTH) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                sprintf('The key attestation is longer than the %d bytes this issuer reads.', self::MAX_LENGTH),
+            );
+        }
+
+        $header = $this->decodeProtectedHeader($keyAttestationJwt);
+
+        // Appendix F.1 for the key_attestation header of a jwt proof, and F.3 for an attestation proof: the alg has to
+        // be among the proof_signing_alg_values_supported.
+        if (!in_array($header->{ClaimsEnum::Alg->value} ?? null, $algorithms, true)) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                sprintf(
+                    '%s signed with an algorithm this issuer advertises for key proofs.',
+                    $proofType === VciProofTypeEnum::Attestation ?
+                    'An attestation proof must be a JWT' :
+                    'The key_attestation header parameter of the key proof must be a JWT',
+                ),
+            );
+        }
+
+        // The payload of one with a `b64` header may be one which is not encoded (RFC 7797); parsing refuses both too.
+        if (property_exists($header, ClaimsEnum::B64->value) || !$this->hasObjectAsPayload($keyAttestationJwt)) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'The key attestation could not be parsed, or is not a valid key attestation.',
+            );
+        }
+
+        if (!$isToBeVerified) {
+            return;
+        }
+
+        if (!property_exists($header, ClaimsEnum::X5c->value)) {
+            throw $this->missingCertificateChain();
+        }
+
+        // RFC 7515 section 4.1.6: a JSON array.
+        if (!is_array($header->{ClaimsEnum::X5c->value})) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'The x5c header parameter of the key attestation must be a JSON array of certificates.',
+            );
+        }
+    }
+
+
+    /**
+     * The key attestation, parsed within limits, and nothing of it verified. For one checkAsSent() took.
+     *
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is not a valid one, or attests too
+     * many keys (`invalid_proof`).
+     * @throws \SimpleSAML\Error\ConfigurationError When the credential tooling can not be built.
+     */
+    public function parse(string $keyAttestationJwt, VciProofTypeEnum $proofType): KeyAttestation
+    {
         // Built before the try below, which refuses whatever fails in it as the wallet's fault.
         $verifiableCredentials = $this->verifiableCredentials();
+        $maxAttestedKeys = $proofType === VciProofTypeEnum::Attestation ?
+        ModuleConfig::VCI_BATCH_SIZE :
+        self::MAX_ATTESTED_KEYS_OF_JWT_PROOF;
 
         try {
-            $keyAttestation = $verifiableCredentials->keyAttestationFactory()->fromToken($keyAttestationJwt);
+            return $verifiableCredentials->keyAttestationFactory()->fromCompactToken(
+                $keyAttestationJwt,
+                $maxAttestedKeys,
+                self::MAX_LENGTH,
+            );
         } catch (Throwable $throwable) {
             $this->loggerService->warning(
                 'Key attestation could not be parsed, or is not a valid one.',
@@ -167,9 +260,32 @@ class KeyAttestationVerifier
 
             throw new CredentialRequestException(
                 'invalid_proof',
-                'The key attestation could not be parsed, or is not a valid key attestation.',
+                sprintf(
+                    'The key attestation could not be parsed, is not a valid key attestation, or attests more than ' .
+                    '%d keys.',
+                    $maxAttestedKeys,
+                ),
             );
         }
+    }
+
+
+    /**
+     * Verifies the signature of a key attestation parse() gave, by its certificate chain, and then checks its claims.
+     *
+     * @param \SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum $proofType The proof type it came with.
+     * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements $requirements What the
+     * proof type requires of the levels it states, or null for nothing.
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is refused (`invalid_proof`).
+     * @throws \SimpleSAML\Error\ConfigurationError When the trust anchors can not be used.
+     * @throws \SimpleSAML\OpenID\Exceptions\X509TrustStoreException When the path validation can not run.
+     */
+    public function verify(
+        KeyAttestation $keyAttestation,
+        VciProofTypeEnum $proofType,
+        ?VciKeyAttestationRequirements $requirements,
+    ): void {
+        $trustAnchors = $this->getTrustAnchors();
 
         try {
             $x5c = $keyAttestation->getX509CertificateChain();
@@ -178,26 +294,9 @@ class KeyAttestationVerifier
             $x5c = null;
         }
 
+        // Asked by checkAsSent() already.
         if ($x5c === null) {
-            throw new CredentialRequestException(
-                'invalid_proof',
-                'The key attestation must carry the certificate chain of its signing key in an x5c header.',
-            );
-        }
-
-        // RFC 7515 section 4.1.6: a JSON array. Read from the header as sent, since decoded into PHP arrays an object
-        // whose members are named 0, 1 and so on reads as a list too.
-        if (
-            !$this->protectedHeaderHoldsJsonArray(
-                $keyAttestationJwt,
-                ClaimsEnum::X5c->value,
-                'The protected header of the key attestation could not be read.',
-            )
-        ) {
-            throw new CredentialRequestException(
-                'invalid_proof',
-                'The x5c header parameter of the key attestation must be a JSON array of certificates.',
-            );
+            throw $this->missingCertificateChain();
         }
 
         try {
@@ -234,7 +333,28 @@ class KeyAttestationVerifier
             );
         }
 
-        // Every claim is read only now that the signature holds, by the getters which parsing has run once already.
+        // Every claim is read only now that the signature holds.
+        $this->checkClaims($keyAttestation, $proofType, $requirements);
+
+        $this->loggerService->debug('Key attestation verified.');
+    }
+
+
+    /**
+     * The claims this issuer asks of a key attestation which the library leaves optional, read by the getters which
+     * parsing has run once already. For an attestation nothing requires this says nothing of who wrote them.
+     *
+     * @param \SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum $proofType The proof type it came with: with `jwt`
+     * it has to carry an `exp`.
+     * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements $requirements What the
+     * proof type requires of the levels it states, or null for nothing.
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is refused (`invalid_proof`).
+     */
+    public function checkClaims(
+        KeyAttestation $keyAttestation,
+        VciProofTypeEnum $proofType,
+        ?VciKeyAttestationRequirements $requirements,
+    ): void {
         try {
             // Appendix D.1: "MUST be present if the attestation is used with the JWT proof type".
             if ($proofType === VciProofTypeEnum::Jwt && $keyAttestation->getExpirationTimeNumericDate() === null) {
@@ -280,10 +400,6 @@ class KeyAttestationVerifier
 
             throw new CredentialRequestException('invalid_proof', 'The key attestation could not be read.');
         }
-
-        $this->loggerService->debug('Key attestation verified.');
-
-        return $keyAttestation;
     }
 
 
@@ -313,36 +429,105 @@ class KeyAttestationVerifier
 
 
     /**
-     * Whether the protected header of the compact JWS given holds a JSON array as the parameter given.
+     * The protected header of a JWS in compact serialization with a signature, decoded into an object.
      *
-     * The header is decoded into objects, which refuses some headers the library, decoding them into arrays, takes: one
-     * with a member name starting with a NUL character, for one. Such a header is refused as one which can not be
-     * read, with the message given, rather than its parameter being called no array when it may well be one.
-     *
-     * @param non-empty-string $compactJws
-     * @param non-empty-string $unreadableHeaderMessage
-     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When the header can not be read as an
-     * object (`invalid_proof`).
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is not such a JWS, or its header is
+     * not a JSON object which can be read (`invalid_proof`).
+     * @throws \SimpleSAML\Error\ConfigurationError When the credential tooling can not be built.
      */
-    protected function protectedHeaderHoldsJsonArray(
-        string $compactJws,
-        string $parameter,
-        string $unreadableHeaderMessage,
-    ): bool {
+    protected function decodeProtectedHeader(string $compactJws): stdClass
+    {
         $base64Url = $this->verifiableCredentials()->helpers()->base64Url();
+        $segments = explode('.', $compactJws, 4);
+        $message = 'The key attestation could not be parsed, or is not a valid key attestation.';
+
+        // The compact serialization of the library takes an empty signature. It refuses base64url with padding, white
+        // space or stray bits, all of which are gone when it is encoded again.
+        if (
+            count($segments) !== 3 || $segments[2] === '' ||
+            array_filter($segments, $this->isBase64Url(...)) !== $segments
+        ) {
+            throw new CredentialRequestException('invalid_proof', $message);
+        }
+
+        // As deep as the library reads the header when it parses the attestation.
+        $depth = KeyAttestationFactory::MAX_NESTING_DEPTH + 1;
+        $json = '';
 
         try {
+            $json = $base64Url->decode($segments[0]);
             /** @psalm-suppress MixedAssignment */
-            $header = json_decode($base64Url->decode(explode('.', $compactJws, 2)[0]), false, 512, JSON_THROW_ON_ERROR);
-        } catch (Throwable) {
+            $header = json_decode($json, false, $depth, JSON_THROW_ON_ERROR);
+        } catch (Throwable $throwable) {
+            $this->loggerService->warning(
+                'The protected header of a key attestation could not be read.',
+                ['error' => $throwable->getMessage()],
+            );
             $header = null;
+
+            // A JSON object all the same, which only decoding it into an object refuses.
+            /** @psalm-suppress MixedAssignment */
+            $members = json_decode($json, true, $depth);
+
+            if (is_array($members) && !array_is_list($members)) {
+                $message = 'The protected header of the key attestation could not be read.';
+            }
         }
 
         if (!$header instanceof stdClass) {
-            throw new CredentialRequestException('invalid_proof', $unreadableHeaderMessage);
+            throw new CredentialRequestException('invalid_proof', $message);
         }
 
-        return property_exists($header, $parameter) && is_array($header->$parameter);
+        return $header;
+    }
+
+
+    /**
+     * @throws \SimpleSAML\Error\ConfigurationError When the credential tooling can not be built.
+     */
+    protected function isBase64Url(string $segment): bool
+    {
+        $base64Url = $this->verifiableCredentials()->helpers()->base64Url();
+
+        try {
+            return $base64Url->encode($base64Url->decode($segment)) === $segment;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+
+    /**
+     * @param string $compactJws One decodeProtectedHeader() took.
+     * @throws \SimpleSAML\Error\ConfigurationError When the credential tooling can not be built.
+     */
+    protected function hasObjectAsPayload(string $compactJws): bool
+    {
+        $base64Url = $this->verifiableCredentials()->helpers()->base64Url();
+
+        try {
+            return json_decode(
+                $base64Url->decode(explode('.', $compactJws)[1]),
+                false,
+                // As deep as the library reads it when it parses the attestation.
+                KeyAttestationFactory::MAX_NESTING_DEPTH + 1,
+                JSON_THROW_ON_ERROR,
+            ) instanceof stdClass;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+
+    /**
+     * The refusal of an attestation without the header its signing key is taken from.
+     */
+    protected function missingCertificateChain(): CredentialRequestException
+    {
+        return new CredentialRequestException(
+            'invalid_proof',
+            'The key attestation must carry the certificate chain of its signing key in an x5c header.',
+        );
     }
 
 

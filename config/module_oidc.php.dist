@@ -2209,8 +2209,9 @@ $config = [
      *    (Appendix F.1), one credential per proof. With
      *    'key_attestations_required' set, every proof has to carry a key
      *    attestation of its key in its `key_attestation` header, with an `exp`;
-     *    without it, a key attestation a proof carries is checked for its `alg`
-     *    only.
+     *    without it, a key attestation a proof carries has to be a valid one of
+     *    the proof's key, with an `exp` and a `nonce`, but its signature is not
+     *    verified: it is no assurance about the key.
      *  - 'attestation': a key attestation on its own, without a proof of
      *    possession (Appendix F.3), one credential per key it attests, at most
      *    the batch size. It carries the keys as keys, so a configuration under
@@ -2223,8 +2224,8 @@ $config = [
      * a level "or better" list every level accepted. Empty, a key attestation
      * is required without further constraint.
      *
-     * A key attestation is verified against
-     * OPTION_VCI_KEY_ATTESTATION_TRUST_ANCHORS_FILENAME: its signing key's
+     * A key attestation which is required, or which is the proof, is verified
+     * against OPTION_VCI_KEY_ATTESTATION_TRUST_ANCHORS_FILENAME: its signing key's
      * certificate chain in `x5c`, without the trust anchor and not self-signed
      * (HAIP 1.0 section 4.5.1); its signature; and its `nonce`, which has to be
      * a c_nonce this issuer gave. Revocation, of the certificates or through the
@@ -2251,10 +2252,12 @@ $config = [
      * validated against: the self-signed root certificates of the wallet
      * providers and key storage components whose statements about keys this
      * issuer accepts. Relative to SimpleSAMLphp's certificate directory unless
-     * absolute. Required as soon as a credential configuration takes key
-     * attestations (OPTION_VCI_CREDENTIAL_PROOF_TYPES): until it is set, or
-     * while it can not be used, the Credential Issuer metadata is refused, and
-     * so is every Credential Request needing a key attestation.
+     * absolute. Required as soon as a credential configuration requires key
+     * attestations of `jwt` proofs or takes `attestation` proofs
+     * (OPTION_VCI_CREDENTIAL_PROOF_TYPES): until it is set, or while it can not
+     * be used, the Credential Issuer metadata is refused, and so is every
+     * Credential Request needing a key attestation. One a `jwt` proof carries
+     * where none is required needs no trust anchors.
      *
      * To distrust a wallet provider or key storage component, for example
      * after a compromise, remove its root from the file.

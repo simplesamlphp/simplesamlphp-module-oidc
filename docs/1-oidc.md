@@ -342,11 +342,13 @@ Currently implemented OpenID4VCI features:
   A key attestation is verified by the `x5c` chain of its signing key against
   trust anchors of its own, and its `nonce` has to be a `c_nonce` this issuer
   gave. See [Configuration](3-oidc-configuration.md#key-attestations).
-  - Where nothing requires a key attestation, a key proof's `key_attestation`
-  header, like its `trust_chain` header, is accepted when signed with an
-  algorithm advertised for key proofs (`proof_signing_alg_values_supported`).
-  What it attests is then not evaluated, so it does not change the key a
-  credential is bound to.
+  - Where nothing requires a key attestation, one in a key proof's
+  `key_attestation` header still has to be in order: signed with an algorithm
+  advertised for key proofs (`proof_signing_alg_values_supported`), current, with
+  a fresh `nonce`, and attesting the key the proof is signed with. Its signature
+  is not verified, so nothing is taken from it. A `trust_chain` header is checked
+  for the algorithms of its statements only. Neither changes the key a credential
+  is bound to.
   - Holder binding is stated in a `cnf` claim, in every credential format.
   - Each credential configuration decides for itself whether a key proof is
   required and which identifier rules apply to it. See

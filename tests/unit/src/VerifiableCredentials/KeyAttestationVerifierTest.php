@@ -10,6 +10,7 @@ use Jose\Component\KeyManagement\JWKFactory;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Error\ConfigurationError;
@@ -40,6 +41,9 @@ use SpomkyLabs\Pki\CryptoTypes\Asymmetric\PrivateKeyInfo;
  *
  * One statement no run can count, a guard on what parsing has refused already: the catch around
  * getX509CertificateChain() in verify(), since the library reads x5c with that getter while parsing.
+ *
+ * An attestation goes through the steps for one which is to be verified, in the order OpenId4VciProofValidator takes
+ * them (verified()), unless a test is about one of them.
  */
 #[CoversClass(KeyAttestationVerifier::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -52,6 +56,14 @@ class KeyAttestationVerifierTest extends TestCase
     protected const string ISO_MODERATE = 'iso_18045_moderate';
 
     protected const string ISO_BASIC = 'iso_18045_basic';
+
+    /** The algorithms advertised for key proofs. The library's facade here takes ES384 as well. */
+    protected const array ADVERTISED_ALGORITHMS = ['ES256'];
+
+    protected const string NOT_PARSED = 'The key attestation could not be parsed, or is not a valid key attestation.';
+
+    protected const string NOT_VALID = 'The key attestation could not be parsed, is not a valid key attestation, or ' .
+    'attests more than 100 keys.';
 
 
     protected static PrivateKeyInfo $rootKey;
@@ -213,8 +225,70 @@ class KeyAttestationVerifierTest extends TestCase
 
 
     /**
-     * @param non-empty-string $keyAttestation
+     * The key attestation, once every step for one which is to be verified took it.
+     *
+     * @throws \Throwable
      */
+    protected function verified(
+        string $keyAttestationJwt,
+        VciProofTypeEnum $proofType,
+        ?VciKeyAttestationRequirements $requirements,
+        ?KeyAttestationVerifier $verifier = null,
+    ): KeyAttestation {
+        $verifier ??= $this->sut();
+        $verifier->checkAsSent($keyAttestationJwt, $proofType, self::ADVERTISED_ALGORITHMS, true);
+        $keyAttestation = $verifier->parse($keyAttestationJwt, $proofType);
+        $verifier->verify($keyAttestation, $proofType, $requirements);
+
+        return $keyAttestation;
+    }
+
+
+    /**
+     * Has the logger record each warning.
+     *
+     * @param list<array{string,mixed[]}> $warnings
+     */
+    protected function recordWarnings(array &$warnings): void
+    {
+        $this->loggerServiceMock->method('warning')->willReturnCallback(
+            static function (string $message, array $context = []) use (&$warnings): void {
+                $warnings[] = [$message, $context];
+            },
+        );
+    }
+
+
+    /**
+     * A JWS in compact serialization with the header and payload given as JSON, for what the library does not build.
+     * Its signature is not one.
+     */
+    protected static function handBuiltJws(string $header, string $payload = '{}'): string
+    {
+        $base64Url = self::$facade->helpers()->base64Url();
+
+        return $base64Url->encode($header) . '.' . $base64Url->encode($payload) . '.' . $base64Url->encode('none');
+    }
+
+
+    /**
+     * @param callable(): mixed $step
+     */
+    protected function assertStepRefuses(callable $step, string $message): void
+    {
+        try {
+            $step();
+        } catch (CredentialRequestException $credentialRequestException) {
+            $this->assertSame('invalid_proof', $credentialRequestException->getErrorCode());
+            $this->assertSame($message, $credentialRequestException->getMessage());
+
+            return;
+        }
+
+        $this->fail('The key attestation was accepted.');
+    }
+
+
     protected function assertRefused(
         string $keyAttestation,
         string $message,
@@ -222,19 +296,16 @@ class KeyAttestationVerifierTest extends TestCase
         ?VciKeyAttestationRequirements $requirements = null,
         ?KeyAttestationVerifier $verifier = null,
     ): void {
-        try {
-            ($verifier ?? $this->sut())->verify($keyAttestation, $proofType, $requirements);
-            $this->fail('The key attestation was accepted.');
-        } catch (CredentialRequestException $credentialRequestException) {
-            $this->assertSame('invalid_proof', $credentialRequestException->getErrorCode());
-            $this->assertSame($message, $credentialRequestException->getMessage());
-        }
+        $this->assertStepRefuses(
+            fn(): KeyAttestation => $this->verified($keyAttestation, $proofType, $requirements, $verifier),
+            $message,
+        );
     }
 
 
     public function testVerifiesAKeyAttestationOfAJwtProofChainedToATrustAnchor(): void
     {
-        $keyAttestation = $this->sut()->verify(
+        $keyAttestation = $this->verified(
             $this->keyAttestation(),
             VciProofTypeEnum::Jwt,
             new VciKeyAttestationRequirements([self::ISO_HIGH], [self::ISO_MODERATE]),
@@ -250,7 +321,7 @@ class KeyAttestationVerifierTest extends TestCase
      */
     public function testVerifiesAnAttestationProofWithoutAnExpirationTime(): void
     {
-        $keyAttestation = $this->sut()->verify(
+        $keyAttestation = $this->verified(
             $this->keyAttestation(['exp' => null]),
             VciProofTypeEnum::Attestation,
             null,
@@ -270,7 +341,8 @@ class KeyAttestationVerifierTest extends TestCase
 
 
     /**
-     * Whatever the library refuses on parsing it: what Appendix D.1 requires of the JWT itself.
+     * Whatever the library refuses on parsing it: what Appendix D.1 requires of the JWT itself. Not only of one which
+     * is verified: parse() is what every attestation goes through.
      *
      * @param array<string,mixed> $claims
      * @param array<string,mixed> $header
@@ -278,10 +350,7 @@ class KeyAttestationVerifierTest extends TestCase
     #[DataProvider('notAKeyAttestationProvider')]
     public function testRefusesWhatIsNotAValidKeyAttestation(array $claims, array $header): void
     {
-        $this->assertRefused(
-            $this->keyAttestation($claims, $header),
-            'The key attestation could not be parsed, or is not a valid key attestation.',
-        );
+        $this->assertRefused($this->keyAttestation($claims, $header), self::NOT_VALID);
     }
 
 
@@ -302,15 +371,403 @@ class KeyAttestationVerifierTest extends TestCase
             ],
             'a nonce which is not a string' => [['nonce' => 42], []],
             'a key storage which is not a list' => [['key_storage' => self::ISO_HIGH], []],
+            // Decoded into PHP arrays, each of these reads as the type it should be.
+            'attested keys which are an object' => [
+                ['attested_keys' => (object)['0' => JWKFactory::createECKey('P-256')->toPublic()->all()]],
+                [],
+            ],
+            'a key storage which is an object' => [['key_storage' => (object)['0' => self::ISO_HIGH]], []],
+            'a user authentication which is an object' => [
+                ['user_authentication' => (object)['0' => self::ISO_HIGH]],
+                [],
+            ],
+            'a status which is an array' => [['status' => []], []],
+            'a critical header parameter' => [[], ['crit' => ['exp']]],
+            'an empty certificate chain' => [[], ['x5c' => []]],
         ];
     }
 
 
     public function testRefusesSomethingWhichIsNotAJwtAtAll(): void
     {
-        $this->assertRefused(
-            'not-a-jwt',
-            'The key attestation could not be parsed, or is not a valid key attestation.',
+        $this->assertRefused('not-a-jwt', self::NOT_PARSED);
+    }
+
+
+    /**
+     * A JSON object as the status, whatever the names of its members: decoded into PHP arrays, one with a member "0" is
+     * the same as an array, and an empty one as an empty array.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('statusProvider')]
+    public function testTakesAStatusWhichIsAnObject(object $status, array $expected): void
+    {
+        $keyAttestation = $this->sut()->parse(
+            $this->keyAttestation(['status' => $status]),
+            VciProofTypeEnum::Jwt,
+        );
+
+        $this->assertSame($expected, $keyAttestation->getStatus());
+    }
+
+
+    /**
+     * @return array<string,array{object,mixed[]}>
+     */
+    public static function statusProvider(): array
+    {
+        return [
+            'an empty object' => [(object)[], []],
+            'an object with a member named 0' => [(object)['0' => 'value'], ['value']],
+            'a reference to a status list' => [
+                (object)['status_list' => (object)['idx' => 1, 'uri' => 'https://example.org/1']],
+                ['status_list' => ['idx' => 1, 'uri' => 'https://example.org/1']],
+            ],
+        ];
+    }
+
+
+    /**
+     * What the header step refuses as no JWT: other than three segments, no signature, a header which is no JSON
+     * object. Alike whether the attestation is to be verified or not.
+     */
+    #[DataProvider('notACompactJwsProvider')]
+    public function testRefusesWhatHasNoHeaderToRead(callable $keyAttestation): void
+    {
+        foreach ([true, false] as $isToBeVerified) {
+            $this->assertStepRefuses(
+                fn() => $this->sut()->checkAsSent(
+                    $keyAttestation($this->keyAttestation()),
+                    VciProofTypeEnum::Jwt,
+                    self::ADVERTISED_ALGORITHMS,
+                    $isToBeVerified,
+                ),
+                self::NOT_PARSED,
+            );
+        }
+    }
+
+
+    /**
+     * @return array<string,array{callable(string): string}> What is sent, from a key attestation which is in order.
+     */
+    public static function notACompactJwsProvider(): array
+    {
+        return [
+            'nothing' => [static fn(string $jwt): string => ''],
+            'two segments' => [static fn(string $jwt): string => substr($jwt, 0, (int)strrpos($jwt, '.'))],
+            'four segments' => [static fn(string $jwt): string => $jwt . '.e30'],
+            'an empty signature' => [static fn(string $jwt): string => substr($jwt, 0, (int)strrpos($jwt, '.') + 1)],
+            'the flattened JSON serialization' => [
+                static function (string $jwt): string {
+                    [$protected, $payload, $signature] = explode('.', $jwt);
+
+                    return json_encode(compact('protected', 'payload', 'signature'), JSON_THROW_ON_ERROR);
+                },
+            ],
+            'a header which is not base64url' => [static fn(string $jwt): string => '!' . $jwt],
+            'a header which is not JSON' => [static fn(string $jwt): string => self::handBuiltJws('header')],
+            'a header which is an empty array' => [static fn(string $jwt): string => self::handBuiltJws('[]')],
+            'a header which is an array' => [static fn(string $jwt): string => self::handBuiltJws('["ES256"]')],
+            'a header which is a string' => [static fn(string $jwt): string => self::handBuiltJws('"ES256"')],
+            // Deeper than the library reads one, and an object, so that it is the depth which is refused.
+            'a header which nests too deep' => [
+                static fn(string $jwt): string => self::handBuiltJws(
+                    '{"alg":"ES256","deep":' . str_repeat('[', 16) . str_repeat(']', 16) . '}',
+                ),
+            ],
+        ];
+    }
+
+
+    /**
+     * The header of each is in order, so that it is the rest which is refused.
+     */
+    #[DataProvider('noObjectAsPayloadProvider')]
+    public function testRefusesAsSentWhatHasNoObjectAsItsPayload(callable $keyAttestation): void
+    {
+        foreach ([true, false] as $isToBeVerified) {
+            $this->assertStepRefuses(
+                fn() => $this->sut()->checkAsSent(
+                    $keyAttestation(),
+                    VciProofTypeEnum::Jwt,
+                    self::ADVERTISED_ALGORITHMS,
+                    $isToBeVerified,
+                ),
+                self::NOT_PARSED,
+            );
+        }
+    }
+
+
+    /**
+     * Any part of it, the signature included, which is not looked at before the key of the proof is resolved: what the
+     * library would refuse on parsing.
+     */
+    #[DataProvider('notBase64UrlProvider')]
+    public function testRefusesAsSentWhatIsNotBase64Url(int $segment, callable $spoil): void
+    {
+        $segments = explode('.', self::handBuiltJws('{"alg":"ES256","typ":"key-attestation+jwt","x5c":["MA=="]}'));
+        $segments[$segment] = (string)$spoil($segments[$segment]);
+
+        foreach ([true, false] as $isToBeVerified) {
+            $this->assertStepRefuses(
+                fn() => $this->sut()->checkAsSent(
+                    implode('.', $segments),
+                    VciProofTypeEnum::Jwt,
+                    self::ADVERTISED_ALGORITHMS,
+                    $isToBeVerified,
+                ),
+                self::NOT_PARSED,
+            );
+        }
+    }
+
+
+    /**
+     * @return array<string,array{int, callable(string): string}>
+     */
+    public static function notBase64UrlProvider(): array
+    {
+        $cases = [];
+
+        foreach (['header', 'payload', 'signature'] as $segment => $name) {
+            $cases[$name . ' with another character'] = [$segment, static fn(string $it): string => $it . '!'];
+            $cases[$name . ' with white space'] = [
+                $segment,
+                static fn(string $it): string => substr($it, 0, 2) . ' ' . substr($it, 2),
+            ];
+            $cases[$name . ' with padding'] = [$segment, static fn(string $it): string => $it . '='];
+        }
+
+        // The last character of two stands for two bits of the byte, and four which are zero.
+        $cases['signature with stray bits'] = [2, static fn(): string => 'AB'];
+
+        return $cases;
+    }
+
+
+    /**
+     * @return array<string,array{callable(): string}>
+     */
+    public static function noObjectAsPayloadProvider(): array
+    {
+        $header = '{"alg":"ES256","typ":"key-attestation+jwt","x5c":["MA=="]}';
+        $with = static fn(string $payload): callable => static fn(): string => self::handBuiltJws($header, $payload);
+
+        return [
+            'an array' => [$with('["value"]')],
+            'an empty array' => [$with('[]')],
+            'a string' => [$with('"value"')],
+            'not JSON' => [$with('value')],
+            'nothing' => [$with('')],
+            'one which nests too deep' => [$with('{"deep":' . str_repeat('[', 16) . str_repeat(']', 16) . '}')],
+            'one which may not be encoded' => [
+                static fn(): string => self::handBuiltJws('{"alg":"ES256","b64":true,"x5c":["MA=="]}'),
+            ],
+        ];
+    }
+
+
+    /**
+     * The alg is one of those advertised for key proofs, whatever the library takes: asked before anything else of the
+     * header, so before a certificate is looked at.
+     */
+    #[DataProvider('algorithmNotAdvertisedProvider')]
+    public function testRefusesAnAlgorithmWhichIsNotAdvertised(string $header): void
+    {
+        foreach ([true, false] as $isToBeVerified) {
+            foreach (
+                [
+                    'The key_attestation header parameter of the key proof must be a JWT' => VciProofTypeEnum::Jwt,
+                    'An attestation proof must be a JWT' => VciProofTypeEnum::Attestation,
+                ] as $subject => $proofType
+            ) {
+                $this->assertStepRefuses(
+                    fn() => $this->sut()->checkAsSent(
+                        self::handBuiltJws($header),
+                        $proofType,
+                        self::ADVERTISED_ALGORITHMS,
+                        $isToBeVerified,
+                    ),
+                    $subject . ' signed with an algorithm this issuer advertises for key proofs.',
+                );
+            }
+        }
+    }
+
+
+    /**
+     * @return array<string,array{string}>
+     */
+    public static function algorithmNotAdvertisedProvider(): array
+    {
+        return [
+            'one the library takes' => ['{"alg":"ES384","typ":"key-attestation+jwt","x5c":["MA=="]}'],
+            'none' => ['{"alg":"none"}'],
+            'no alg' => ['{}'],
+            'an alg which is null' => ['{"alg":null}'],
+            'an alg which is a list' => ['{"alg":["ES256"]}'],
+        ];
+    }
+
+
+    /**
+     * An attestation which is not to be verified needs no certificate chain; the library still refuses one which is
+     * not an array when the attestation is parsed.
+     *
+     * @throws \Throwable
+     */
+    public function testAsksNoCertificateChainOfAnAttestationWhichIsNotToBeVerified(): void
+    {
+        $sut = $this->sut();
+        $withoutChain = $this->keyAttestation([], ['x5c' => null]);
+        $sut->checkAsSent($withoutChain, VciProofTypeEnum::Jwt, self::ADVERTISED_ALGORITHMS, false);
+        $this->assertSame(self::NONCE, $sut->parse($withoutChain, VciProofTypeEnum::Jwt)->getNonce());
+
+        $withAnObject = $this->keyAttestation([], ['x5c' => (object)['0' => base64_encode(self::$attesterDer)]]);
+        $sut->checkAsSent($withAnObject, VciProofTypeEnum::Jwt, self::ADVERTISED_ALGORITHMS, false);
+        $this->assertStepRefuses(fn() => $sut->parse($withAnObject, VciProofTypeEnum::Jwt), self::NOT_VALID);
+    }
+
+
+    /**
+     * One too long is refused before anything decodes it: the credential tooling, which has every decoder, is not
+     * built. One of exactly the length allowed is read.
+     *
+     * @throws \Throwable
+     */
+    public function testReadsNoKeyAttestationWhichIsTooLong(): void
+    {
+        $longest = $this->keyAttestationOfLength(KeyAttestationVerifier::MAX_LENGTH);
+        $this->assertSame(self::NONCE, $this->verified($longest, VciProofTypeEnum::Jwt, null)->getNonce());
+
+        $verifiableCredentialsFactoryMock = $this->createMock(VerifiableCredentialsFactory::class);
+        $verifiableCredentialsFactoryMock->expects($this->never())->method('build');
+        $sut = $this->sut(null, $verifiableCredentialsFactoryMock);
+
+        foreach ([true, false] as $isToBeVerified) {
+            $this->assertStepRefuses(
+                fn() => $sut->checkAsSent(
+                    $longest . 'A',
+                    VciProofTypeEnum::Jwt,
+                    self::ADVERTISED_ALGORITHMS,
+                    $isToBeVerified,
+                ),
+                'The key attestation is longer than the 65536 bytes this issuer reads.',
+            );
+        }
+    }
+
+
+    /**
+     * A key attestation of the length given, filled up in its header and its payload: base64url has no segment of some
+     * lengths, so the payload alone does not reach every total.
+     *
+     * @throws \Throwable
+     */
+    protected function keyAttestationOfLength(int $length): string
+    {
+        foreach (['', 'a', 'aa'] as $headerFilling) {
+            $header = ['filling' => $headerFilling];
+            $missing = $length - strlen($this->keyAttestation(['filling' => ''], $header));
+
+            foreach (range(-3, 3) as $offset) {
+                $filling = str_repeat('a', intdiv($missing * 3, 4) + $offset);
+                $keyAttestation = $this->keyAttestation(['filling' => $filling], $header);
+
+                if (strlen($keyAttestation) === $length) {
+                    return $keyAttestation;
+                }
+            }
+        }
+
+        $this->fail(sprintf('No key attestation of %d bytes was made.', $length));
+    }
+
+
+    /**
+     * As many keys as the batch size in an attestation which is the proof, since each gets a credential, and more in
+     * one a jwt proof carries. Refused for their number before any key is looked at: here none of them is one.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('attestedKeyLimitProvider')]
+    public function testLimitsHowManyKeysAreAttested(VciProofTypeEnum $proofType, int $limit): void
+    {
+        $key = $this->proofKey->toPublic()->all();
+        $this->assertCount(
+            $limit,
+            $this->sut()->parse(
+                $this->keyAttestation(['attested_keys' => array_fill(0, $limit, $key)]),
+                $proofType,
+            )->getAttestedKeys(),
+        );
+
+        $warnings = [];
+        $this->recordWarnings($warnings);
+        $this->assertStepRefuses(
+            fn() => $this->sut()->parse(
+                $this->keyAttestation(['attested_keys' => array_fill(0, $limit + 1, 'not a key')]),
+                $proofType,
+            ),
+            sprintf(
+                'The key attestation could not be parsed, is not a valid key attestation, or attests more than ' .
+                '%d keys.',
+                $limit,
+            ),
+        );
+        $this->assertSame(
+            [[
+                'Key attestation could not be parsed, or is not a valid one.',
+                ['error' => sprintf('Too many attested keys: %d, with a limit of %d.', $limit + 1, $limit)],
+            ]],
+            $warnings,
+        );
+    }
+
+
+    /**
+     * @return array<string,array{\SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum,int}>
+     */
+    public static function attestedKeyLimitProvider(): array
+    {
+        return [
+            'in a jwt proof' => [VciProofTypeEnum::Jwt, KeyAttestationVerifier::MAX_ATTESTED_KEYS_OF_JWT_PROOF],
+            'as the proof' => [VciProofTypeEnum::Attestation, ModuleConfig::VCI_BATCH_SIZE],
+        ];
+    }
+
+
+    /**
+     * The claims are asked the same of an attestation whose signature is not verified, as this one's would not be.
+     *
+     * @throws \Throwable
+     */
+    public function testChecksTheClaimsOfAnAttestationWhichIsNotVerified(): void
+    {
+        $sut = $this->sut();
+        $parse = fn(array $claims): KeyAttestation => $sut->parse(
+            $this->keyAttestation($claims, ['x5c' => null], JWKFactory::createECKey('P-256')),
+            VciProofTypeEnum::Jwt,
+        );
+        $inOrder = $parse([]);
+        $sut->checkClaims($inOrder, VciProofTypeEnum::Jwt, null);
+        $sut->checkClaims($parse(['exp' => null]), VciProofTypeEnum::Attestation, null);
+
+        $this->assertStepRefuses(
+            fn() => $sut->checkClaims($parse(['exp' => null]), VciProofTypeEnum::Jwt, null),
+            'A key attestation in the key_attestation header of a jwt proof must carry an exp claim.',
+        );
+        $this->assertStepRefuses(
+            fn() => $sut->checkClaims($parse(['nonce' => null]), VciProofTypeEnum::Jwt, null),
+            'The key attestation must carry a nonce claim obtained from the Nonce Endpoint.',
+        );
+        // The control: nothing vouches for it, so it is not one verify() takes.
+        $this->assertStepRefuses(
+            fn() => $sut->verify($inOrder, VciProofTypeEnum::Jwt, null),
+            'The key attestation must carry the certificate chain of its signing key in an x5c header.',
         );
     }
 
@@ -434,7 +891,7 @@ class KeyAttestationVerifierTest extends TestCase
         ?VciKeyAttestationRequirements $requirements,
         array $claims,
     ): void {
-        $keyAttestation = $this->sut()->verify(
+        $keyAttestation = $this->verified(
             $this->keyAttestation($claims),
             VciProofTypeEnum::Jwt,
             $requirements,
@@ -563,7 +1020,7 @@ class KeyAttestationVerifierTest extends TestCase
             'set "' . ModuleConfig::OPTION_VCI_KEY_ATTESTATION_TRUST_ANCHORS_FILENAME . '"',
         );
 
-        $this->sut()->verify($this->keyAttestation(), VciProofTypeEnum::Jwt, null);
+        $this->verified($this->keyAttestation(), VciProofTypeEnum::Jwt, null);
     }
 
 
@@ -623,7 +1080,7 @@ class KeyAttestationVerifierTest extends TestCase
         $this->assertCount(2, $sut->getTrustAnchors());
         $this->assertSame(
             self::NONCE,
-            $sut->verify($this->keyAttestation(), VciProofTypeEnum::Jwt, null)->getNonce(),
+            $this->verified($this->keyAttestation(), VciProofTypeEnum::Jwt, null, $sut)->getNonce(),
         );
     }
 
@@ -648,7 +1105,7 @@ class KeyAttestationVerifierTest extends TestCase
 
         $sut = $this->sut();
         $trustAnchors = $sut->getTrustAnchors();
-        $sut->verify($this->keyAttestation(), VciProofTypeEnum::Jwt, null);
+        $this->verified($this->keyAttestation(), VciProofTypeEnum::Jwt, null, $sut);
 
         $this->assertSame($trustAnchors, $sut->getTrustAnchors());
         $this->assertCount(1, $trustAnchors);
@@ -678,8 +1135,8 @@ class KeyAttestationVerifierTest extends TestCase
         $verifiableCredentialsFactoryMock->expects($this->once())->method('build')->willReturn(self::$facade);
         $sut = $this->sut(null, $verifiableCredentialsFactoryMock);
 
-        $sut->verify($this->keyAttestation(), VciProofTypeEnum::Jwt, null);
-        $sut->verify($this->keyAttestation(), VciProofTypeEnum::Attestation, null);
+        $this->verified($this->keyAttestation(), VciProofTypeEnum::Jwt, null, $sut);
+        $this->verified($this->keyAttestation(), VciProofTypeEnum::Attestation, null, $sut);
     }
 
 
@@ -688,7 +1145,9 @@ class KeyAttestationVerifierTest extends TestCase
      * thrown as a configuration error, which OpenId4VciProofValidator lets through to be answered as a server error:
      * as anything else it would be refused as an invalid proof, the wallet's fault. Nothing is parsed or logged here.
      */
-    public function testCredentialToolingWhichCanNotBeBuiltIsTheIssuersFault(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCredentialToolingWhichCanNotBeBuiltIsTheIssuersFault(bool $isAskedOnParsing): void
     {
         $verifiableCredentialsFactoryMock = $this->createMock(VerifiableCredentialsFactory::class);
         $verifiableCredentialsFactoryMock->method('build')
@@ -698,11 +1157,13 @@ class KeyAttestationVerifierTest extends TestCase
         $this->expectException(ConfigurationError::class);
         $this->expectExceptionMessage('Unknown or bad format (not-an-interval)');
 
-        $this->sut(null, $verifiableCredentialsFactoryMock)->verify(
-            $this->keyAttestation(),
-            VciProofTypeEnum::Jwt,
-            null,
-        );
+        $sut = $this->sut(null, $verifiableCredentialsFactoryMock);
+
+        if ($isAskedOnParsing) {
+            $sut->parse($this->keyAttestation(), VciProofTypeEnum::Jwt);
+        } else {
+            $sut->checkAsSent($this->keyAttestation(), VciProofTypeEnum::Jwt, self::ADVERTISED_ALGORITHMS, false);
+        }
     }
 
 
@@ -722,14 +1183,14 @@ class KeyAttestationVerifierTest extends TestCase
 
         $this->expectException(X509TrustStoreException::class);
 
-        $this->sut($x509Mock)->verify($this->keyAttestation(), VciProofTypeEnum::Jwt, null);
+        $this->verified($this->keyAttestation(), VciProofTypeEnum::Jwt, null, $this->sut($x509Mock));
     }
 
 
     /**
-     * The x5c is read as a JSON array from the header as sent, decoded into objects, which refuses a member name
-     * starting with a NUL character. The library decodes the header into arrays, which takes one, so such an
-     * attestation is parsed, and then refused here, as a header which can not be read: its x5c is an array of
+     * checkAsSent() decodes the header as sent into objects, to tell a JSON array from an object, and that refuses a
+     * member name starting with a NUL character. The library decodes it into arrays, which takes one. Such an
+     * attestation is refused before it is parsed, as one whose header can not be read: its x5c is an array of
      * certificates, so a refusal naming the x5c would send the wallet's developer to the wrong member.
      */
     public function testRefusesAKeyAttestationWhoseHeaderCanNotBeReadAsAnObject(): void
@@ -750,11 +1211,7 @@ class KeyAttestationVerifierTest extends TestCase
     public function testRefusesAKeyAttestationWhoseClaimCanNotBeRead(string $getter): void
     {
         $warnings = [];
-        $this->loggerServiceMock->method('warning')->willReturnCallback(
-            static function (string $message, array $context = []) use (&$warnings): void {
-                $warnings[] = [$message, $context];
-            },
-        );
+        $this->recordWarnings($warnings);
 
         $this->assertRefused(
             $this->keyAttestation(),
@@ -793,10 +1250,11 @@ class KeyAttestationVerifierTest extends TestCase
 
         $this->assertSame(
             $keyAttestationMock,
-            $this->sutParsingAs($keyAttestationMock)->verify(
+            $this->verified(
                 $this->keyAttestation(),
                 VciProofTypeEnum::Jwt,
                 new VciKeyAttestationRequirements([self::ISO_HIGH], [self::ISO_MODERATE]),
+                $this->sutParsingAs($keyAttestationMock),
             ),
         );
     }
@@ -838,7 +1296,7 @@ class KeyAttestationVerifierTest extends TestCase
     protected function sutParsingAs(KeyAttestation $keyAttestation): KeyAttestationVerifier
     {
         $keyAttestationFactoryMock = $this->createMock(KeyAttestationFactory::class);
-        $keyAttestationFactoryMock->method('fromToken')->willReturn($keyAttestation);
+        $keyAttestationFactoryMock->method('fromCompactToken')->willReturn($keyAttestation);
         $verifiableCredentialsMock = $this->createMock(VerifiableCredentials::class);
         $verifiableCredentialsMock->method('keyAttestationFactory')->willReturn($keyAttestationFactoryMock);
         $verifiableCredentialsMock->method('helpers')->willReturn(self::$facade->helpers());

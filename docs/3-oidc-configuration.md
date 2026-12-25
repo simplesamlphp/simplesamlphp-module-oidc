@@ -1334,8 +1334,26 @@ file.
 
 Until the trust anchors are set, or while they can not be used, the Credential
 Issuer metadata is refused, and the Credential Endpoint answers a request needing
-a key attestation with `server_error`. Where nothing requires one, a `jwt`
-proof's `key_attestation` header is checked for its signing algorithm only.
+a key attestation with `server_error`.
+
+A wallet may send a key attestation in a `jwt` proof whose configuration requires
+none. OpenID4VCI 1.0 still has the proof signed with a key it attests (Appendix
+D.1), so such an attestation is refused with `invalid_proof` unless:
+
+- its `alg` is one of those advertised for key proofs;
+- it is a valid key attestation: its `typ`, its `iat` and `exp`, both current, and
+  public keys in `attested_keys`;
+- the key the proof is signed with is one of these keys;
+- it has a `nonce`; a stale one is `invalid_nonce`.
+
+Its signature is not verified, so it needs no `x5c` header and no trust anchors,
+and it is no assurance about the key: anyone can write one which passes. Require
+key attestations to rely on them. Nothing is taken from it, and the credential is
+bound to the proof's key as without it.
+
+Every key attestation is read within limits, so that a request can not make the
+issuer check any number of keys: 65536 bytes of the JWT, and 100 attested keys in a
+`jwt` proof or the batch size as an `attestation` proof.
 
 ## Enabled grant types (flows)
 

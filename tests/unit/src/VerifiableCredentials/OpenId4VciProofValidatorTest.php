@@ -11,6 +11,7 @@ use JsonException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use SimpleSAML\Assert\AssertionFailedException;
@@ -23,6 +24,7 @@ use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
 use SimpleSAML\Module\oidc\Exceptions\CredentialRequestException;
 use SimpleSAML\Module\oidc\Exceptions\OidcException;
 use SimpleSAML\Module\oidc\Factories\DidFactory;
+use SimpleSAML\Module\oidc\Factories\VerifiableCredentialsFactory;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Services\NonceService;
@@ -51,9 +53,11 @@ use SimpleSAML\OpenID\Serializers\JwsSerializerEnum;
 use SimpleSAML\OpenID\SupportedAlgorithms;
 use SimpleSAML\OpenID\SupportedSerializers;
 use SimpleSAML\OpenID\VerifiableCredentials as VerifiableCredentialsService;
+use SimpleSAML\OpenID\VerifiableCredentials\Factories\KeyAttestationFactory;
 use SimpleSAML\OpenID\VerifiableCredentials\Factories\OpenId4VciProofFactory;
 use SimpleSAML\OpenID\VerifiableCredentials\KeyAttestation;
 use SimpleSAML\OpenID\VerifiableCredentials\OpenId4VciProof;
+use SimpleSAML\OpenID\X509;
 use Stringable;
 use Throwable;
 
@@ -67,10 +71,9 @@ use Throwable;
  *
  * Two guards no request can reach, each behind a check which refuses first: the attestation wording of the
  * request-wide refusal of a repeated key in validateRequest() (validateAttestationProof() refuses a key attested
- * twice, and a request carries one attestation), and the refusal of a key_attestation header which is not a string
- * in verifyKeyAttestationOfProof() (assertSignedWithAnAdvertisedAlgorithm() refuses it). The null check of
- * validateKeyAttestationNonce() is a third, behind KeyAttestationVerifier's own, and only a stand-in verifier
- * reaches it (testRefusesAKeyAttestationWithoutANonceTheVerifierLetThrough).
+ * twice, and a request carries one attestation), and the null check of validateKeyAttestationNonce(), behind
+ * KeyAttestationVerifier's own, which only a stand-in verifier reaches
+ * (testRefusesAKeyAttestationWithoutANonceTheVerifierLetThrough).
  */
 #[CoversClass(OpenId4VciProofValidator::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -127,7 +130,14 @@ class OpenId4VciProofValidatorTest extends TestCase
 
     protected MockObject $accessTokenMock;
 
+    /**
+     * The verifier as it is, but for what needs certificates: getTrustAnchors() and verify() are stand-ins, and
+     * verify() takes whatever it is given unless a test says otherwise.
+     */
     protected MockObject $keyAttestationVerifierMock;
+
+    /** How many key attestations were parsed. */
+    protected int $keyAttestationParses = 0;
 
     /** How many times the request under test sent this issuer out to resolve a DID document. */
     protected int $documentResolutions = 0;
@@ -146,6 +156,12 @@ class OpenId4VciProofValidatorTest extends TestCase
     /** @var array<int,array<string,mixed>> Public RSA keys by modulus length, generated once. */
     protected static array $rsaPublicKeys = [];
 
+    /**
+     * @var ?array{\Jose\Component\Core\JWK,string,string} A signing key, its certificate and that of its root,
+     * generated once.
+     */
+    protected static ?array $attester = null;
+
 
     protected function setUp(): void
     {
@@ -155,7 +171,8 @@ class OpenId4VciProofValidatorTest extends TestCase
         $this->didMock = $this->freshDidMock();
         $this->nonceServiceMock = $this->createMock(NonceService::class);
         $this->loggerServiceMock = $this->createMock(LoggerService::class);
-        $this->keyAttestationVerifierMock = $this->createMock(KeyAttestationVerifier::class);
+        $this->keyAttestationParses = 0;
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors', 'verify');
 
         $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
         // One advertised algorithm, so a proof signed with any other is unadvertised rather than merely
@@ -1785,17 +1802,18 @@ class OpenId4VciProofValidatorTest extends TestCase
 
     /**
      * Appendix F.1 has the `alg` of a key attestation and of each statement of a trust chain be one this issuer
-     * advertises for key proofs. Nothing else of them is evaluated, so the credential is bound to the key the
-     * `kid` header names, as it would be without them.
+     * advertises for key proofs. Whatever else they say, the credential is bound to the key the `kid` header names, as
+     * it would be without them.
      *
-     * @param array<string,mixed> $header
+     * @param callable(\Jose\Component\Core\JWK): array<string,mixed> $header From the key the proof is signed with.
      * @throws \Throwable
      */
     #[DataProvider('attachedJwtsSignedWithAnAdvertisedAlgorithmProvider')]
-    public function testAcceptsAttachedJwtsSignedWithAnAdvertisedAlgorithm(array $header): void
+    public function testAcceptsAttachedJwtsSignedWithAnAdvertisedAlgorithm(callable $header): void
     {
+        $key = JWKFactory::createECKey('P-256');
         $validatedProofs = $this->sut()->validateRequest(
-            $this->requestWithRealProofs([$this->realProof($header)]),
+            $this->requestWithRealProofs([$this->realProof($header($key), key: $key)]),
             VciCredentialBindingPolicyEnum::ProofBound,
             $this->accessTokenMock,
         );
@@ -1806,26 +1824,30 @@ class OpenId4VciProofValidatorTest extends TestCase
 
 
     /**
-     * @return array<string,array{0: array<string,mixed>}>
+     * @return array<string,array{callable(\Jose\Component\Core\JWK): array<string,mixed>}>
      */
     public static function attachedJwtsSignedWithAnAdvertisedAlgorithmProvider(): array
     {
-        $keyAttestation = self::signedJwt(['typ' => 'key-attestation+jwt']);
-        $trustChain = [self::signedJwt(['typ' => 'entity-statement+jwt']), self::signedJwt([])];
+        $keyAttestation = static fn(JWK $key): array => [
+            OpenId4VciProofValidator::HEADER_KEY_ATTESTATION => self::keyAttestationJwt([$key->toPublic()->all()]),
+        ];
+        $trustChain = static fn(): array => [
+            ClaimsEnum::TrustChain->value => [
+                self::signedJwt(['typ' => 'entity-statement+jwt']),
+                self::signedJwt([]),
+            ],
+        ];
 
         return [
-            'a key attestation' => [[OpenId4VciProofValidator::HEADER_KEY_ATTESTATION => $keyAttestation]],
+            'a key attestation' => [$keyAttestation],
+            'a trust chain' => [static fn(JWK $key): array => $trustChain()],
             // The control for the hand-built ones refused below: the same shape, its claims set an object.
-            'a key attestation built by hand' => [
-                [OpenId4VciProofValidator::HEADER_KEY_ATTESTATION => self::handBuiltJws(['alg' => 'ES256'], '{}')],
-            ],
-            'a trust chain' => [[ClaimsEnum::TrustChain->value => $trustChain]],
-            'both' => [
-                [
-                    OpenId4VciProofValidator::HEADER_KEY_ATTESTATION => $keyAttestation,
-                    ClaimsEnum::TrustChain->value => $trustChain,
+            'a trust chain with a statement built by hand' => [
+                static fn(JWK $key): array => [
+                    ClaimsEnum::TrustChain->value => [self::handBuiltJws(['alg' => 'ES256'], '{}')],
                 ],
             ],
+            'both' => [static fn(JWK $key): array => $keyAttestation($key) + $trustChain()],
         ];
     }
 
@@ -1834,11 +1856,12 @@ class OpenId4VciProofValidatorTest extends TestCase
      * @param array<string,mixed> $header
      */
     #[DataProvider('attachedJwtsWhichDoNotHoldProvider')]
-    public function testRefusesAttachedJwtsWhichDoNotHold(array $header): void
+    public function testRefusesAttachedJwtsWhichDoNotHold(array $header, string $message): void
     {
         $this->assertRefusedWith(
             'invalid_proof',
             $this->requestWithRealProofs([$this->realProof($header)]),
+            expectedMessageFragment: $message,
         );
     }
 
@@ -1846,54 +1869,76 @@ class OpenId4VciProofValidatorTest extends TestCase
     /**
      * The test configuration advertises ES256 alone.
      *
-     * @return array<string,array{0: array<string,mixed>}>
+     * @return array<string,array{array<string,mixed>,string}>
      */
     public static function attachedJwtsWhichDoNotHoldProvider(): array
     {
-        $keyAttestation = OpenId4VciProofValidator::HEADER_KEY_ATTESTATION;
         $trustChain = ClaimsEnum::TrustChain->value;
         $advertised = self::signedJwt([]);
-        $notAdvertised = self::signedJwt(
-            [],
-            key: JWKFactory::createECKey('P-384'),
-            algorithm: SignatureAlgorithmEnum::ES384,
-        );
         $base64Url = (new Helpers())->base64Url();
-        $unsigned = $base64Url->encode('{"alg":"none"}') . '.' . $base64Url->encode('{}') . '.';
-        $jsonSerialized = self::signedJwt([], serialization: JwsSerializerEnum::JsonFlattened);
-        $es256 = ['alg' => 'ES256'];
+        $header = ['alg' => 'ES256', 'typ' => 'key-attestation+jwt'];
+        $notAJwt = 'The key_attestation header parameter of the key proof must be a JWT.';
+        $notAdvertised = 'The key_attestation header parameter of the key proof must be a JWT signed with an ' .
+        'algorithm this issuer advertises for key proofs.';
+        $notParsed = 'The key attestation could not be parsed, or is not a valid key attestation.';
 
-        return [
-            'a key attestation signed with an algorithm not advertised' => [[$keyAttestation => $notAdvertised]],
-            'an unsigned key attestation' => [[$keyAttestation => $unsigned]],
-            'a key attestation in JSON serialization' => [[$keyAttestation => $jsonSerialized]],
-            'a key attestation which is not a JWS' => [[$keyAttestation => 'not-a-jws']],
-            'a key attestation which is empty' => [[$keyAttestation => '']],
-            'a key attestation which is not a string' => [[$keyAttestation => 42]],
-            'a key attestation which is a list' => [[$keyAttestation => [$advertised]]],
-            'a key attestation whose payload is not JSON' => [
-                [$keyAttestation => self::handBuiltJws($es256, 'claims')],
+        $jwts = [
+            'signed with an algorithm not advertised' => [
+                self::signedJwt(
+                    ['typ' => 'key-attestation+jwt'],
+                    key: JWKFactory::createECKey('P-384'),
+                    algorithm: SignatureAlgorithmEnum::ES384,
+                ),
+                $notAdvertised,
             ],
-            'a key attestation whose payload is a JSON array' => [
-                [$keyAttestation => self::handBuiltJws($es256, '[]')],
+            'which is unsigned' => [
+                $base64Url->encode('{"alg":"none"}') . '.' . $base64Url->encode('{}') . '.',
+                $notParsed,
             ],
-            'a key attestation whose payload is a JSON string' => [
-                [$keyAttestation => self::handBuiltJws($es256, '"claims"')],
+            'in JSON serialization' => [
+                self::signedJwt(
+                    ['typ' => 'key-attestation+jwt'],
+                    serialization: JwsSerializerEnum::JsonFlattened,
+                ),
+                $notParsed,
             ],
-            'a key attestation with an unencoded payload' => [
-                [$keyAttestation => self::handBuiltJws($es256 + ['b64' => false, 'crit' => ['b64']], '{}', false)],
+            'which is not a JWS' => ['not-a-jws', $notParsed],
+            'which is empty' => ['', $notAJwt],
+            'which is not a string' => [42, $notAJwt],
+            'which is a list' => [[$advertised], $notAJwt],
+            'whose payload is not JSON' => [self::handBuiltJws($header, 'claims'), $notParsed],
+            'whose payload is a JSON array' => [self::handBuiltJws($header, '[]'), $notParsed],
+            'whose payload is a JSON string' => [self::handBuiltJws($header, '"claims"'), $notParsed],
+            'with an unencoded payload' => [
+                self::handBuiltJws($header + ['b64' => false, 'crit' => ['b64']], '{}', false),
+                $notParsed,
             ],
-            'a trust chain with a statement signed with an algorithm not advertised' => [
-                [$trustChain => [$advertised, $notAdvertised]],
-            ],
-            'a trust chain which is one statement, not a list' => [[$trustChain => $advertised]],
-            'a trust chain which is empty' => [[$trustChain => []]],
-            'a trust chain which is not a list' => [[$trustChain => ['first' => $advertised]]],
+        ];
+        $cases = [];
+
+        foreach ($jwts as $description => [$jwt, $message]) {
+            $cases['a key attestation ' . $description] = [
+                [OpenId4VciProofValidator::HEADER_KEY_ATTESTATION => $jwt],
+                $message,
+            ];
+            $cases['a trust chain with a statement ' . $description] = [
+                [$trustChain => [$advertised, $jwt]],
+                'The trust_chain header parameter of the key proof must hold JWTs signed with an algorithm this ' .
+                'issuer advertises for key proofs.',
+            ];
+        }
+
+        $notAnArray = 'The trust_chain header parameter of the key proof must be a non-empty array of JWTs.';
+
+        return $cases + [
+            'a trust chain which is one statement, not a list' => [[$trustChain => $advertised], $notAnArray],
+            'a trust chain which is empty' => [[$trustChain => []], $notAnArray],
+            'a trust chain which is not a list' => [[$trustChain => ['first' => $advertised]], $notAnArray],
             // Decoded into PHP arrays, a JSON object whose members are named 0, 1 and so on reads as a list.
             'a trust chain which is an object with numbered members' => [
                 [$trustChain => (object)['0' => $advertised]],
+                $notAnArray,
             ],
-            'a trust chain with a statement which is not a string' => [[$trustChain => [$advertised, 42]]],
         ];
     }
 
@@ -2295,17 +2340,79 @@ class OpenId4VciProofValidatorTest extends TestCase
      ****************************************************************************************************/
 
     /**
+     * The key attestation verifier with the methods given as stand-ins, and otherwise as it is.
+     */
+    protected function keyAttestationVerifier(string ...$standIns): KeyAttestationVerifier&MockObject
+    {
+        $real = self::realVerifiableCredentials();
+        $verifiableCredentialsMock = $this->createMock(VerifiableCredentialsService::class);
+        $verifiableCredentialsMock->method('helpers')->willReturn($real->helpers());
+        // Asked for once for each key attestation which is parsed.
+        $verifiableCredentialsMock->method('keyAttestationFactory')->willReturnCallback(
+            function () use ($real): KeyAttestationFactory {
+                $this->keyAttestationParses++;
+
+                return $real->keyAttestationFactory();
+            },
+        );
+        $verifiableCredentialsFactoryMock = $this->createMock(VerifiableCredentialsFactory::class);
+        $verifiableCredentialsFactoryMock->method('build')->willReturn($verifiableCredentialsMock);
+
+        return $this->getMockBuilder(KeyAttestationVerifier::class)
+            ->setConstructorArgs([
+                $this->moduleConfigMock,
+                $verifiableCredentialsFactoryMock,
+                new X509(),
+                $this->loggerServiceMock,
+            ])
+            ->onlyMethods($standIns)
+            ->getMock();
+    }
+
+
+    /**
+     * @return array{\Jose\Component\Core\JWK,string,string} The key which signs key attestations, its certificate and
+     * that of the root it chains to, both in DER.
+     */
+    protected static function attester(): array
+    {
+        if (self::$attester === null) {
+            $rootKey = CertificateBuilder::ecKey();
+            $key = CertificateBuilder::ecKey();
+            self::$attester = [
+                JWKFactory::createFromKey(CertificateBuilder::privateKeyPem($key)),
+                CertificateBuilder::certificate(
+                    'CN=Key Storage Component',
+                    $key,
+                    'CN=Key Attestation Root CA',
+                    $rootKey,
+                    CertificateBuilder::leafExtensions(),
+                ),
+                CertificateBuilder::root($rootKey, 'CN=Key Attestation Root CA'),
+            ];
+        }
+
+        return self::$attester;
+    }
+
+
+    /**
      * A key attestation as a wallet provider signs one, attesting the keys given, with a nonce of its own.
      *
-     * @param list<array<string,mixed>> $attestedKeys
+     * @param array<array-key,mixed>|object $attestedKeys
      * @param array<string,mixed> $claims A claim given as null is left out.
+     * @param array<string,mixed> $header Likewise.
+     * @param ?\Jose\Component\Core\JWK $signingKey The key of the certificate in its x5c unless given.
      * @return non-empty-string
      */
     protected static function keyAttestationJwt(
-        array $attestedKeys,
+        array|object $attestedKeys,
         array $claims = [],
         SignatureAlgorithmEnum $algorithm = SignatureAlgorithmEnum::ES256,
+        array $header = [],
+        ?JWK $signingKey = null,
     ): string {
+        [$attesterKey, $attesterDer] = self::attester();
         $now = time();
 
         /** @var array<non-empty-string,mixed> $payload */
@@ -2320,33 +2427,100 @@ class OpenId4VciProofValidatorTest extends TestCase
             static fn(mixed $value): bool => $value !== null,
         );
 
+        /** @var array<non-empty-string,mixed> $header */
+        $header = array_filter(
+            ['typ' => 'key-attestation+jwt', 'x5c' => [base64_encode($attesterDer)], ...$header],
+            static fn(mixed $value): bool => $value !== null,
+        );
+
         /** @var non-empty-string */
         return self::signedJwt(
-            ['typ' => 'key-attestation+jwt'],
+            $header,
             $payload,
-            $algorithm === SignatureAlgorithmEnum::ES384 ? JWKFactory::createECKey('P-384') : null,
+            $algorithm === SignatureAlgorithmEnum::ES384 ?
+            JWKFactory::createECKey('P-384') :
+            $signingKey ?? $attesterKey,
             $algorithm,
         );
     }
 
 
     /**
-     * Has the key attestation verifier accept whatever it is given, parsed by the library, and record how it was
-     * asked.
+     * The ways a key attestation reaches this issuer: in a jwt proof whose configuration requires one, in a jwt proof
+     * whose configuration does not, and as the proof.
      *
-     * @param mixed[] $calls Each call's arguments: the key attestation, the proof type and the requirements.
+     * @return array<string,array{object,\SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum}> The proof types the
+     * configuration takes, and the one the request uses.
+     */
+    public static function entryPathProvider(): array
+    {
+        return [
+            ...array_map(
+                static fn(array $arguments): array => [...$arguments, VciProofTypeEnum::Jwt],
+                self::entryPathInAJwtProofProvider(),
+            ),
+            'as the proof' => [
+                new VciCredentialProofTypes(['attestation' => null]),
+                VciProofTypeEnum::Attestation,
+            ],
+        ];
+    }
+
+
+    /**
+     * @return array<string,array{object}> The proof types the configuration takes.
+     */
+    public static function entryPathInAJwtProofProvider(): array
+    {
+        return [
+            'required of a jwt proof' => [self::jwtRequiringKeyAttestations()],
+            'in a jwt proof, required by nothing' => [VciCredentialProofTypes::jwtOnly()],
+        ];
+    }
+
+
+    /**
+     * A request with the key attestation given, in a jwt proof signed with the key given or as the proof.
+     *
+     * @return array<string,mixed>
+     */
+    protected function requestCarrying(string $keyAttestation, VciProofTypeEnum $proofType, JWK $key): array
+    {
+        return $proofType === VciProofTypeEnum::Jwt ?
+        $this->requestWithRealProofs([$this->realProof(['key_attestation' => $keyAttestation], key: $key)]) :
+        ['proofs' => ['attestation' => [$keyAttestation]]];
+    }
+
+
+    /**
+     * @return list<array<string,mixed>> Different public keys, the one given first.
+     */
+    protected static function publicKeys(int $count, JWK $first): array
+    {
+        $keys = [$first->toPublic()->all()];
+
+        while (count($keys) < $count) {
+            $keys[] = JWKFactory::createECKey('P-256')->toPublic()->all();
+        }
+
+        return $keys;
+    }
+
+
+    /**
+     * Has the key attestation verifier accept whatever it is given to verify, and record how it was asked.
+     *
+     * @param mixed[] $calls Each call's arguments: the JWT of the key attestation, the proof type and the requirements.
      */
     protected function verifierAccepts(array &$calls = []): void
     {
         $this->keyAttestationVerifierMock->method('verify')->willReturnCallback(
             static function (
-                string $jwt,
+                KeyAttestation $keyAttestation,
                 VciProofTypeEnum $proofType,
                 ?VciKeyAttestationRequirements $requirements,
-            ) use (&$calls): KeyAttestation {
-                $calls[] = [$jwt, $proofType, $requirements];
-
-                return self::realVerifiableCredentials()->keyAttestationFactory()->fromToken($jwt);
+            ) use (&$calls): void {
+                $calls[] = [$keyAttestation->getToken(), $proofType, $requirements];
             },
         );
     }
@@ -2388,7 +2562,7 @@ class OpenId4VciProofValidatorTest extends TestCase
     /**
      * Appendix F.1 and D.1: a jwt proof carrying a key attestation of the key it is signed with. One credential, for
      * the proof's own key; the attestation is asked of the verifier for the jwt proof type, with the configuration's
-     * requirements, after the trust anchors were loaded.
+     * requirements.
      *
      * @throws \Throwable
      */
@@ -2399,7 +2573,6 @@ class OpenId4VciProofValidatorTest extends TestCase
         $requirements = new VciKeyAttestationRequirements(['iso_18045_high']);
         $calls = [];
         $this->verifierAccepts($calls);
-        $this->keyAttestationVerifierMock->expects($this->once())->method('getTrustAnchors');
 
         $validatedProofs = $this->validateWith(
             $this->requestWithRealProofs([$this->realProof(['key_attestation' => $keyAttestation], key: $key)]),
@@ -2416,17 +2589,27 @@ class OpenId4VciProofValidatorTest extends TestCase
 
     /**
      * A batch of jwt proofs which carry one attestation of all their keys, as HAIP 1.0 section 4.5.1 has a wallet do,
-     * gets one credential per proof, not one per proof for each attested key.
+     * gets one credential per proof, not one per proof for each attested key. The attestation, which here attests as
+     * many keys as it may, is parsed and verified once for all of them.
      *
      * @throws \Throwable
      */
-    public function testIssuesOneCredentialPerJwtProofWhenTheyShareAKeyAttestation(): void
-    {
-        $keys = [JWKFactory::createECKey('P-256'), JWKFactory::createECKey('P-256')];
-        $keyAttestation = self::keyAttestationJwt(
-            array_map(static fn(JWK $key): array => $key->toPublic()->all(), $keys),
-        );
-        $this->verifierAccepts();
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testIssuesOneCredentialPerJwtProofWhenTheyShareAKeyAttestation(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
+        $keys = [
+            JWKFactory::createECKey('P-256'),
+            JWKFactory::createECKey('P-256'),
+            JWKFactory::createECKey('P-256'),
+        ];
+        $keyAttestation = self::keyAttestationJwt([
+            ...self::publicKeys(KeyAttestationVerifier::MAX_ATTESTED_KEYS_OF_JWT_PROOF - 2, $keys[0]),
+            $keys[1]->toPublic()->all(),
+            $keys[2]->toPublic()->all(),
+        ]);
+        $calls = [];
+        $this->verifierAccepts($calls);
         $proofs = [];
 
         foreach ($keys as $index => $key) {
@@ -2441,10 +2624,7 @@ class OpenId4VciProofValidatorTest extends TestCase
             );
         }
 
-        $validatedProofs = $this->validateWith(
-            $this->requestWithRealProofs($proofs),
-            self::jwtRequiringKeyAttestations(),
-        );
+        $validatedProofs = $this->validateWith($this->requestWithRealProofs($proofs), $proofTypes);
 
         $this->assertSame(
             array_map(static fn(JWK $key): string => $key->thumbprint('sha256'), $keys),
@@ -2452,6 +2632,370 @@ class OpenId4VciProofValidatorTest extends TestCase
                 static fn(?ValidatedOpenId4VciProof $proof): ?string => $proof?->getKeyThumbprint(),
                 $validatedProofs,
             ),
+        );
+        $this->assertSame(1, $this->keyAttestationParses);
+        $this->assertCount($proofTypes->requiresKeyAttestation(VciProofTypeEnum::Jwt) ? 1 : 0, $calls);
+    }
+
+
+    /**
+     * Sharing one does not spare a proof its own check: the key of each has to be among the attested ones.
+     */
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testRefusesAJwtProofWhoseKeyIsNotAttestedByTheKeyAttestationAnotherProofShares(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
+        $this->verifierAccepts();
+        $attestedKey = JWKFactory::createECKey('P-256');
+        $keyAttestation = self::keyAttestationJwt([$attestedKey->toPublic()->all()]);
+        $proofs = [];
+
+        foreach ([$attestedKey, JWKFactory::createECKey('P-256')] as $key) {
+            $proofs[] = $this->realProof(
+                ['jwk' => $key->toPublic()->all(), 'key_attestation' => $keyAttestation],
+                without: ['kid'],
+                key: $key,
+            );
+        }
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWithRealProofs($proofs),
+            expectedMessageFragment: 'The key proof is not signed with a key its key attestation attests.',
+            proofTypes: $proofTypes,
+        );
+    }
+
+
+    /**
+     * What was checked of an attestation holds for the request it came with: one taken unverified, where nothing
+     * requires it, is verified when the next request sends it to a configuration which does.
+     *
+     * @throws \Throwable
+     */
+    public function testKeepsNoKeyAttestationFromOneRequestToTheNext(): void
+    {
+        $key = JWKFactory::createECKey('P-256');
+        $request = $this->requestCarrying(
+            self::keyAttestationJwt([$key->toPublic()->all()]),
+            VciProofTypeEnum::Jwt,
+            $key,
+        );
+        $calls = [];
+        $this->verifierAccepts($calls);
+        $sut = $this->sut();
+        $policy = VciCredentialBindingPolicyEnum::ProofBound;
+
+        $sut->validateRequest($request, $policy, $this->accessTokenMock, VciCredentialProofTypes::jwtOnly());
+        $this->assertSame([], $calls);
+
+        $sut->validateRequest($request, $policy, $this->accessTokenMock, self::jwtRequiringKeyAttestations());
+        $this->assertCount(1, $calls);
+        $this->assertSame(2, $this->keyAttestationParses);
+    }
+
+
+    /**
+     * More attested keys than a batch may have are in order in a jwt proof, which gets one credential, for its own key;
+     * as the proof they are not, each getting one there (testCapsTheKeysOfAnAttestationProofAtTheBatchSize).
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testIssuesOneCredentialForAJwtProofWhoseKeyAttestationAttestsMoreKeysThanABatch(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
+        $this->verifierAccepts();
+        $key = JWKFactory::createECKey('P-256');
+        $keyAttestation = self::keyAttestationJwt(self::publicKeys(ModuleConfig::VCI_BATCH_SIZE + 1, $key));
+
+        $validatedProofs = $this->validateWith(
+            $this->requestCarrying($keyAttestation, VciProofTypeEnum::Jwt, $key),
+            $proofTypes,
+        );
+
+        $this->assertCount(1, $validatedProofs);
+        $this->assertSame($key->thumbprint('sha256'), $validatedProofs[0]?->getKeyThumbprint());
+    }
+
+
+    /**
+     * A key attestation is read once the proof carrying it is known to be signed with the key it names: here the
+     * attestation is not a valid one, and it is the signature of the proof which is refused.
+     */
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testReadsNoKeyAttestationOfAProofWhoseSignatureDoesNotHold(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
+        $proof = $this->realProof(['key_attestation' => self::keyAttestationJwt(['not a key'])]);
+        $this->resolvedKeys[self::HOLDER_DID_URL] = self::OTHER_PUBLIC_EC_JWK;
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWithRealProofs([$proof]),
+            expectedMessageFragment: 'Key proof signature could not be verified.',
+            proofTypes: $proofTypes,
+        );
+        $this->assertSame(0, $this->keyAttestationParses);
+    }
+
+
+    /**
+     * What is refused of a key attestation whichever way it comes, for a fault of its own. The rows are
+     * KeyAttestationVerifierTest's, one for each step; here it is that every way takes each step.
+     *
+     * @param callable(list<array<string,mixed>>): string $keyAttestation From the keys to attest.
+     */
+    #[DataProvider('refusedKeyAttestationProvider')]
+    public function testRefusesAKeyAttestationWhichIsNotInOrderWhicheverWayItComes(
+        callable $keyAttestation,
+        string $message,
+        int $parses,
+    ): void {
+        foreach (self::entryPathProvider() as [$proofTypes, $proofType]) {
+            $this->setUp();
+            $this->keyAttestationVerifierMock->expects($this->never())->method('verify');
+            // Those of one which has to be verified are read before the key of the proof is resolved.
+            $readsTrustAnchors = $parses > 0 && $proofTypes->requiresKeyAttestation(VciProofTypeEnum::Jwt);
+            $this->keyAttestationVerifierMock->expects($readsTrustAnchors ? $this->once() : $this->never())
+                ->method('getTrustAnchors');
+            $key = JWKFactory::createECKey('P-256');
+
+            $this->assertRefusedWith(
+                'invalid_proof',
+                $this->requestCarrying($keyAttestation([$key->toPublic()->all()]), $proofType, $key),
+                expectedMessageFragment: $message,
+                proofTypes: $proofTypes,
+            );
+            $this->assertSame($parses, $this->keyAttestationParses);
+        }
+    }
+
+
+    /**
+     * @return array<string,array{callable(list<array<string,mixed>>): string,string,int}> The key attestation, the
+     * refusal, and how often it was parsed.
+     */
+    public static function refusedKeyAttestationProvider(): array
+    {
+        $notValid = 'The key attestation could not be parsed, is not a valid key attestation, or attests more than';
+
+        return [
+            'too long' => [
+                static fn(array $keys): string => self::keyAttestationJwt(
+                    $keys,
+                    ['filling' => str_repeat('a', KeyAttestationVerifier::MAX_LENGTH)],
+                ),
+                'The key attestation is longer than the 65536 bytes this issuer reads.',
+                0,
+            ],
+            // With a certificate chain in order, so that it is the algorithm which stops it from being read.
+            'an algorithm not advertised' => [
+                static fn(array $keys): string => self::keyAttestationJwt($keys, [], SignatureAlgorithmEnum::ES384),
+                'signed with an algorithm this issuer advertises for key proofs.',
+                0,
+            ],
+            'an empty signature' => [
+                static function (array $keys): string {
+                    $keyAttestation = self::keyAttestationJwt($keys);
+
+                    return substr($keyAttestation, 0, (int)strrpos($keyAttestation, '.') + 1);
+                },
+                'The key attestation could not be parsed, or is not a valid key attestation.',
+                0,
+            ],
+            'a header which can not be read as an object' => [
+                static fn(array $keys): string => self::keyAttestationJwt($keys, header: ["\0extension" => 'value']),
+                'The protected header of the key attestation could not be read.',
+                0,
+            ],
+            'too many keys' => [
+                static fn(array $keys): string => self::keyAttestationJwt(array_fill(0, 101, $keys[0])),
+                $notValid,
+                1,
+            ],
+            'attested keys which are an object' => [
+                static fn(array $keys): string => self::keyAttestationJwt((object)$keys),
+                $notValid,
+                1,
+            ],
+            'a status which is an array' => [
+                static fn(array $keys): string => self::keyAttestationJwt($keys, ['status' => []]),
+                $notValid,
+                1,
+            ],
+            'another type' => [
+                static fn(array $keys): string => self::keyAttestationJwt($keys, header: ['typ' => 'JWT']),
+                $notValid,
+                1,
+            ],
+            'one which has expired' => [
+                static fn(array $keys): string => self::keyAttestationJwt($keys, ['exp' => time() - 3600]),
+                $notValid,
+                1,
+            ],
+        ];
+    }
+
+
+    /**
+     * A certificate chain is needed where the attestation is verified, and only there.
+     *
+     * @throws \Throwable
+     */
+    public function testNeedsACertificateChainOnlyOfAKeyAttestationWhichIsVerified(): void
+    {
+        foreach (self::entryPathProvider() as [$proofTypes, $proofType]) {
+            $this->setUp();
+            $this->keyAttestationVerifierMock->expects($this->never())->method('verify');
+            $key = JWKFactory::createECKey('P-256');
+            $request = $this->requestCarrying(
+                self::keyAttestationJwt([$key->toPublic()->all()], header: ['x5c' => null]),
+                $proofType,
+                $key,
+            );
+
+            if (!$proofTypes->requiresKeyAttestation($proofType)) {
+                $this->assertCount(1, $this->validateWith($request, $proofTypes));
+
+                continue;
+            }
+
+            $this->assertRefusedWith(
+                'invalid_proof',
+                $request,
+                expectedMessageFragment: 'must carry the certificate chain of its signing key in an x5c header',
+                proofTypes: $proofTypes,
+            );
+        }
+    }
+
+
+    /**
+     * With the verifier as it is, trust anchors and signatures included: an attestation signed with the key of its
+     * certificate is taken every way it comes, and one signed with another key only where nothing requires it.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('entryPathProvider')]
+    public function testVerifiesTheSignatureOfAKeyAttestationWhereItIsRequired(
+        VciCredentialProofTypes $proofTypes,
+        VciProofTypeEnum $proofType,
+    ): void {
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors');
+        $this->keyAttestationVerifierMock->method('getTrustAnchors')
+            ->willReturn([(new X509())->certificateFactory()->fromDer(self::attester()[2])]);
+        $key = JWKFactory::createECKey('P-256');
+        $attestedKeys = [$key->toPublic()->all()];
+
+        $this->assertCount(1, $this->validateWith(
+            $this->requestCarrying(self::keyAttestationJwt($attestedKeys), $proofType, $key),
+            $proofTypes,
+        ));
+
+        $forged = $this->requestCarrying(
+            self::keyAttestationJwt($attestedKeys, signingKey: JWKFactory::createECKey('P-256')),
+            $proofType,
+            $key,
+        );
+
+        if (!$proofTypes->requiresKeyAttestation($proofType)) {
+            $this->assertCount(1, $this->validateWith($forged, $proofTypes));
+
+            return;
+        }
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $forged,
+            expectedMessageFragment: 'The key attestation signature could not be verified with the key of its',
+            proofTypes: $proofTypes,
+        );
+    }
+
+
+    /**
+     * Appendices D.1 and F.1 for an attestation nothing requires, which no verify() asks this of: an exp and a nonce.
+     */
+    #[TestWith(['exp', 'must carry an exp claim'])]
+    #[TestWith(['nonce', 'must carry a nonce claim obtained from the Nonce Endpoint'])]
+    public function testRefusesAKeyAttestationNothingRequiresWithoutAClaimAJwtProofNeeds(
+        string $claim,
+        string $message,
+    ): void {
+        $key = JWKFactory::createECKey('P-256');
+        // Stale as well, which is said only of a proof otherwise sound.
+        $this->noncesRefused('nonce-value');
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestCarrying(
+                self::keyAttestationJwt([$key->toPublic()->all()], [$claim => null]),
+                VciProofTypeEnum::Jwt,
+                $key,
+            ),
+            expectedMessageFragment: $message,
+        );
+    }
+
+
+    /**
+     * Before its key is resolved, which for a did:web is a request to a host the wallet names.
+     */
+    public function testRefusesAJwtProofWithoutTheKeyAttestationItsConfigurationRequiresBeforeResolvingItsKey(): void
+    {
+        $this->didMock->expects($this->never())->method($this->anything());
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWith(['getKeyId' => self::HOLDER_DID_WEB_URL]),
+            expectedMessageFragment: 'requires every key proof to carry a key attestation in its ' .
+            'key_attestation header.',
+            proofTypes: new VciCredentialProofTypes(['jwt' => new VciKeyAttestationRequirements()]),
+        );
+    }
+
+
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testRefusesAKeyAttestationWithoutAnObjectAsItsPayloadBeforeResolvingTheKeyOfItsProof(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
+        [$header, , $signature] = explode('.', self::keyAttestationJwt([self::OTHER_PUBLIC_EC_JWK]));
+        $this->didMock->expects($this->never())->method($this->anything());
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            $this->requestWithRealProofs([$this->realProof([
+                'kid' => self::HOLDER_DID_WEB_URL,
+                // An empty JSON array.
+                'key_attestation' => $header . '.W10.' . $signature,
+            ])]),
+            expectedMessageFragment: 'The key attestation could not be parsed, or is not a valid key attestation.',
+            proofTypes: $proofTypes,
+        );
+    }
+
+
+    /**
+     * Or a key which can not be resolved would be answered instead, as the wallet's fault.
+     *
+     * @throws \Throwable
+     */
+    public function testReadsTheTrustAnchorsOfARequiredKeyAttestationBeforeResolvingTheKeyOfItsProof(): void
+    {
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors');
+        $this->keyAttestationVerifierMock->method('getTrustAnchors')
+            ->willThrowException(new ConfigurationError('No trust anchors.'));
+        $this->didMock->expects($this->never())->method($this->anything());
+
+        $this->expectException(ConfigurationError::class);
+
+        $this->validateWith(
+            $this->requestWithRealProofs([$this->realProof([
+                'kid' => self::HOLDER_DID_WEB_URL,
+                'key_attestation' => self::keyAttestationJwt([self::OTHER_PUBLIC_EC_JWK]),
+            ])]),
+            self::jwtRequiringKeyAttestations(),
         );
     }
 
@@ -2474,9 +3018,13 @@ class OpenId4VciProofValidatorTest extends TestCase
      * Appendix D.1: "the Credential Issuer MUST validate that the JWT used as a proof is signed by a key contained in
      * the attestation".
      */
-    public function testRefusesAJwtProofWhoseKeyAttestationDoesNotAttestItsKey(): void
-    {
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testRefusesAJwtProofWhoseKeyAttestationDoesNotAttestItsKey(
+        VciCredentialProofTypes $proofTypes,
+    ): void {
         $this->verifierAccepts();
+        // Stale as well, which is said only of a proof otherwise sound.
+        $this->noncesRefused('nonce-value', self::KEY_ATTESTATION_NONCE);
 
         $this->assertRefusedWith(
             'invalid_proof',
@@ -2484,7 +3032,7 @@ class OpenId4VciProofValidatorTest extends TestCase
                 $this->realProof(['key_attestation' => self::keyAttestationJwt([self::OTHER_PUBLIC_EC_JWK])]),
             ]),
             expectedMessageFragment: 'The key proof is not signed with a key its key attestation attests.',
-            proofTypes: self::jwtRequiringKeyAttestations(),
+            proofTypes: $proofTypes,
         );
     }
 
@@ -2529,48 +3077,20 @@ class OpenId4VciProofValidatorTest extends TestCase
      * Appendices F.1 and F.3: the nonce of a key attestation is a c_nonce this issuer gave, and one it did not give,
      * or which has expired, is answered as section 8.3.1.2 has it, so the wallet asks for a fresh one.
      */
-    #[DataProvider('proofTypeProvider')]
-    public function testAnswersAStaleKeyAttestationNonceWithInvalidNonce(VciProofTypeEnum $proofType): void
-    {
+    #[DataProvider('entryPathProvider')]
+    public function testAnswersAStaleKeyAttestationNonceWithInvalidNonce(
+        VciCredentialProofTypes $proofTypes,
+        VciProofTypeEnum $proofType,
+    ): void {
         $key = JWKFactory::createECKey('P-256');
-        $keyAttestation = self::keyAttestationJwt([$key->toPublic()->all()]);
         $this->verifierAccepts();
         $this->noncesRefused(self::KEY_ATTESTATION_NONCE);
 
         $this->assertRefusedWith(
             'invalid_nonce',
-            $proofType === VciProofTypeEnum::Jwt ?
-            $this->requestWithRealProofs([$this->realProof(['key_attestation' => $keyAttestation], key: $key)]) :
-            ['proofs' => ['attestation' => [$keyAttestation]]],
+            $this->requestCarrying(self::keyAttestationJwt([$key->toPublic()->all()]), $proofType, $key),
             expectedMessageFragment: 'The c_nonce of the key attestation is invalid or expired.',
-            proofTypes: new VciCredentialProofTypes([$proofType->value => new VciKeyAttestationRequirements()]),
-        );
-    }
-
-
-    /**
-     * A nonce is only ever reported on a proof which is otherwise sound: invalid_nonce sends the wallet for a fresh
-     * nonce, which would not mend anything else.
-     */
-    public function testReportsAKeyAttestationNonceOnlyOnceEverythingElseHolds(): void
-    {
-        $this->verifierAccepts();
-        $this->noncesRefused(self::KEY_ATTESTATION_NONCE);
-
-        $this->assertRefusedWith(
-            'invalid_proof',
-            $this->requestWithRealProofs([
-                $this->realProof(['key_attestation' => self::keyAttestationJwt([self::OTHER_PUBLIC_EC_JWK])]),
-            ]),
-            expectedMessageFragment: 'not signed with a key its key attestation attests',
-            proofTypes: self::jwtRequiringKeyAttestations(),
-        );
-
-        $this->assertRefusedWith(
-            'invalid_proof',
-            ['proofs' => ['attestation' => [self::keyAttestationJwt(array_fill(0, 9, self::PUBLIC_EC_JWK))]]],
-            expectedMessageFragment: 'attests more keys than the advertised batch size',
-            proofTypes: new VciCredentialProofTypes(['attestation' => null]),
+            proofTypes: $proofTypes,
         );
     }
 
@@ -2578,7 +3098,8 @@ class OpenId4VciProofValidatorTest extends TestCase
     /**
      * The proof's own nonce is asked first, so a request whose nonces are both stale is told about the proof's.
      */
-    public function testReportsTheProofNonceBeforeTheKeyAttestationNonce(): void
+    #[DataProvider('entryPathInAJwtProofProvider')]
+    public function testReportsTheProofNonceBeforeTheKeyAttestationNonce(VciCredentialProofTypes $proofTypes): void
     {
         $key = JWKFactory::createECKey('P-256');
         $this->verifierAccepts();
@@ -2586,55 +3107,35 @@ class OpenId4VciProofValidatorTest extends TestCase
 
         $this->assertRefusedWith(
             'invalid_nonce',
-            $this->requestWithRealProofs([
-                $this->realProof(['key_attestation' => self::keyAttestationJwt([$key->toPublic()->all()])], key: $key),
-            ]),
+            $this->requestCarrying(self::keyAttestationJwt([$key->toPublic()->all()]), VciProofTypeEnum::Jwt, $key),
             expectedMessageFragment: 'c_nonce is invalid or expired.',
-            proofTypes: self::jwtRequiringKeyAttestations(),
+            proofTypes: $proofTypes,
         );
-    }
-
-
-    /**
-     * Where the configuration requires no key attestation, one a proof carries is checked for its alg only, as before:
-     * nothing is verified of it, and no trust anchors are needed for it.
-     *
-     * @throws \Throwable
-     */
-    public function testLeavesAKeyAttestationNoConfigurationRequiresUnverified(): void
-    {
-        $this->keyAttestationVerifierMock->expects($this->never())->method('verify');
-        $this->keyAttestationVerifierMock->expects($this->never())->method('getTrustAnchors');
-
-        $validatedProofs = $this->validateWith(
-            $this->requestWithRealProofs([
-                $this->realProof(['key_attestation' => self::keyAttestationJwt([self::OTHER_PUBLIC_EC_JWK])]),
-            ]),
-            new VciCredentialProofTypes(['jwt' => null, 'attestation' => null]),
-        );
-
-        $this->assertCount(1, $validatedProofs);
     }
 
 
     /**
      * Trust anchors which can not be used are this issuer's fault, answered as a server error by the Credential
-     * Endpoint, not the wallet's: refused before any proof is read.
+     * Endpoint, not the wallet's. An attestation nothing requires needs none.
+     *
+     * @throws \Throwable
      */
-    #[DataProvider('proofTypeProvider')]
-    public function testLeavesUnusableKeyAttestationTrustAnchorsToTheCaller(VciProofTypeEnum $proofType): void
-    {
+    #[DataProvider('entryPathProvider')]
+    public function testLeavesUnusableKeyAttestationTrustAnchorsToTheCaller(
+        VciCredentialProofTypes $proofTypes,
+        VciProofTypeEnum $proofType,
+    ): void {
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors');
         $this->keyAttestationVerifierMock->method('getTrustAnchors')
             ->willThrowException(new ConfigurationError('No trust anchors.'));
-        $this->proofFactoryMock->expects($this->never())->method('fromToken');
-        $this->keyAttestationVerifierMock->expects($this->never())->method('verify');
+        $key = JWKFactory::createECKey('P-256');
+        $request = $this->requestCarrying(self::keyAttestationJwt([$key->toPublic()->all()]), $proofType, $key);
 
-        $this->expectException(ConfigurationError::class);
+        if ($proofTypes->requiresKeyAttestation($proofType)) {
+            $this->expectException(ConfigurationError::class);
+        }
 
-        $this->validateWith(
-            ['proofs' => [$proofType->value => [self::keyAttestationJwt([self::PUBLIC_EC_JWK])]]],
-            new VciCredentialProofTypes([$proofType->value => new VciKeyAttestationRequirements()]),
-        );
+        $this->assertCount(1, $this->validateWith($request, $proofTypes));
     }
 
 
@@ -2723,7 +3224,6 @@ class OpenId4VciProofValidatorTest extends TestCase
         $requirements = new VciKeyAttestationRequirements(null, ['iso_18045_moderate']);
         $calls = [];
         $this->verifierAccepts($calls);
-        $this->keyAttestationVerifierMock->expects($this->once())->method('getTrustAnchors');
         // Nothing of a jwt proof is asked of an attestation proof.
         $this->proofFactoryMock->expects($this->never())->method('fromToken');
         $didKeys = [];
@@ -2807,10 +3307,7 @@ class OpenId4VciProofValidatorTest extends TestCase
         $this->assertRefusedWith(
             'invalid_proof',
             ['proofs' => ['attestation' => [self::keyAttestationJwt($keys)]]],
-            expectedMessageFragment: sprintf(
-                'The key attestation attests more keys than the advertised batch size of %d.',
-                ModuleConfig::VCI_BATCH_SIZE,
-            ),
+            expectedMessageFragment: sprintf('or attests more than %d keys.', ModuleConfig::VCI_BATCH_SIZE),
             proofTypes: $proofTypes,
         );
 
@@ -2820,6 +3317,30 @@ class OpenId4VciProofValidatorTest extends TestCase
                 ['proofs' => ['attestation' => [self::keyAttestationJwt(array_slice($keys, 1))]]],
                 $proofTypes,
             ),
+        );
+    }
+
+
+    /**
+     * Asked again of the attestation parsed, should parsing ever take more keys, and before its nonce, for which a
+     * wallet would be sent for a fresh one and send the same keys again.
+     */
+    public function testRefusesMoreAttestedKeysThanTheBatchSizeShouldParsingTakeThem(): void
+    {
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors', 'verify', 'parse');
+        $this->keyAttestationVerifierMock->method('parse')->willReturnCallback(
+            static fn(string $keyAttestationJwt): KeyAttestation => self::realVerifiableCredentials()
+                ->keyAttestationFactory()
+                ->fromToken($keyAttestationJwt),
+        );
+        $this->noncesRefused(self::KEY_ATTESTATION_NONCE);
+        $keys = self::publicKeys(ModuleConfig::VCI_BATCH_SIZE + 1, JWKFactory::createECKey('P-256'));
+
+        $this->assertRefusedWith(
+            'invalid_proof',
+            ['proofs' => ['attestation' => [self::keyAttestationJwt($keys)]]],
+            expectedMessageFragment: 'attests more keys than the advertised batch size of 8.',
+            proofTypes: new VciCredentialProofTypes(['attestation' => null]),
         );
     }
 
@@ -2943,25 +3464,28 @@ class OpenId4VciProofValidatorTest extends TestCase
      * asked before the verifier sees it.
      */
     #[DataProvider('attestationProofNotSignedAsAdvertisedProvider')]
-    public function testRefusesAnAttestationProofNotSignedWithAnAdvertisedAlgorithm(callable $attestation): void
-    {
+    public function testRefusesAnAttestationProofNotSignedWithAnAdvertisedAlgorithm(
+        callable $attestation,
+        string $message,
+    ): void {
         $this->keyAttestationVerifierMock->expects($this->never())->method('verify');
 
         $this->assertRefusedWith(
             'invalid_proof',
             ['proofs' => ['attestation' => [$attestation()]]],
-            expectedMessageFragment: 'An attestation proof must be a JWT signed with an algorithm this issuer ' .
-            'advertises for key proofs.',
+            expectedMessageFragment: $message,
             proofTypes: new VciCredentialProofTypes(['attestation' => null]),
         );
     }
 
 
     /**
-     * @return array<string,array{callable(): string}>
+     * @return array<string,array{callable(): string,string}>
      */
     public static function attestationProofNotSignedAsAdvertisedProvider(): array
     {
+        $notParsed = 'The key attestation could not be parsed, or is not a valid key attestation.';
+
         return [
             'an algorithm not advertised' => [
                 static fn(): string => self::keyAttestationJwt(
@@ -2969,14 +3493,16 @@ class OpenId4VciProofValidatorTest extends TestCase
                     [],
                     SignatureAlgorithmEnum::ES384,
                 ),
+                'An attestation proof must be a JWT signed with an algorithm this issuer advertises for key proofs.',
             ],
-            'not a JWT' => [static fn(): string => 'not-a-jwt'],
+            'not a JWT' => [static fn(): string => 'not-a-jwt', $notParsed],
             'in JSON serialization' => [
                 static fn(): string => self::signedJwt(
                     ['typ' => 'key-attestation+jwt'],
                     ['iat' => time(), 'attested_keys' => [self::PUBLIC_EC_JWK]],
                     serialization: JwsSerializerEnum::JsonFlattened,
                 ),
+                $notParsed,
             ],
         ];
     }
@@ -3053,7 +3579,8 @@ class OpenId4VciProofValidatorTest extends TestCase
     {
         $keyAttestationMock = $this->createMock(KeyAttestation::class);
         $keyAttestationMock->method('getAttestedKeys')->willThrowException(new JwsException('Not a key.'));
-        $this->keyAttestationVerifierMock->method('verify')->willReturn($keyAttestationMock);
+        $this->keyAttestationVerifierMock = $this->keyAttestationVerifier('getTrustAnchors', 'verify', 'parse');
+        $this->keyAttestationVerifierMock->method('parse')->willReturn($keyAttestationMock);
 
         $this->assertRefusedWith(
             'invalid_proof',

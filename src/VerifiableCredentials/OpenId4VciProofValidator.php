@@ -60,7 +60,9 @@ use Throwable;
  * Two proof types, each where the credential configuration offers it (ModuleConfig::getVciCredentialProofTypesFor()):
  * `jwt` (Appendix F.1), one credential per proof, which carries a key attestation of its key where the
  * configuration requires one; and `attestation` (Appendix F.3), a key attestation without a proof of possession, one
- * credential per attested key. A key attestation is verified by KeyAttestationVerifier.
+ * credential per attested key. These are verified by KeyAttestationVerifier. One a `jwt` proof carries where the
+ * configuration requires none is held to what Appendices D.1 and F.1 ask of it, the proof's key among the attested ones
+ * included, but its signature is not verified and nothing is taken from it.
  *
  * @see \SimpleSAML\Test\Module\oidc\unit\VerifiableCredentials\OpenId4VciProofValidatorTest
  */
@@ -151,6 +153,15 @@ class OpenId4VciProofValidator
     /** The DID facade for this request, obtained on first use. {@see did()} */
     protected ?Did $did = null;
 
+    /**
+     * The key attestations of the `jwt` proofs of this request which were parsed and checked, by the JWT: a batch of
+     * proofs commonly shares one (HAIP 1.0 section 4.5.1). Emptied by validateRequest(), since what is asked of an
+     * attestation depends on the credential configuration.
+     *
+     * @var array<string,\SimpleSAML\OpenID\VerifiableCredentials\KeyAttestation>
+     */
+    protected array $keyAttestations = [];
+
 
     /**
      * @param \SimpleSAML\Module\oidc\Factories\DidFactory $didFactory The factory rather than the facade
@@ -235,6 +246,7 @@ class OpenId4VciProofValidator
         }
 
         $proofTypes ??= VciCredentialProofTypes::jwtOnly();
+        $this->keyAttestations = [];
 
         [$proofType, $proofJwts] = $this->extractProofJwts($requestData, $proofTypes);
 
@@ -257,11 +269,6 @@ class OpenId4VciProofValidator
         // Asked once, outside the validation of a proof, which takes whatever goes wrong in it for the proof's
         // fault.
         $isVciHaipEnabled = $this->moduleConfig->getVciHaipEnabled();
-
-        // So are the trust anchors of key attestations: when they can not be used, the fault is this issuer's.
-        if ($proofTypes->requiresKeyAttestation($proofType)) {
-            $this->keyAttestationVerifier->getTrustAnchors();
-        }
 
         $validatedProofs = [];
         $provenKeyThumbprints = [];
@@ -457,10 +464,12 @@ class OpenId4VciProofValidator
             throw new CredentialRequestException('invalid_proof', 'Key proof could not be parsed.');
         }
 
+        $requiresKeyAttestation = $proofTypes !== null && $proofTypes->requiresKeyAttestation(VciProofTypeEnum::Jwt);
+
         try {
             $this->validateAlgorithm($proof);
             $this->refuseNullMembers($proof);
-            $this->validateAttachedJwsAlgorithms($proof, $proofJwt);
+            $this->validateAttachedJwsHeaders($proof, $proofJwt, $requiresKeyAttestation);
             $this->validateAudience($proof);
             $this->validateIssuer($proof, $accessToken);
 
@@ -489,15 +498,13 @@ class OpenId4VciProofValidator
                 throw new CredentialRequestException('invalid_proof', 'Key proof signature could not be verified.');
             }
 
-            // Appendix F.1, where the configuration requires a key attestation of a jwt proof: one which holds, of
-            // the key the proof was just verified with.
-            $keyAttestation = $proofTypes !== null && $proofTypes->requiresKeyAttestation(VciProofTypeEnum::Jwt) ?
-            $this->verifyKeyAttestationOfProof(
+            // Only now, so that a proof signed with another key never has the keys of its attestation looked at.
+            $keyAttestation = $this->checkKeyAttestationOfProof(
                 $proof,
                 $jwk,
-                $proofTypes->getKeyAttestationRequirementsFor(VciProofTypeEnum::Jwt),
-            ) :
-            null;
+                $requiresKeyAttestation,
+                $proofTypes?->getKeyAttestationRequirementsFor(VciProofTypeEnum::Jwt),
+            );
 
             // After the signature, so a nonce is only ever reported on a proof which is otherwise sound.
             $this->validateNonce($proof);
@@ -551,9 +558,14 @@ class OpenId4VciProofValidator
 
 
     /**
-     * The key attestation a jwt proof carries in its `key_attestation` header, verified (KeyAttestationVerifier), of
-     * the key the proof was verified with: Appendix D.1 has "the Credential Issuer MUST validate that the JWT used as a
-     * proof is signed by a key contained in the attestation in the JOSE Header".
+     * The key attestation a jwt proof carries in its `key_attestation` header, or null for a proof without one: parsed,
+     * checked, and attesting the key the proof was verified with, since Appendix D.1 has "the Credential Issuer MUST
+     * validate that the JWT used as a proof is signed by a key contained in the attestation in the JOSE Header".
+     *
+     * Where the configuration requires one it is verified (KeyAttestationVerifier::verify()). Where it does not, the
+     * signature is not verified: whose it is would need trust anchors nothing asks the deployment for, and nothing is
+     * taken from the attestation. It then shows that the wallet sent an attestation which fits its proof, not that
+     * anyone vouches for the key.
      *
      * One credential is issued for the proof, bound to its key, not one for each key the attestation attests, which
      * Appendix F.1 has as a SHOULD: the proof proves possession of its own key only, a batch of proofs commonly carries
@@ -566,37 +578,32 @@ class OpenId4VciProofValidator
      * @throws \SimpleSAML\OpenID\Exceptions\X509TrustStoreException
      * @throws \SimpleSAML\OpenID\Exceptions\JwsException
      */
-    protected function verifyKeyAttestationOfProof(
+    protected function checkKeyAttestationOfProof(
         OpenId4VciProof $proof,
         array $jwk,
+        bool $requiresKeyAttestation,
         ?VciKeyAttestationRequirements $requirements,
-    ): KeyAttestation {
-        /** @psalm-suppress MixedAssignment */
-        $keyAttestationJwt = $proof->hasHeaderClaim(self::HEADER_KEY_ATTESTATION) ?
-        $proof->getHeaderClaim(self::HEADER_KEY_ATTESTATION) :
-        null;
+    ): ?KeyAttestation {
+        $keyAttestationJwt = $this->keyAttestationJwtOf($proof);
 
+        // Where one is required, validateAttachedJwsHeaders() has refused a proof without.
         if ($keyAttestationJwt === null) {
-            throw new CredentialRequestException(
-                'invalid_proof',
-                'This credential configuration requires every key proof to carry a key attestation in its ' .
-                'key_attestation header.',
-            );
+            return null;
         }
 
-        // A JWT whose alg is advertised, which validateAttachedJwsAlgorithms() asked of a header carrying one.
-        if (!is_string($keyAttestationJwt) || $keyAttestationJwt === '') {
-            throw new CredentialRequestException(
-                'invalid_proof',
-                'The key_attestation header parameter of the key proof must be a JWT.',
-            );
-        }
+        $keyAttestation = $this->keyAttestations[$keyAttestationJwt] ?? null;
 
-        $keyAttestation = $this->keyAttestationVerifier->verify(
-            $keyAttestationJwt,
-            VciProofTypeEnum::Jwt,
-            $requirements,
-        );
+        if (!$keyAttestation instanceof KeyAttestation) {
+            $keyAttestation = $this->keyAttestationVerifier->parse($keyAttestationJwt, VciProofTypeEnum::Jwt);
+
+            if ($requiresKeyAttestation) {
+                $this->keyAttestationVerifier->verify($keyAttestation, VciProofTypeEnum::Jwt, $requirements);
+            } else {
+                $this->keyAttestationVerifier->checkClaims($keyAttestation, VciProofTypeEnum::Jwt, null);
+            }
+
+            $this->keyAttestations[$keyAttestationJwt] = $keyAttestation;
+        }
 
         if (!$keyAttestation->hasAttestedKey($jwk)) {
             throw new CredentialRequestException(
@@ -606,6 +613,33 @@ class OpenId4VciProofValidator
         }
 
         return $keyAttestation;
+    }
+
+
+    /**
+     * The key attestation a jwt proof carries, as sent, or null for a proof without one.
+     *
+     * @return ?non-empty-string
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException When it is not a string.
+     * @throws \SimpleSAML\OpenID\Exceptions\JwsException
+     */
+    protected function keyAttestationJwtOf(OpenId4VciProof $proof): ?string
+    {
+        if (!$proof->hasHeaderClaim(self::HEADER_KEY_ATTESTATION)) {
+            return null;
+        }
+
+        /** @psalm-suppress MixedAssignment */
+        $keyAttestationJwt = $proof->getHeaderClaim(self::HEADER_KEY_ATTESTATION);
+
+        if (!is_string($keyAttestationJwt) || $keyAttestationJwt === '') {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'The key_attestation header parameter of the key proof must be a JWT.',
+            );
+        }
+
+        return $keyAttestationJwt;
     }
 
 
@@ -642,16 +676,18 @@ class OpenId4VciProofValidator
         try {
             // Appendix F.3: "the value of the alg JWT header of the key attestation MUST match one of the entries in
             // the proof_signing_alg_values_supported metadata parameter".
-            $this->assertSignedWithAnAdvertisedAlgorithm($keyAttestationJwt, VciProofTypeEnum::Attestation->value);
-
-            $keyAttestation = $this->keyAttestationVerifier->verify(
+            $this->keyAttestationVerifier->checkAsSent(
                 $keyAttestationJwt,
                 VciProofTypeEnum::Attestation,
-                $requirements,
+                $this->advertisedProofSigningAlgorithms(),
+                true,
             );
+            $keyAttestation = $this->keyAttestationVerifier->parse($keyAttestationJwt, VciProofTypeEnum::Attestation);
+            $this->keyAttestationVerifier->verify($keyAttestation, VciProofTypeEnum::Attestation, $requirements);
 
             $attestedKeys = $keyAttestation->getAttestedKeys();
 
+            // parse() refuses more of them already, before it checks any.
             if (count($attestedKeys) > ModuleConfig::VCI_BATCH_SIZE) {
                 throw new CredentialRequestException(
                     'invalid_proof',
@@ -792,24 +828,48 @@ class OpenId4VciProofValidator
      * both key_attestation and trust_chain, MUST match one of the values listed in the
      * proof_signing_alg_values_supported metadata parameter".
      *
-     * That is all that is checked of them here. A key attestation is verified where the credential configuration
-     * requires one of a jwt proof (verifyKeyAttestationOfProof()), and nowhere else; a trust chain is never read. So
-     * a proof carrying either, where nothing requires it, is otherwise taken as a proof carrying neither: its key is
-     * the one its `kid` or `jwk` header names, and that is the key its signature is verified with. The `alg` is read
-     * from a protected header nothing has checked yet; what holds is that a wallet sending one was told the
-     * algorithms to sign it with.
+     * That is all that is checked of a trust chain, which is never read: a proof carrying one is otherwise taken as a
+     * proof without. The rest of a key attestation is checked once the proof's own signature holds
+     * (checkKeyAttestationOfProof()). The key a proof is verified with is the one its `kid` or `jwk` header names,
+     * whatever either of them says. The `alg` is read from a protected header nothing has checked yet; what holds is
+     * that a wallet sending one was told the algorithms to sign it with.
+     *
+     * What needs no key is asked here, before the proof's is resolved, which may take a request to another host: a
+     * proof without the key attestation its credential configuration requires is refused, and so is every proof while
+     * the trust anchors to verify a required one against can not be used.
      *
      * @param non-empty-string $proofJwt The proof as it was sent, whose header says what JSON type a member is.
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
+     * @throws \SimpleSAML\Error\ConfigurationError
      * @throws \SimpleSAML\OpenID\Exceptions\JwsException
      */
-    protected function validateAttachedJwsAlgorithms(OpenId4VciProof $proof, string $proofJwt): void
-    {
-        if ($proof->hasHeaderClaim(self::HEADER_KEY_ATTESTATION)) {
-            $this->assertSignedWithAnAdvertisedAlgorithm(
-                $proof->getHeaderClaim(self::HEADER_KEY_ATTESTATION),
-                self::HEADER_KEY_ATTESTATION,
+    protected function validateAttachedJwsHeaders(
+        OpenId4VciProof $proof,
+        string $proofJwt,
+        bool $requiresKeyAttestation,
+    ): void {
+        $keyAttestationJwt = $this->keyAttestationJwtOf($proof);
+
+        if ($keyAttestationJwt === null && $requiresKeyAttestation) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'This credential configuration requires every key proof to carry a key attestation in its ' .
+                'key_attestation header.',
             );
+        }
+
+        // One an earlier proof of the request carried has been checked as a whole.
+        if ($keyAttestationJwt !== null && !isset($this->keyAttestations[$keyAttestationJwt])) {
+            $this->keyAttestationVerifier->checkAsSent(
+                $keyAttestationJwt,
+                VciProofTypeEnum::Jwt,
+                $this->advertisedProofSigningAlgorithms(),
+                $requiresKeyAttestation,
+            );
+
+            if ($requiresKeyAttestation) {
+                $this->keyAttestationVerifier->getTrustAnchors();
+            }
         }
 
         if (!$proof->hasHeaderClaim(ClaimsEnum::TrustChain->value)) {
@@ -839,7 +899,7 @@ class OpenId4VciProofValidator
 
         /** @psalm-suppress MixedAssignment */
         foreach ($trustChain as $entityStatement) {
-            $this->assertSignedWithAnAdvertisedAlgorithm($entityStatement, ClaimsEnum::TrustChain->value);
+            $this->assertSignedWithAnAdvertisedAlgorithm($entityStatement);
         }
     }
 
@@ -879,18 +939,16 @@ class OpenId4VciProofValidator
 
 
     /**
-     * A JWT in compact serialization whose protected header names an algorithm this issuer advertises for key
-     * proofs, or the proof carrying it is refused.
+     * An entry of a trust chain: a JWT in compact serialization whose protected header names an algorithm this issuer
+     * advertises for key proofs, or the proof carrying it is refused.
      *
      * A JWT and not merely a JWS: its payload is a claims set, a JSON object (RFC 7519 section 7.2), and its
      * header does not carry the unencoded payload option of RFC 7797 (`b64`), which the openid library refuses
      * of every JWT it parses.
      *
-     * @param non-empty-string $headerParameter The header parameter of the proof which carries it, or the attestation
-     * proof type for a key attestation which is the proof, for the refusal.
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
      */
-    protected function assertSignedWithAnAdvertisedAlgorithm(mixed $jwt, string $headerParameter): void
+    protected function assertSignedWithAnAdvertisedAlgorithm(mixed $jwt): void
     {
         $algorithm = null;
 
@@ -917,7 +975,7 @@ class OpenId4VciProofValidator
             } catch (Throwable $throwable) {
                 $this->loggerService->warning(
                     'A JWT a key proof carries could not be read.',
-                    ['headerParameter' => $headerParameter, 'error' => $throwable->getMessage()],
+                    ['headerParameter' => ClaimsEnum::TrustChain->value, 'error' => $throwable->getMessage()],
                 );
             }
         }
@@ -925,15 +983,8 @@ class OpenId4VciProofValidator
         if (!in_array($algorithm, $this->advertisedProofSigningAlgorithms(), true)) {
             throw new CredentialRequestException(
                 'invalid_proof',
-                sprintf(
-                    '%s signed with an algorithm this issuer advertises for key proofs.',
-                    match ($headerParameter) {
-                        ClaimsEnum::TrustChain->value =>
-                        'The trust_chain header parameter of the key proof must hold JWTs',
-                        VciProofTypeEnum::Attestation->value => 'An attestation proof must be a JWT',
-                        default => sprintf('The %s header parameter of the key proof must be a JWT', $headerParameter),
-                    },
-                ),
+                'The trust_chain header parameter of the key proof must hold JWTs signed with an algorithm this ' .
+                'issuer advertises for key proofs.',
             );
         }
     }
