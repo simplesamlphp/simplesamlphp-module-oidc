@@ -427,20 +427,25 @@ class VciOverviewBuilderTest extends TestCase
 
 
     /**
-     * CredentialIssuerCredentialController skips a mapping whose path is not among the declared
-     * claim paths, so the screen must not present it as effective.
+     * Issuance leaves out a mapping to what no declared claim is, or holds, so the screen must not present it as
+     * effective. What is in a declared claim is declared with it.
      */
     public function testMarksMappingsIssuanceWillSkip(): void
     {
+        $credentialConfigurations = self::credentialConfiguration();
+        $credentialConfigurations['ResearchAndScholarshipCredentialJwtVcJson']['credential_metadata']['claims'][] = [
+            'path' => ['credentialSubject', 'address'],
+        ];
         $sections = $this->buildVciOverviewBuilder([
             ModuleConfig::OPTION_VCI_ENABLED => true,
-            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => self::credentialConfiguration(),
+            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => $credentialConfigurations,
             ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => [
                 'ResearchAndScholarshipCredentialJwtVcJson' => [
                     // Declared by the credential configuration.
                     ['mail' => ['credentialSubject', 'mail']],
                     // Not declared, so issuance drops it.
                     ['telephoneNumber' => ['credentialSubject', 'telephoneNumber']],
+                    ['l' => ['credentialSubject', 'address', 'locality']],
                 ],
             ],
         ])->build();
@@ -454,6 +459,7 @@ class VciOverviewBuilderTest extends TestCase
         $mappingsByAttribute = array_column($configurations[0]['attributeMappings'], null, 'attribute');
 
         $this->assertTrue($mappingsByAttribute['mail']['isEffective']);
+        $this->assertTrue($mappingsByAttribute['l']['isEffective']);
         $this->assertFalse($mappingsByAttribute['telephoneNumber']['isEffective']);
         $this->assertSame('notDeclared', $mappingsByAttribute['telephoneNumber']['ineffectiveReason']);
 
@@ -601,8 +607,8 @@ class VciOverviewBuilderTest extends TestCase
 
     /**
      * A configuration with a mandatory claim nothing writes is refused, as is one whose attribute map can not be
-     * read to tell (ModuleConfig::findFaultInVciCredentialConfiguration()), so the overview marks it with the
-     * claim and keeps listing it.
+     * read (ModuleConfig::findFaultInVciCredentialConfiguration()), so the overview marks it with the reason and
+     * keeps listing it.
      */
     #[DataProvider('unwrittenMandatoryClaimMapProvider')]
     public function testMarksAMandatoryClaimNothingWrites(mixed $attributeMap, string $fault): void
@@ -621,11 +627,7 @@ class VciOverviewBuilderTest extends TestCase
         $configurations = $row->getValue();
         $this->assertIsArray($configurations);
         $this->assertCount(1, $configurations);
-        $this->assertStringStartsWith(
-            'The claim ["credentialSubject","name"] of Verifiable Credential configuration [Mandatory] is ' .
-            'marked mandatory, but ' . $fault,
-            (string)$configurations[0]['fault'],
-        );
+        $this->assertStringStartsWith($fault, (string)$configurations[0]['fault']);
         $this->assertStringContainsString('can not be issued as it stands', (string)$row->getWarning());
     }
 
@@ -633,8 +635,16 @@ class VciOverviewBuilderTest extends TestCase
     public static function unwrittenMandatoryClaimMapProvider(): array
     {
         return [
-            'not mapped' => [[], 'neither the issuer nor an attribute mapping writes it'],
-            'a map which can not be read' => ['not-an-array', 'whether an attribute mapping writes it can not be told'],
+            'not mapped' => [
+                [],
+                'The claim ["credentialSubject","name"] of Verifiable Credential configuration [Mandatory] is ' .
+                'marked mandatory, but nothing puts it into every credential',
+            ],
+            'a map which can not be read' => [
+                'not-an-array',
+                'The attribute mapping of Verifiable Credential configuration [Mandatory] ' .
+                '(vci_user_attribute_to_credential_claim_path_map) can not be read',
+            ],
         ];
     }
 
@@ -782,29 +792,18 @@ class VciOverviewBuilderTest extends TestCase
 
 
     /**
-     * Issuance filters a mapping path down to its string segments and writes at what remains, so the
-     * screen must name the path the credential ends up with, not the one that was configured.
+     * A path which is none is applied to nothing, and its configuration refused. It is shown as configured, since that
+     * is what has to be corrected.
      */
-    public function testRendersMappingPathWithoutNonStringSegments(): void
+    #[DataProvider('mappingPathWhichIsNoneProvider')]
+    public function testMarksAMappingWhosePathIsNoneAsIneffective(mixed $path, string $shown): void
     {
         $row = $this->findRowForOption(
             $this->buildVciOverviewBuilder([
                 ModuleConfig::OPTION_VCI_ENABLED => true,
-                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
-                    'JwtVcJsonCredential' => [
-                        'format' => 'jwt_vc_json',
-                        'credential_definition' => ['type' => ['VerifiableCredential']],
-                        'credential_metadata' => [
-                            // Declared with the non-string segment already absent, which is what
-                            // issuance compares the filtered mapping path against.
-                            'claims' => [['path' => ['credentialSubject', 'mail']]],
-                        ],
-                    ],
-                ],
+                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => self::credentialConfiguration(),
                 ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => [
-                    'JwtVcJsonCredential' => [
-                        ['mail' => ['credentialSubject', 'mail', 0]],
-                    ],
+                    'ResearchAndScholarshipCredentialJwtVcJson' => [['mail' => $path]],
                 ],
             ])->build(),
             ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED,
@@ -816,51 +815,29 @@ class VciOverviewBuilderTest extends TestCase
         $this->assertIsArray($configurations);
 
         $mapping = $configurations[0]['attributeMappings'][0];
-
-        // Not 'credentialSubject.mail.0': the 0 never reaches setNestedValue().
-        $this->assertSame('credentialSubject.mail', $mapping['path']);
-        // With the trailing integer dropped the path matches a declared one, so it does take effect.
-        $this->assertTrue($mapping['isEffective']);
+        $this->assertSame('mail', $mapping['attribute']);
+        $this->assertSame($shown, $mapping['path']);
+        $this->assertFalse($mapping['isEffective']);
+        $this->assertSame('notDeclared', $mapping['ineffectiveReason']);
+        $this->assertStringContainsString(
+            'The attribute "mail" is mapped to what is not a path',
+            (string)$configurations[0]['fault'],
+        );
+        $this->assertStringContainsString('can not be issued as it stands', (string)$row->getWarning());
     }
 
 
     /**
-     * array_filter() preserves keys, so a non-string segment before the end leaves a gap in them and
-     * the in_array() comparison against the declared paths fails. Issuance rejects such a mapping, so
-     * the screen must not present it as effective, even though the rendered path looks declared.
+     * @return array<string,array{mixed, string}>
      */
-    public function testMarksMappingWithInterruptedPathAsIneffective(): void
+    public static function mappingPathWhichIsNoneProvider(): array
     {
-        $row = $this->findRowForOption(
-            $this->buildVciOverviewBuilder([
-                ModuleConfig::OPTION_VCI_ENABLED => true,
-                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
-                    'JwtVcJsonCredential' => [
-                        'format' => 'jwt_vc_json',
-                        'credential_definition' => ['type' => ['VerifiableCredential']],
-                        'credential_metadata' => [
-                            'claims' => [['path' => ['credentialSubject', 'mail']]],
-                        ],
-                    ],
-                ],
-                ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => [
-                    'JwtVcJsonCredential' => [
-                        ['mail' => ['credentialSubject', 0, 'mail']],
-                    ],
-                ],
-            ])->build(),
-            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED,
-        );
-
-        $this->assertNotNull($row);
-
-        $configurations = $row->getValue();
-        $this->assertIsArray($configurations);
-
-        $mapping = $configurations[0]['attributeMappings'][0];
-
-        $this->assertSame('credentialSubject.mail', $mapping['path']);
-        $this->assertSame('notDeclared', $mapping['ineffectiveReason']);
+        return [
+            'an index at its end' => [['credentialSubject', 'mail', 0], 'credentialSubject.mail.0'],
+            'an index in it' => [['credentialSubject', 0, 'mail'], 'credentialSubject.0.mail'],
+            'a string' => ['credentialSubject.mail', 'credentialSubject.mail'],
+            'nothing' => [null, ''],
+        ];
     }
 
 
@@ -979,8 +956,8 @@ class VciOverviewBuilderTest extends TestCase
 
 
     /**
-     * vc+sd-jwt does root a disclosure under 'credentialSubject' when the parent path does not
-     * already mention it, so the effective path differs from the configured one.
+     * vc+sd-jwt has the claims of the subject under 'credentialSubject', so a mapping whose path does not start
+     * there is placed there, and the effective path differs from the configured one.
      */
     public function testRootsVcSdJwtDisclosurePathUnderCredentialSubject(): void
     {
@@ -993,7 +970,7 @@ class VciOverviewBuilderTest extends TestCase
                         'credential_definition' => ['type' => ['VerifiableCredential']],
                         'credential_metadata' => [
                             'claims' => [
-                                ['path' => ['mail']],
+                                ['path' => ['credentialSubject', 'mail']],
                                 ['path' => ['credentialSubject', 'givenName']],
                             ],
                         ],
@@ -3394,10 +3371,10 @@ class VciOverviewBuilderTest extends TestCase
 
 
     /**
-     * The attribute map is a list of single pair entries. One which is not a pair at all is dropped
-     * rather than taking the rest of the configuration's mappings with it.
+     * The attribute map is a list of single pair entries. One which is not a pair at all is the fault of its
+     * configuration, and the rest of the configuration's mappings are still shown.
      */
-    public function testSkipsMappingEntriesWhichAreNotArrays(): void
+    public function testNamesAMappingEntryWhichIsNotAnArray(): void
     {
         $row = $this->findRowForOption(
             $this->buildVciOverviewBuilder([
@@ -3422,43 +3399,8 @@ class VciOverviewBuilderTest extends TestCase
         $this->assertCount(1, $mappings);
         $this->assertSame('mail', $mappings[0]['attribute']);
         $this->assertTrue($mappings[0]['isEffective']);
-        // The entry is dropped quietly: nothing about the surviving configuration is wrong.
-        $this->assertNull($row->getWarning());
-    }
-
-
-    /**
-     * Issuance requires the configured path to be an array before it looks for it among the declared
-     * claim paths, so a path written as a dotted string is applied to nothing. It is shown as
-     * configured, since that is what has to be corrected, and marked ineffective.
-     */
-    public function testMarksAMappingWhoseClaimPathIsNotAnArrayAsIneffective(): void
-    {
-        $row = $this->findRowForOption(
-            $this->buildVciOverviewBuilder([
-                ModuleConfig::OPTION_VCI_ENABLED => true,
-                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => self::credentialConfiguration(),
-                ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => [
-                    'ResearchAndScholarshipCredentialJwtVcJson' => [
-                        ['mail' => 'credentialSubject.mail'],
-                    ],
-                ],
-            ])->build(),
-            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED,
-        );
-
-        $this->assertNotNull($row);
-
-        $configurations = $row->getValue();
-        $this->assertIsArray($configurations);
-
-        $mapping = $configurations[0]['attributeMappings'][0];
-        $this->assertSame('mail', $mapping['attribute']);
-        $this->assertSame('credentialSubject.mail', $mapping['path']);
-        $this->assertFalse($mapping['isEffective']);
-        $this->assertSame('notDeclared', $mapping['ineffectiveReason']);
-
-        $this->assertStringContainsString('never reaches the credential', (string)$row->getWarning());
+        $this->assertStringContainsString('Entry 1 names no attribute', (string)$configurations[0]['fault']);
+        $this->assertStringContainsString('can not be issued as it stands', (string)$row->getWarning());
     }
 
 

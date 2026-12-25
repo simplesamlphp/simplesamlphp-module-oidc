@@ -53,11 +53,14 @@ use SimpleSAML\Module\oidc\StatusList\CredentialStatusService;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
-use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimLocator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
+use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
+use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\OpenId4VciProofValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\ValidatedOpenId4VciProof;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
@@ -486,10 +489,12 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             ->willReturn(new VciIssuerIdentifier(VciIssuerIdentifierModeEnum::DidJwk));
         $this->moduleConfigMock->method('getVciCredentialConfiguration')
             ->willReturnCallback(fn(): ?array => $this->credentialConfiguration);
-        $this->moduleConfigMock->method('getVciValidCredentialClaimPathsFor')
-            ->willReturnCallback(fn(): array => $this->validClaimPaths);
-        $this->moduleConfigMock->method('getVciUserAttributeToCredentialClaimPathMapFor')
-            ->willReturnCallback(fn(): array => $this->attributeToClaimPathMap);
+        $this->moduleConfigMock->method('getVciAttributeClaimMappingsFor')
+            ->willReturnCallback(fn(): array => (new AttributeClaimMapper())->read(
+                (string)$this->credentialConfiguration[ClaimsEnum::Format->value],
+                $this->validClaimPaths,
+                $this->attributeToClaimPathMap,
+            ));
         $this->moduleConfigMock->method('getVciMandatoryCredentialClaimPathsFor')
             ->willReturnCallback(fn(): array => $this->mandatoryClaimPaths);
         // What ModuleConfig would say of the configuration is its own subject (ModuleConfigTest); here it is the
@@ -952,7 +957,9 @@ class CredentialIssuerCredentialControllerTest extends TestCase
                 $this->vciContextResolverMock,
                 $this->credentialStatusIssuerMock,
                 $this->helpers,
-                new CredentialClaimLocator(),
+                new AttributeClaimMapper(),
+                new IssuerWrittenClaims(),
+                new CredentialClaimFinder(),
                 $this->vciCertificateChainResolverMock,
             )),
             $this->credentialOfferLinkerMock,
@@ -3951,9 +3958,10 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     public function testRefusesAUserWithoutTheAttributeOfAMandatoryClaim(string $format, array $claimPath): void
     {
         $logged = $this->captureLog();
-        $this->validClaimPaths = [$claimPath, ['family_name']];
+        $familyName = [...array_slice($claimPath, 0, -1), 'family_name'];
+        $this->validClaimPaths = [$claimPath, $familyName];
         $this->mandatoryClaimPaths = [$claimPath];
-        $this->attributeToClaimPathMap = [['givenName' => $claimPath], ['sn' => ['family_name']]];
+        $this->attributeToClaimPathMap = [['givenName' => $claimPath], ['sn' => $familyName]];
         $this->userClaims = ['sn' => ['Doe']];
         $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
 
@@ -3963,8 +3971,8 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->assertSame([], $this->signedPayloads);
         $this->assertContains(
             [
-                'Credential request denied: the user lacks the attribute of a claim the credential configuration ' .
-                'marks as mandatory.',
+                'Credential request denied: a claim the credential configuration marks as mandatory would be ' .
+                'missing, since the user lacks its attribute.',
                 ['credentialConfigurationId' => self::CONFIGURATION_ID, 'claimPaths' => [$claimPath]],
             ],
             $this->logLinesOfLevel($logged, 'warning'),
@@ -4023,26 +4031,40 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * A claim may be mapped from more than one attribute, and is in the credential when any of them is.
+     * What the confirmation says of the key depends on the proof, so each credential of the request is judged, before
+     * a Status List entry is allocated for any.
      */
-    public function testIssuesAMandatoryClaimFromWhicheverAttributeTheUserHas(): void
+    public function testJudgesTheConfirmationOfEveryCredential(): void
     {
-        $claimPath = [ClaimsEnum::Credential_Subject->value, 'name'];
-        $this->validClaimPaths = [$claimPath];
-        $this->mandatoryClaimPaths = [$claimPath];
-        $this->attributeToClaimPathMap = [['displayName' => $claimPath], ['cn' => $claimPath]];
-        $this->userClaims = ['cn' => ['John Doe']];
+        $this->credentialConfiguration = [
+            ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::DcSdJwt->value,
+            ClaimsEnum::Vct->value => self::VCT,
+        ];
+        $this->mandatoryClaimPaths = [[ClaimsEnum::Cnf->value, ClaimsEnum::Jwk->value, 'crv']];
+        $inline = $this->validatedProof(['kty' => 'EC', 'crv' => 'P-256', 'x' => 'x', 'y' => 'y']);
+        $this->validatedProofs = [$inline, $inline];
 
-        $this->issue();
+        $this->dispatch();
 
         $this->assertSame([], $this->errorResponses);
-        $this->assertSame('John Doe', $this->credentialSubjectOfFirstCredential()['name'] ?? null);
+        $this->assertCount(2, $this->signedPayloads);
+
+        $this->signedPayloads = [];
+        $this->validatedProofs = [$inline, $this->validatedProof()];
+        $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
+
+        $this->dispatch();
+
+        $this->assertRefusedWith('credential_request_denied', 400);
+        $this->assertSame([], $this->signedPayloads);
     }
 
 
     /**
      * A mandatory claim the issuer writes itself is not the user's to lack: it is in the credential whatever the
      * user has, as is one inside a claim the issuer writes, or one holding it.
+     *
+     * @see self::testJudgesTheConfirmationOfEveryCredential() for one which not every credential has
      */
     #[DataProvider('issuerWrittenMandatoryClaimProvider')]
     public function testDoesNotJudgeAMandatoryClaimTheIssuerWrites(string $format, array $claimPath): void
@@ -4070,7 +4092,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             'dc+sd-jwt vct' => [CredentialFormatIdentifiersEnum::DcSdJwt->value, [ClaimsEnum::Vct->value]],
             'dc+sd-jwt key in cnf' => [
                 CredentialFormatIdentifiersEnum::DcSdJwt->value,
-                [ClaimsEnum::Cnf->value, ClaimsEnum::Jwk->value],
+                [ClaimsEnum::Cnf->value, ClaimsEnum::Kid->value],
             ],
             'vc+sd-jwt subject id' => [CredentialFormatIdentifiersEnum::VcSdJwt->value, $subjectId],
         ];
@@ -4078,58 +4100,79 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * CredentialClaimLocator::ISSUER_WRITTEN_CLAIM_PATHS is what no mandatory claim is held against, at issuance and
-     * in ModuleConfig, so a claim the issuer writes and the list misses would make a configuration marking it
-     * mandatory refused, and discovery with it. Every member each format's credential has is listed, with every
-     * claim the issuer may add (a lifetime, a Status List entry, OpenID Federation, a holder key or none), and the
-     * members of `credentialSubject`, where nothing is mapped, the issuer wrote.
+     * IssuerWrittenClaims is what a mandatory claim is held against, at issuance and in ModuleConfig, before there is a
+     * credential. So it has every claim the issuer then writes, where it writes it, with a value of the same shape, and
+     * none which it does not, whether or not a credential has a lifetime, a Status List entry, OpenID Federation and a
+     * holder key.
      */
     #[DataProvider('everyIssuerClaimProvider')]
-    public function testTheIssuerWrittenClaimPathsListEveryClaimTheIssuerWrites(string $format, bool $isBound): void
-    {
-        $this->moduleConfigMock->method('getFederationEnabled')->willReturn(true);
-        $this->moduleConfigMock->method('getVciCredentialTtlFor')->willReturn(new DateInterval('P30D'));
-        $this->credentialStatusIssuerMock->method('issueFor')->willReturn($this->statusClaim());
+    public function testWritesTheClaimsIssuerWrittenClaimsHas(
+        string $format,
+        bool $isBound,
+        bool $expires,
+        bool $hasStatus,
+        bool $isFederated,
+    ): void {
+        $confirmation = ['kid' => self::HOLDER_DID . '#0'];
+        $types = ['VerifiableCredential', 'TestCredential'];
+        $contexts = $isBound ? ['https://www.w3.org/ns/credentials/v2', 'https://example.org/context'] :
+        ['https://www.w3.org/ns/credentials/v2'];
+        $this->moduleConfigMock->method('getFederationEnabled')->willReturn($isFederated);
+        $this->moduleConfigMock->method('getVciCredentialTtlFor')
+            ->willReturn($expires ? new DateInterval('P30D') : null);
+        $this->credentialStatusIssuerMock->method('issueFor')
+            ->willReturn($hasStatus ? $this->statusClaim() : null);
+        $this->vciContextResolverMock->method('resolve')->willReturn($contexts);
+        $this->bindingPolicy = $isBound ?
+        VciCredentialBindingPolicyEnum::ProofBound :
+        VciCredentialBindingPolicyEnum::Proofless;
+        $this->validatedProofs = [$isBound ? $this->validatedProof() : null];
+        $this->credentialConfiguration = [
+            ClaimsEnum::Format->value => $format,
+            ...$format === CredentialFormatIdentifiersEnum::DcSdJwt->value ?
+            [ClaimsEnum::Vct->value => self::VCT] :
+            [ClaimsEnum::CredentialDefinition->value => [ClaimsEnum::Type->value => $types]],
+        ];
 
-        if ($isBound) {
-            $this->issue($format);
-        } else {
-            $this->bindingPolicy = VciCredentialBindingPolicyEnum::Proofless;
-            $this->credentialConfiguration = [ClaimsEnum::Format->value => $format] +
-            ($format === CredentialFormatIdentifiersEnum::DcSdJwt->value ? [ClaimsEnum::Vct->value => self::VCT] : []);
-            $this->validatedProofs = [null];
-            $this->dispatch();
-        }
+        $this->dispatch();
 
-        $payload = $this->signedPayloads[0] ?? [];
+        $this->assertCount(1, $this->signedPayloads);
         /** @psalm-suppress MixedAssignment */
         $credential = $format === CredentialFormatIdentifiersEnum::JwtVcJson->value ?
-        $payload[ClaimsEnum::Vc->value] ?? [] :
-        $payload;
+        $this->signedPayloads[0][ClaimsEnum::Vc->value] ?? null :
+        $this->signedPayloads[0];
         $this->assertIsArray($credential);
-        $this->assertArrayHasKey(ClaimsEnum::Iss->value, $payload, 'the credential was issued');
 
-        $writtenClaimPaths = [];
-        /** @psalm-suppress MixedAssignment */
-        foreach ($credential as $member => $value) {
-            if ($member !== ClaimsEnum::Credential_Subject->value) {
-                $writtenClaimPaths[] = [$member];
-                continue;
-            }
+        $claims = (new IssuerWrittenClaims())->in($format, new IssuerClaimConditions(
+            $types,
+            count($contexts),
+            $expires,
+            $hasStatus,
+            $isFederated,
+            $isBound ? $confirmation : null,
+        ))->toArray();
 
-            $this->assertIsArray($value);
-            foreach (array_keys($value) as $subjectMember) {
-                $writtenClaimPaths[] = [$member, $subjectMember];
-            }
+        $this->assertSame($this->shapeOf($claims), $this->shapeOf($credential));
+
+        // As they are, since they are known before.
+        foreach ([ClaimsEnum::Type->value, ClaimsEnum::Cnf->value] as $name) {
+            $this->assertSame($claims[$name] ?? null, $credential[$name] ?? null);
+        }
+    }
+
+
+    /**
+     * The type of a value, with those in it by their names.
+     */
+    protected function shapeOf(mixed $value): string|array
+    {
+        if (!is_array($value)) {
+            return get_debug_type($value);
         }
 
-        foreach ($writtenClaimPaths as $claimPath) {
-            $this->assertContains(
-                $claimPath,
-                CredentialClaimLocator::ISSUER_WRITTEN_CLAIM_PATHS[$format] ?? [],
-                $format . ' ' . json_encode($claimPath),
-            );
-        }
+        ksort($value);
+
+        return array_map($this->shapeOf(...), $value);
     }
 
 
@@ -4137,8 +4180,19 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     {
         $cases = [];
         foreach (ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS as $format) {
-            $cases[$format . ', bound'] = [$format, true];
-            $cases[$format . ', unbound'] = [$format, false];
+            foreach ([true, false] as $isBound) {
+                foreach (
+                    [
+                        '' => [false, false, false],
+                        ', which expires' => [true, false, false],
+                        ', with a status' => [false, true, false],
+                        ', of a federation entity' => [false, false, true],
+                        ', with every option' => [true, true, true],
+                    ] as $name => $options
+                ) {
+                    $cases[$format . ($isBound ? ', bound' : ', unbound') . $name] = [$format, $isBound, ...$options];
+                }
+            }
         }
 
         return $cases;
@@ -4235,36 +4289,32 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * The data model 2.0 SD-JWT roots a claim whose parent path does not name credentialSubject there, so a mandatory
-     * claim is compared with where a mapping puts its attribute in the credential, not with the path as written:
-     * a mapping to ['name'] gives ['credentialSubject', 'name'], and the other way round, so the user with the
-     * attribute is issued the credential. (Found by review.)
+     * The data model 2.0 SD-JWT has the claims of the subject in credentialSubject, so an attribute mapped to a path
+     * which does not start there goes there all the same. A claim the configuration describes is where its path says,
+     * so one described at ['name'] is not that. (Found by review.)
      */
-    #[DataProvider('vcSdJwtRootedClaimProvider')]
-    public function testComparesAMandatoryClaimWithWhereTheFormatPutsTheMappedAttribute(
-        array $mandatoryClaimPath,
-        array $mappedClaimPath,
-    ): void {
-        $this->validClaimPaths = [['name'], [ClaimsEnum::Credential_Subject->value, 'name']];
-        $this->mandatoryClaimPaths = [$mandatoryClaimPath];
-        $this->attributeToClaimPathMap = [['displayName' => $mappedClaimPath]];
+    public function testComparesAMandatoryClaimWithWhereTheFormatPutsTheMappedAttribute(): void
+    {
+        $rooted = [ClaimsEnum::Credential_Subject->value, 'name'];
+        $this->validClaimPaths = [$rooted];
+        $this->mandatoryClaimPaths = [$rooted];
+        $this->attributeToClaimPathMap = [['displayName' => ['name']]];
         $this->userClaims = ['displayName' => ['John Doe']];
 
         $this->issue(CredentialFormatIdentifiersEnum::VcSdJwt->value);
 
         $this->assertSame([], $this->errorResponses);
         $this->assertCount(1, $this->signedPayloads);
-    }
 
+        $this->signedPayloads = [];
+        $this->validClaimPaths = [['name']];
+        $this->mandatoryClaimPaths = [['name']];
+        $this->attributeToClaimPathMap = [['displayName' => $rooted]];
 
-    public static function vcSdJwtRootedClaimProvider(): array
-    {
-        $rooted = [ClaimsEnum::Credential_Subject->value, 'name'];
+        $this->issue(CredentialFormatIdentifiersEnum::VcSdJwt->value);
 
-        return [
-            'mandatory under credentialSubject, mapped without it' => [$rooted, ['name']],
-            'mandatory without credentialSubject, mapped under it' => [['name'], $rooted],
-        ];
+        $this->assertRefusedWith('credential_request_denied', 400);
+        $this->assertSame([], $this->signedPayloads);
     }
 
 
@@ -4289,21 +4339,25 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * A mandatory claim is judged by what the mapping wrote whichever mappings could give it, not only one mapped to
-     * it: when every attribute that would write inside it, or an object around it, leaves it out, it is missing, and
+     * A claim holds what is in it, so one the configuration describes and marks mandatory is given by what is mapped
+     * inside it, though none of that is described: with one of the attributes it is there, with none it is missing, and
      * the user is refused.
      */
-    #[DataProvider('mandatoryClaimOnlyOtherMappingsGiveProvider')]
-    public function testRefusesAMandatoryClaimWhichTheMappingsAroundOrInsideItLeaveOut(
-        array $mandatoryClaimPath,
-        array $attributeToClaimPathMap,
-        array $userClaims,
-    ): void {
+    public function testJudgesAMandatoryClaimByWhatIsMappedInsideIt(): void
+    {
         $address = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $this->validClaimPaths = [$address, [ClaimsEnum::Credential_Subject->value, 'address', 'locality']];
-        $this->mandatoryClaimPaths = [$mandatoryClaimPath];
-        $this->attributeToClaimPathMap = $attributeToClaimPathMap;
-        $this->userClaims = $userClaims;
+        $this->validClaimPaths = [$address];
+        $this->mandatoryClaimPaths = [$address];
+        $this->attributeToClaimPathMap = [['l' => [...$address, 'locality']], ['c' => [...$address, 'country']]];
+        $this->userClaims = ['c' => ['HR']];
+
+        $this->issue();
+
+        $this->assertSame([], $this->errorResponses);
+        $this->assertSame(['country' => 'HR'], $this->credentialSubjectOfFirstCredential()['address'] ?? null);
+
+        $this->signedPayloads = [];
+        $this->userClaims = ['mail' => ['jdoe@example.org']];
         $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
 
         $this->issue();
@@ -4313,57 +4367,40 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     }
 
 
-    public static function mandatoryClaimOnlyOtherMappingsGiveProvider(): array
-    {
-        $address = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $locality = [ClaimsEnum::Credential_Subject->value, 'address', 'locality'];
-
-        return [
-            'mapped only inside it, the user without that attribute' => [
-                $address,
-                [['l' => $locality]],
-                ['mail' => ['jdoe@example.org']],
-            ],
-            'mapped only around it, the user without that attribute' => [
-                $locality,
-                [['postalAddress' => $address]],
-                ['mail' => ['jdoe@example.org']],
-            ],
-            // Two members, since a single-valued attribute is written as its one value.
-            'mapped only around it, the user with an object which does not hold it' => [
-                $locality,
-                [['postalAddress' => $address]],
-                ['postalAddress' => ['country' => 'HR', 'region' => 'Grad Zagreb']],
-            ],
-        ];
-    }
-
-
     /**
-     * A mapping writes at member names, so a mandatory pointer which selects every element of an array, or one of
-     * them, is judged by the members before it: the user without the attribute written there is refused, and one
-     * with it is issued the credential.
+     * A mandatory pointer which selects every element of an array, or one of them, is judged by the values written
+     * there: an attribute with one value is an array of one, so that the pointer selects it. A user without the
+     * attribute, or without that many values, is refused.
+     *
+     * @param list<string> $enough
+     * @param list<string> $tooFew
      */
     #[DataProvider('mandatoryArrayElementPointerProvider')]
-    public function testJudgesAMandatoryPointerToArrayElementsByTheMembersBeforeIt(array $mandatoryClaimPath): void
-    {
+    public function testJudgesAMandatoryPointerToArrayElementsByTheValues(
+        array $mandatoryClaimPath,
+        array $enough,
+        array $tooFew,
+    ): void {
         $nationalities = [ClaimsEnum::Credential_Subject->value, 'nationalities'];
         $this->validClaimPaths = [$nationalities, $mandatoryClaimPath];
         $this->mandatoryClaimPaths = [$mandatoryClaimPath];
         $this->attributeToClaimPathMap = [['nationality' => $nationalities]];
 
-        $this->userClaims = ['mail' => ['jdoe@example.org']];
-        $this->issue();
+        foreach ([['mail' => ['jdoe@example.org']], ['nationality' => $tooFew]] as $userClaims) {
+            $this->errorResponses = [];
+            $this->userClaims = $userClaims;
+            $this->issue();
 
-        $this->assertRefusedWith('credential_request_denied', 400);
-        $this->assertSame([], $this->signedPayloads);
+            $this->assertRefusedWith('credential_request_denied', 400);
+            $this->assertSame([], $this->signedPayloads);
+        }
 
         $this->errorResponses = [];
-        $this->userClaims = ['nationality' => ['HR', 'SI']];
+        $this->userClaims = ['nationality' => $enough];
         $this->issue();
 
         $this->assertSame([], $this->errorResponses);
-        $this->assertSame(['HR', 'SI'], $this->credentialSubjectOfFirstCredential()['nationalities'] ?? null);
+        $this->assertSame($enough, $this->credentialSubjectOfFirstCredential()['nationalities'] ?? null);
     }
 
 
@@ -4372,98 +4409,77 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $nationalities = [ClaimsEnum::Credential_Subject->value, 'nationalities'];
 
         return [
-            'every element' => [[...$nationalities, null]],
-            'the first element' => [[...$nationalities, 0]],
+            'every element' => [[...$nationalities, null], ['HR'], []],
+            'the first element' => [[...$nationalities, 0], ['HR'], []],
+            'the second element' => [[...$nationalities, 1], ['HR', 'SI'], ['HR']],
         ];
     }
 
 
     /**
-     * A value written inside a mandatory claim brings it into being: the mapping of a locality writes the address
-     * object it sits in, so a user without the address attribute is issued a credential which has the address all
-     * the same, rather than refused for lacking it. (Found by review.)
+     * The attribute of a user is a string or a list of them, which is what a claim can be made of. One which is
+     * anything else, which an authentication processing filter or an offer stored before they were checked may leave,
+     * is refused, whether or not the claim is mandatory: it is not absent. The log has the name of the attribute, not
+     * its value.
      */
-    public function testCountsAMandatoryClaimAValueWrittenInsideItBringsIntoBeing(): void
+    #[DataProvider('unusableAttributeProvider')]
+    public function testRefusesAnAttributeWhichIsNotAListOfStrings(mixed $value): void
     {
+        $logged = $this->captureLog();
         $address = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $locality = [ClaimsEnum::Credential_Subject->value, 'address', 'locality'];
-        $this->validClaimPaths = [$address, $locality];
-        $this->mandatoryClaimPaths = [$address];
-        $this->attributeToClaimPathMap = [['postalAddress' => $address], ['l' => $locality]];
-        $this->userClaims = ['l' => ['Zagreb']];
-
-        $this->issue();
-
-        $this->assertSame([], $this->errorResponses);
-        $this->assertSame(
-            ['locality' => 'Zagreb'],
-            $this->credentialSubjectOfFirstCredential()['address'] ?? null,
-        );
-    }
-
-
-    /**
-     * The inverse: a mandatory claim held by an object another mapping gives is in the credential, so a user who
-     * lacks the attribute mapped to the claim itself is not refused for it. (Found by review.)
-     */
-    public function testCountsAMandatoryClaimAnObjectWrittenAroundItHolds(): void
-    {
-        $address = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $locality = [ClaimsEnum::Credential_Subject->value, 'address', 'locality'];
-        $this->validClaimPaths = [$address, $locality];
-        $this->mandatoryClaimPaths = [$locality];
-        $this->attributeToClaimPathMap = [['postalAddress' => $address], ['l' => $locality]];
-        $this->userClaims = ['postalAddress' => ['locality' => 'Zagreb', 'country' => 'HR']];
-
-        $this->issue();
-
-        $this->assertSame([], $this->errorResponses);
-        $this->assertSame(
-            ['locality' => 'Zagreb', 'country' => 'HR'],
-            $this->credentialSubjectOfFirstCredential()['address'] ?? null,
-        );
-    }
-
-
-    /**
-     * The claims a mandatory pointer addresses have to be in what was written, element by element: an object
-     * without the claim, or a list none of whose elements has it, leaves it missing.
-     */
-    #[DataProvider('writtenWithoutTheMandatoryClaimProvider')]
-    public function testRefusesWhenWhatWasWrittenDoesNotHoldTheMandatoryClaim(array $mandatoryPath, mixed $value): void
-    {
-        $holder = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $this->validClaimPaths = [$holder, [ClaimsEnum::Credential_Subject->value, 'address', 'locality']];
-        $this->mandatoryClaimPaths = [$mandatoryPath];
-        $this->attributeToClaimPathMap = [
-            ['postalAddress' => $holder],
-            ['l' => [ClaimsEnum::Credential_Subject->value, 'address', 'locality']],
-        ];
+        $this->validClaimPaths = [$address];
+        $this->attributeToClaimPathMap = [['postalAddress' => $address]];
         $this->userClaims = ['postalAddress' => $value];
+        $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
 
         $this->issue();
 
         $this->assertRefusedWith('credential_request_denied', 400);
+        $this->assertSame([], $this->signedPayloads);
+        $this->assertSame(
+            [[
+                'Credential request denied: a user attribute can not be made a claim.',
+                [
+                    'credentialConfigurationId' => self::CONFIGURATION_ID,
+                    'error' => 'The attribute "postalAddress" is not a list of strings, so no claim can be made of it.',
+                ],
+            ]],
+            $this->logLinesOfLevel($logged, 'error'),
+        );
     }
 
 
     /**
-     * What a mapping wrote is recorded where the format puts it, as the mandatory claim is: for the data model 2.0
-     * SD-JWT a value mapped to ['name'] lands at ['credentialSubject', 'name'], and so gives a mandatory claim there
-     * which another, absent attribute was mapped to.
+     * @return array<string,array{mixed}>
      */
-    public function testCountsAMandatoryClaimAnotherMappingGivesWhereTheFormatPutsIt(): void
+    public static function unusableAttributeProvider(): array
     {
-        $rooted = [ClaimsEnum::Credential_Subject->value, 'name'];
-        $this->validClaimPaths = [['name'], $rooted];
-        $this->mandatoryClaimPaths = [$rooted];
-        $this->attributeToClaimPathMap = [['displayName' => $rooted], ['cn' => ['name']]];
-        $this->userClaims = ['cn' => ['John Doe']];
+        return [
+            'null' => [null],
+            'a number' => [1],
+            'an object' => [['locality' => 'Zagreb', 'country' => 'HR']],
+            'an object with one member' => [['locality' => 'Zagreb']],
+            'a list with an object in it' => [[['locality' => 'Zagreb']]],
+            'a list with a null in it' => [['Zagreb', null]],
+        ];
+    }
 
-        $this->issue(CredentialFormatIdentifiersEnum::VcSdJwt->value);
 
-        $this->assertSame([], $this->errorResponses);
-        $this->assertCount(1, $this->signedPayloads);
+    /**
+     * What a mapping writes is a string or an array of them, so a mandatory claim in it is missing.
+     */
+    #[DataProvider('writtenWithoutTheMandatoryClaimProvider')]
+    public function testRefusesWhenWhatWasWrittenDoesNotHoldTheMandatoryClaim(array $values): void
+    {
+        $address = [ClaimsEnum::Credential_Subject->value, 'address'];
+        $this->validClaimPaths = [$address];
+        $this->mandatoryClaimPaths = [[...$address, 'locality']];
+        $this->attributeToClaimPathMap = [['postalAddress' => $address]];
+        $this->userClaims = ['postalAddress' => $values];
+
+        $this->issue();
+
+        $this->assertRefusedWith('credential_request_denied', 400);
     }
 
 
@@ -4488,35 +4504,48 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
 
     /**
-     * Whether a member named like an index is in the credential depends on what holds it there, as the format
-     * builds it: a jwt_vc_json container the mapping brings into being is a PHP array, so a JSON array when '0' is
-     * its only member, where the member can not be found; in the SD-JWT formats the object a value is disclosed in
-     * holds its `_sd` digests, so it is an object, and the member is there. (Found by review.)
+     * The object a member is written into is one also when all its members are named like indexes, which PHP would
+     * make an array, so the member is in the credential, in every format. (Found by review.)
      */
     #[DataProvider('memberNamedLikeAnIndexProvider')]
     public function testJudgesAMemberNamedLikeAnIndexAsTheFormatBuildsItsContainer(
         string $format,
         array $mandatoryClaimPath,
         array $attributeToClaimPathMap,
-        bool $isIssued,
+        ?string $subject,
     ): void {
-        $this->validClaimPaths = array_values(array_unique(
-            [$mandatoryClaimPath, ...array_map('current', $attributeToClaimPathMap)],
-            SORT_REGULAR,
-        ));
+        $this->validClaimPaths = [$mandatoryClaimPath];
         $this->mandatoryClaimPaths = [$mandatoryClaimPath];
         $this->attributeToClaimPathMap = $attributeToClaimPathMap;
         $this->userClaims = ['l' => ['Zagreb']];
 
         $this->issue($format);
 
-        if ($isIssued) {
-            $this->assertSame([], $this->errorResponses);
-            $this->assertCount(1, $this->signedPayloads);
-        } else {
-            $this->assertRefusedWith('credential_request_denied', 400);
-            $this->assertSame([], $this->signedPayloads);
+        $this->assertSame([], $this->errorResponses);
+        $this->assertCount(1, $this->signedPayloads);
+
+        if ($subject !== null) {
+            $this->assertSame($subject, json_encode($this->credentialSubjectOfFirstCredential()['address'] ?? null));
+
+            return;
         }
+
+        $this->assertSame([[$attributeToClaimPathMap[0]['l'], 'Zagreb']], $this->disclosuresOfFirstCredential());
+    }
+
+
+    /**
+     * @return list<array{list<string|int>, mixed}> Where each disclosed claim is, and its value.
+     */
+    protected function disclosuresOfFirstCredential(): array
+    {
+        return array_map(
+            static fn(Disclosure $disclosure): array => [
+                [...$disclosure->getPath(), (string)$disclosure->getName()],
+                $disclosure->getValue(),
+            ],
+            array_values($this->disclosureBags[0]->all()),
+        );
     }
 
 
@@ -4529,76 +4558,52 @@ class CredentialIssuerCredentialControllerTest extends TestCase
                 CredentialFormatIdentifiersEnum::JwtVcJson->value,
                 $first,
                 [['l' => $first]],
-                false,
+                '{"0":"Zagreb"}',
             ],
             'jwt_vc_json, a value written inside the member' => [
                 CredentialFormatIdentifiersEnum::JwtVcJson->value,
                 $first,
-                [['postalAddress' => $first], ['l' => [...$first, 'locality']]],
-                false,
+                [['l' => [...$first, 'locality']]],
+                '{"0":{"locality":"Zagreb"}}',
             ],
             'dc+sd-jwt, the member disclosed in its container' => [
                 CredentialFormatIdentifiersEnum::DcSdJwt->value,
                 ['address', '0'],
                 [['l' => ['address', '0']]],
-                true,
+                null,
             ],
             'dc+sd-jwt, a top-level member, which the credential holds' => [
                 CredentialFormatIdentifiersEnum::DcSdJwt->value,
                 ['0'],
                 [['l' => ['0', 'locality']]],
-                true,
+                null,
             ],
             'vc+sd-jwt, the member disclosed in its container' => [
                 CredentialFormatIdentifiersEnum::VcSdJwt->value,
                 $first,
                 [['l' => $first]],
-                true,
+                null,
             ],
         ];
     }
 
 
     /**
-     * The subject identifier the issuer writes into a data model credentialSubject after every mapping makes it an
-     * object, even over a list a mapping wrote there, so a member named like an index of that list is in the
-     * credential. (Found by review.)
+     * One element of an array is a part of what is written, so its description alone admits no mapping: the attribute
+     * is left out, and the mandatory element with it. (ModuleConfig refuses such a configuration first.)
      */
-    public function testCountsAMemberOfASubjectTheSubjectIdentifierMakesAnObject(): void
+    public function testTakesNoMappingFromTheDescriptionOfOneElement(): void
     {
-        $subject = [ClaimsEnum::Credential_Subject->value];
-        $first = [ClaimsEnum::Credential_Subject->value, '0'];
-        $this->validClaimPaths = [$subject, $first];
-        $this->mandatoryClaimPaths = [$first];
-        $this->attributeToClaimPathMap = [['l' => $subject]];
-        $this->userClaims = ['l' => ['Zagreb', 'HR']];
-
-        $this->issue();
-
-        $this->assertSame([], $this->errorResponses);
-        $this->assertSame('Zagreb', $this->credentialSubjectOfFirstCredential()[0] ?? null);
-    }
-
-
-    /**
-     * An index is judged by the member before it, which a mapping to a member named like the index writes: the
-     * mapping is to a claim the configuration describes (compared loosely), and its value lands in that member,
-     * which the credential then holds. (Found by review.)
-     */
-    public function testJudgesAnIndexByTheMemberBeforeIt(): void
-    {
-        $index = [ClaimsEnum::Credential_Subject->value, 'nationalities', 0];
-        $this->validClaimPaths = [$index];
-        $this->mandatoryClaimPaths = [$index];
-        $this->attributeToClaimPathMap = [
-            ['nationality' => [ClaimsEnum::Credential_Subject->value, 'nationalities', '0']],
-        ];
+        $nationalities = [ClaimsEnum::Credential_Subject->value, 'nationalities'];
+        $this->validClaimPaths = [[...$nationalities, 0]];
+        $this->mandatoryClaimPaths = [[...$nationalities, 0]];
+        $this->attributeToClaimPathMap = [['nationality' => $nationalities]];
         $this->userClaims = ['nationality' => ['HR']];
 
         $this->issue();
 
-        $this->assertSame([], $this->errorResponses);
-        $this->assertSame(['HR'], $this->credentialSubjectOfFirstCredential()['nationalities'] ?? null);
+        $this->assertRefusedWith('credential_request_denied', 400);
+        $this->assertSame([], $this->signedPayloads);
     }
 
 
@@ -4637,6 +4642,64 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         $this->assertSame([], $this->errorResponses);
         $this->assertCount(1, $this->signedPayloads);
+
+        // In the bytes signed, or in the disclosure, whose digest the library writes.
+        $format === CredentialFormatIdentifiersEnum::JwtVcJson->value ?
+        $this->assertStringContainsString('"\u0000name":"Zagreb"', (string)json_encode($this->signedPayloads[0])) :
+        $this->assertSame([[$claimPath, 'Zagreb']], $this->disclosuresOfFirstCredential());
+    }
+
+
+    /**
+     * What the configured JSON-LD contexts are matters to `vc+sd-jwt` alone, also where a claim is mandatory.
+     */
+    #[DataProvider('everyFormatProvider')]
+    public function testResolvesTheContextOfTheDataModelFormatOnly(string $format): void
+    {
+        $claimPath = $format === CredentialFormatIdentifiersEnum::DcSdJwt->value ?
+        ['name'] :
+        [ClaimsEnum::Credential_Subject->value, 'name'];
+        $this->validClaimPaths = [$claimPath];
+        $this->mandatoryClaimPaths = [$claimPath];
+        $this->attributeToClaimPathMap = [['l' => $claimPath]];
+        $this->userClaims = ['l' => ['Zagreb']];
+        $isDataModel = $format === CredentialFormatIdentifiersEnum::VcSdJwt->value;
+        $this->vciContextResolverMock->expects($isDataModel ? $this->atLeastOnce() : $this->never())
+            ->method('resolve')
+            ->willReturn([AtContextsEnum::W3OrgNsCredentialsV2->value]);
+
+        $this->issue($format);
+
+        $this->assertCount(1, $this->signedPayloads);
+    }
+
+
+    /**
+     * Each context a credential of the data model has is counted, so that a claim which is the second is there when a
+     * second one is configured.
+     */
+    public function testJudgesAMandatoryContextByTheContextsConfigured(): void
+    {
+        $format = CredentialFormatIdentifiersEnum::VcSdJwt->value;
+        $contexts = [AtContextsEnum::W3OrgNsCredentialsV2->value, 'https://example.org/context'];
+        $this->mandatoryClaimPaths = [[ClaimsEnum::AtContext->value, 1]];
+        $this->vciContextResolverMock->method('resolve')->willReturnCallback(
+            static function () use (&$contexts): array {
+                return $contexts;
+            },
+        );
+
+        $this->issue($format);
+
+        $this->assertSame([], $this->errorResponses);
+        $this->assertCount(1, $this->signedPayloads);
+
+        $contexts = [AtContextsEnum::W3OrgNsCredentialsV2->value];
+
+        $this->issue($format);
+
+        $this->assertCount(1, $this->signedPayloads);
+        $this->assertCount(1, $this->errorResponses);
     }
 
 
@@ -4651,16 +4714,15 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
     /**
      * A string component selects an object member, never an array element (OpenID4VCI 1.0 Appendix C.1.1), so a
-     * mandatory claim named '0' is not given by a list another mapping wrote in its parent's place, though PHP would
-     * find the list's first element under that key. (Found by review.)
+     * mandatory claim named '0' is not given by an array written in its parent's place, though PHP would find the
+     * first element under that key. (Found by review.)
      */
     public function testDoesNotTakeAListElementForAMandatoryMemberNamedLikeAnIndex(): void
     {
         $address = [ClaimsEnum::Credential_Subject->value, 'address'];
-        $first = [ClaimsEnum::Credential_Subject->value, 'address', '0'];
-        $this->validClaimPaths = [$address, $first];
-        $this->mandatoryClaimPaths = [$first];
-        $this->attributeToClaimPathMap = [['postalAddress' => $address], ['l' => $first]];
+        $this->validClaimPaths = [$address];
+        $this->mandatoryClaimPaths = [[...$address, '0']];
+        $this->attributeToClaimPathMap = [['postalAddress' => $address]];
         $this->userClaims = ['postalAddress' => ['Zagreb', 'HR']];
 
         $this->issue();
@@ -4671,11 +4733,9 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
     public static function writtenWithoutTheMandatoryClaimProvider(): array
     {
-        $locality = [ClaimsEnum::Credential_Subject->value, 'address', 'locality'];
-
         return [
-            'a string where an object is needed' => [$locality, 'Zagreb'],
-            'an object without the claim' => [$locality, ['country' => 'HR', 'region' => 'Grad Zagreb']],
+            'a string' => [['Zagreb']],
+            'an array' => [['Zagreb', 'Split']],
         ];
     }
 
@@ -4746,7 +4806,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
      */
     public function testPlacesADisclosureUnderCredentialSubjectForTheDataModelTwoFormat(): void
     {
-        $this->validClaimPaths = [['given_name']];
+        $this->validClaimPaths = [[ClaimsEnum::Credential_Subject->value, 'given_name']];
         $this->attributeToClaimPathMap = [['givenName' => ['given_name']]];
         $this->userClaims = ['givenName' => ['John']];
 

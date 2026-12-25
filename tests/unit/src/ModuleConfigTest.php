@@ -4730,10 +4730,10 @@ class ModuleConfigTest extends TestCase
 
     /**
      * A claim marked mandatory is one the issuer always includes (OpenID4VCI 1.0 Appendix B.2), so a configuration
-     * with one which neither the issuer nor an attribute mapping writes would advertise it and never issue it. It is
-     * refused where the configurations become scopes, as a malformed one is, and the refusal names the claim. A
-     * mapping counts as the Credential Endpoint applies it: the first pair of an entry, under an attribute name, to
-     * a claim the configuration describes, where the format keeps it.
+     * with one which no attribute mapping can give, and which the issuer does not write into every credential itself,
+     * would advertise what it does not issue. It is refused where the configurations become scopes, as a malformed one
+     * is, and the refusal names the claim. A mapping counts as the Credential Endpoint applies it: the first pair of an
+     * entry, under an attribute name, to a claim the configuration describes, where the format keeps it.
      *
      * @throws \Exception
      */
@@ -4742,6 +4742,7 @@ class ModuleConfigTest extends TestCase
         array $configuration,
         array $attributeMap,
         string $claimPath,
+        array $options = [],
     ): void {
         $sut = $this->sut(overrides: array_merge(
             $this->withCredentialConfigurations(['TestCredential' => $configuration]),
@@ -4749,13 +4750,14 @@ class ModuleConfigTest extends TestCase
                 ModuleConfig::OPTION_VCI_ENABLED => true,
                 ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => $attributeMap,
             ],
+            $options,
         ));
 
         $this->expectException(ConfigurationError::class);
         $this->expectExceptionMessage(
             'The claim ' . $claimPath . ' of Verifiable Credential configuration [TestCredential] is marked ' .
-            'mandatory, but neither the issuer nor an attribute mapping writes it, so no credential would include ' .
-            'it: map an attribute to it or to a claim around or inside it (' .
+            'mandatory, but nothing puts it into every credential: the issuer does not always write it, and no ' .
+            'attribute mapping can give it. Map an attribute to it or to a claim inside it (' .
             ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . '), or do not mark it mandatory.',
         );
 
@@ -4764,7 +4766,7 @@ class ModuleConfigTest extends TestCase
 
 
     /**
-     * @return array<string, array{0: array, 1: array, 2: string}>
+     * @return array<string, array{0: array, 1: array, 2: string, 3?: array}>
      */
     public static function unwrittenMandatoryClaimProvider(): array
     {
@@ -4788,15 +4790,28 @@ class ModuleConfigTest extends TestCase
                 ['TestCredential' => [['sn' => ['family_name']]]],
                 '["given_name"]',
             ],
-            'a mapping inside it, to a claim the configuration does not describe' => [
-                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['address'])]),
-                ['TestCredential' => [['l' => ['address', 'locality']]]],
-                '["address"]',
+            // What is written there is a string, or strings, with no member in it.
+            'a mapping around it' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$optional(['address']), $mandatory(['address', 'locality'])],
+                ),
+                ['TestCredential' => [['postalAddress' => ['address']]]],
+                '["address","locality"]',
             ],
-            'a mapping under no attribute name' => [
-                $withGivenName,
-                ['TestCredential' => [[$givenName]]],
-                '["given_name"]',
+            'a member of an array element, which is a string' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$optional(['nationalities']), $mandatory(['nationalities', null, 'code'])],
+                ),
+                ['TestCredential' => [['nationality' => ['nationalities']]]],
+                '["nationalities",null,"code"]',
+            ],
+            // The element is of what is written, not where it is.
+            'one element of an array, mapped without a description of the array' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['nationalities', 0])]),
+                ['TestCredential' => [['nationality' => ['nationalities']]]],
+                '["nationalities",0]',
             ],
             'a mapping in the second pair of an entry, which is not read' => [
                 self::configurationWithClaims('dc+sd-jwt', [$mandatory($givenName), $optional(['family_name'])]),
@@ -4818,21 +4833,92 @@ class ModuleConfigTest extends TestCase
                 [],
                 '[null]',
             ],
-            // A mapping keeps the members of a path, and ['nationalities'] is not a claim this one describes.
-            'every element of an array, mapped as it is described' => [
-                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['nationalities', null])]),
-                ['TestCredential' => [['nationality' => ['nationalities', null]]]],
-                '["nationalities",null]',
+            // Described where it is, which for the mapping of a vc+sd-jwt is in credentialSubject.
+            'a vc+sd-jwt claim described without credentialSubject' => [
+                self::configurationWithClaims('vc+sd-jwt', [$mandatory($givenName)]),
+                ['TestCredential' => [['givenName' => $givenName]]],
+                '["given_name"]',
+            ],
+            'a lifetime the credentials do not have' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['exp'])]),
+                [],
+                '["exp"]',
+            ],
+            'a status the credentials do not have, while Token Status Lists are off' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['status'])]),
+                [],
+                '["status"]',
+                [
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_ENABLED => false,
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_POOLS => ['first' => self::haipPool(['TestCredential'])],
+                ],
+            ],
+            'an expiry of the JWT, beside the credential of a jwt_vc_json' => [
+                self::configurationWithClaims('jwt_vc_json', [$mandatory(['exp'])]),
+                [],
+                '["exp"]',
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'P1Y']],
+            ],
+            'a key by value, which a proof with a DID does not lead to' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'jwk'])]),
+                [],
+                '["cnf","jwk"]',
+            ],
+            'a key by reference, which a proof with a key does not lead to' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'kid'])]),
+                [],
+                '["cnf","kid"]',
+            ],
+            'a member not every key has' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'jwk', 'crv'])]),
+                [],
+                '["cnf","jwk","crv"]',
+                self::attestationProofOnly(),
+            ],
+            'a confirmation in a credential bound to no key' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf'])]),
+                [],
+                '["cnf"]',
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => ['TestCredential' => 'proofless']],
+            ],
+            'the subject of an SD-JWT VC bound to a key, which the key names' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['sub'])]),
+                [],
+                '["sub"]',
+            ],
+            'the federation entity, while OpenID Federation is off' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['fed'])]),
+                [],
+                '["fed"]',
+                [ModuleConfig::OPTION_FEDERATION_ENABLED => false],
+            ],
+            'a second JSON-LD context, which not every credential has' => [
+                self::configurationWithClaims('vc+sd-jwt', [$mandatory(['@context', 1])]),
+                [],
+                '["@context",1]',
+            ],
+            'a third credential type, where there are two' => [
+                self::configurationWithClaims('jwt_vc_json', [$mandatory(['type', 2])]),
+                [],
+                '["type",2]',
             ],
         ];
     }
 
 
     /**
-     * A mandatory claim is written when the issuer writes it itself, a claim it is in or one in it (the
-     * ISSUER_WRITTEN_CLAIM_PATHS of CredentialClaimLocator), or when an attribute is mapped to it, around it or
-     * inside it, where the format puts the mapped value; whether a user's attributes give it is the Credential
-     * Endpoint's to judge.
+     * @return array<string,mixed>
+     */
+    protected static function attestationProofOnly(): array
+    {
+        return [ModuleConfig::OPTION_VCI_CREDENTIAL_PROOF_TYPES => ['TestCredential' => ['attestation' => []]]];
+    }
+
+
+    /**
+     * A mandatory claim is written when the issuer writes it itself into every credential of the configuration, or when
+     * an attribute is mapped to it or inside it, where the format puts the mapped value; whether a user's attributes
+     * give it is the Credential Endpoint's to judge.
      *
      * @throws \Exception
      */
@@ -4840,6 +4926,7 @@ class ModuleConfigTest extends TestCase
     public function testAcceptsAConfigurationWhoseMandatoryClaimsAreWritten(
         array $configuration,
         array $attributeMap,
+        array $options = [],
     ): void {
         $sut = $this->sut(overrides: array_merge(
             $this->withCredentialConfigurations(['TestCredential' => $configuration]),
@@ -4847,6 +4934,7 @@ class ModuleConfigTest extends TestCase
                 ModuleConfig::OPTION_VCI_ENABLED => true,
                 ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => $attributeMap,
             ],
+            $options,
         ));
 
         $this->assertArrayHasKey('TestCredential', $sut->getScopes());
@@ -4855,7 +4943,7 @@ class ModuleConfigTest extends TestCase
 
 
     /**
-     * @return array<string, array{0: array, 1: array}>
+     * @return array<string, array{0: array, 1: array, 2?: array}>
      */
     public static function writtenMandatoryClaimProvider(): array
     {
@@ -4878,39 +4966,69 @@ class ModuleConfigTest extends TestCase
                 ),
                 ['TestCredential' => [['l' => ['address', 'locality']]]],
             ],
-            'an attribute mapped around it' => [
-                self::configurationWithClaims(
-                    'dc+sd-jwt',
-                    [$optional(['address']), $mandatory(['address', 'locality'])],
-                ),
-                ['TestCredential' => [['postalAddress' => ['address']]]],
+            // Described by the claim around it, which holds what is in it.
+            'attributes mapped inside it, to claims the configuration does not describe' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['address'])]),
+                ['TestCredential' => [['l' => ['address', 'locality']], ['c' => ['address', 'country']]]],
             ],
-            // An index is judged by the member before it, which a mapping to a member named like the index
-            // writes, the mapping being to the described claim (compared loosely, as at issuance).
-            'an index, mapped at a member named like it' => [
-                self::configurationWithClaims('jwt_vc_json', [$mandatory([$subject, 'nationalities', 0])]),
-                ['TestCredential' => [['nationality' => [$subject, 'nationalities', '0']]]],
-            ],
-            'an array mapped around every element of it' => [
+            'one element of an array an attribute is mapped to' => [
                 self::configurationWithClaims(
-                    'dc+sd-jwt',
-                    [$optional(['nationalities']), $mandatory(['nationalities', null])],
+                    'jwt_vc_json',
+                    [$optional([$subject, 'nationalities']), $mandatory([$subject, 'nationalities', 0])],
                 ),
+                ['TestCredential' => [['nationality' => [$subject, 'nationalities']]]],
+            ],
+            'every element of an array an attribute is mapped to' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['nationalities', null])]),
                 ['TestCredential' => [['nationality' => ['nationalities']]]],
             ],
             'a vc+sd-jwt attribute mapped without credentialSubject, under which the format puts it' => [
-                self::configurationWithClaims(
-                    'vc+sd-jwt',
-                    [$mandatory([$subject, 'given_name']), $optional(['given_name'])],
-                ),
+                self::configurationWithClaims('vc+sd-jwt', [$mandatory([$subject, 'given_name'])]),
                 ['TestCredential' => [['givenName' => ['given_name']]]],
             ],
             'the type of an SD-JWT VC, which the issuer writes' => [
                 self::configurationWithClaims('dc+sd-jwt', [$mandatory(['vct'])]),
                 [],
             ],
-            'a claim inside the confirmation the issuer writes' => [
-                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'jwk'])]),
+            'the confirmation of a credential bound to a key' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf'])]),
+                [],
+            ],
+            'a key by value, where every proof attests one' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'jwk', 'kty'])]),
+                [],
+                self::attestationProofOnly(),
+            ],
+            'a key by reference, where every proof names one' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['cnf', 'kid'])]),
+                [],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => ['TestCredential' => 'diip_proof_bound']],
+            ],
+            'the subject of an SD-JWT VC bound to no key' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['sub'])]),
+                [],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => ['TestCredential' => 'proofless']],
+            ],
+            'the lifetime of credentials which have one' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['exp'])]),
+                [],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'P1Y']],
+            ],
+            'the status of credentials which have one' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['status', 'status_list', 'idx'])]),
+                [],
+                [
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_ENABLED => true,
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_POOLS => ['first' => self::haipPool(['TestCredential'])],
+                ],
+            ],
+            'the federation entity, while OpenID Federation is on' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['fed'])]),
+                [],
+                [ModuleConfig::OPTION_FEDERATION_ENABLED => true],
+            ],
+            'a credential type the configuration has' => [
+                self::configurationWithClaims('jwt_vc_json', [$mandatory(['type', 1])]),
                 [],
             ],
             'the subject id of a jwt_vc_json credential' => [
@@ -4934,12 +5052,94 @@ class ModuleConfigTest extends TestCase
 
 
     /**
-     * The attribute mapping is read only for a mandatory claim the issuer does not write, so a configuration whose
-     * mandatory claims are all the issuer's is not refused for a mapping option which can not be read.
+     * HAIP 1.0 section 6.1 has the key by value, whichever way the proof names it, so under it a credential always has
+     * the claim.
      *
      * @throws \Exception
      */
-    public function testReadsNoAttributeMappingForMandatoryClaimsTheIssuerWrites(): void
+    public function testCountsTheKeyByValueAsAlwaysWrittenUnderHaip(): void
+    {
+        $configuration = self::configurationWithClaims(
+            'dc+sd-jwt',
+            [[ClaimsEnum::Path->value => ['cnf', 'jwk'], ClaimsEnum::Mandatory->value => true]],
+        );
+        $configurations = $this->withCredentialConfigurations(['TestCredential' => $configuration]);
+        $findFault = fn(bool $isHaipOn): ?string => $this->sut(overrides: array_merge(
+            $configurations,
+            [ModuleConfig::OPTION_VCI_ENABLED => true, ModuleConfig::OPTION_VCI_HAIP => $isHaipOn],
+        ))->findFaultInVciCredentialConfiguration('TestCredential', $configuration);
+
+        $this->assertNull($findFault(true));
+        $this->assertStringStartsWith('The claim ["cnf","jwk"] of ', (string)$findFault(false));
+    }
+
+
+    /**
+     * A mapping option which can not be read, or whose entries for the configuration can not be used, is the
+     * configuration's fault, named, whatever its claims are, rather than an error escaping the check, so the
+     * configuration overview and the issuance test page, which show a fault, still show it. (Found by review.)
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('unusableAttributeMappingProvider')]
+    public function testNamesAnUnusableAttributeMappingAsTheFaultOfItsConfiguration(
+        mixed $attributeMap,
+        string $fault,
+    ): void {
+        foreach ([[], [[ClaimsEnum::Path->value => ['vct'], ClaimsEnum::Mandatory->value => true]]] as $claims) {
+            $configuration = self::configurationWithClaims('dc+sd-jwt', $claims);
+            if ($claims === []) {
+                unset($configuration[ClaimsEnum::CredentialMetadata->value]);
+            }
+
+            $sut = $this->sut(overrides: array_merge(
+                $this->withCredentialConfigurations(['TestCredential' => $configuration]),
+                [ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => $attributeMap],
+            ));
+
+            $this->assertStringStartsWith(
+                'The attribute mapping of Verifiable Credential configuration [TestCredential] (' .
+                ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . ') ' . $fault,
+                (string)$sut->findFaultInVciCredentialConfiguration('TestCredential', $configuration),
+            );
+        }
+    }
+
+
+    /**
+     * @return array<string, array{0: mixed, 1: string}>
+     */
+    public static function unusableAttributeMappingProvider(): array
+    {
+        return [
+            'an option which is no map' => ['not a map', 'can not be read: '],
+            'an entry without the brackets around it' => [
+                ['TestCredential' => ['givenName' => ['given_name']]],
+                'can not be used. Entry 1 names no attribute',
+            ],
+            'an entry without an attribute' => [
+                ['TestCredential' => [['uid' => ['uid']], [['given_name']]]],
+                'can not be used. Entry 2 names no attribute',
+            ],
+            'no entries' => [['TestCredential' => 'uid'], 'can not be used. It is not a list of entries'],
+            'a path which is none' => [
+                ['TestCredential' => [['nationality' => ['nationalities', null]]]],
+                'can not be used. The attribute "nationality" is mapped to what is not a path',
+            ],
+            'a claim of the issuer' => [
+                ['TestCredential' => [['uid' => ['sub']]]],
+                'can not be used. The attribute "uid" is mapped to ["sub"], but ["sub"] is not for an attribute',
+            ],
+        ];
+    }
+
+
+    /**
+     * So is an option which decides what the issuer writes and can not be read.
+     *
+     * @throws \Exception
+     */
+    public function testNamesAnUnreadableOptionAsTheFaultOfAMandatoryClaim(): void
     {
         $configuration = self::configurationWithClaims(
             'dc+sd-jwt',
@@ -4948,36 +5148,12 @@ class ModuleConfigTest extends TestCase
 
         $sut = $this->sut(overrides: array_merge(
             $this->withCredentialConfigurations(['TestCredential' => $configuration]),
-            [ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => 'not a map'],
-        ));
-
-        $this->assertNull($sut->findFaultInVciCredentialConfiguration('TestCredential', $configuration));
-    }
-
-
-    /**
-     * A mapping option which can not be read leaves untold whether a mandatory claim is written. That is the
-     * configuration's fault, named, rather than an error escaping the check, so the configuration overview and
-     * the issuance test page, which show a fault, still show it. (Found by review.)
-     *
-     * @throws \Exception
-     */
-    public function testNamesAnUnreadableAttributeMappingAsTheFaultOfAMandatoryClaim(): void
-    {
-        $configuration = self::configurationWithClaims(
-            'dc+sd-jwt',
-            [[ClaimsEnum::Path->value => ['given_name'], ClaimsEnum::Mandatory->value => true]],
-        );
-
-        $sut = $this->sut(overrides: array_merge(
-            $this->withCredentialConfigurations(['TestCredential' => $configuration]),
-            [ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => 'not a map'],
+            [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'not a duration']],
         ));
 
         $this->assertStringStartsWith(
-            'The claim ["given_name"] of Verifiable Credential configuration [TestCredential] is marked ' .
-            'mandatory, but whether an attribute mapping writes it can not be told: ' .
-            ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . ' can not be read (',
+            'The claim ["vct"] of Verifiable Credential configuration [TestCredential] is marked mandatory, but ' .
+            'whether the issuer always writes it can not be told: ',
             (string)$sut->findFaultInVciCredentialConfiguration('TestCredential', $configuration),
         );
     }

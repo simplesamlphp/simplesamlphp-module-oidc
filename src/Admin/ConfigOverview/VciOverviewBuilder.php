@@ -24,6 +24,7 @@ use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerProfile;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
@@ -48,10 +49,10 @@ use Throwable;
  */
 class VciOverviewBuilder extends AbstractOverviewBuilder
 {
-    /** The configured claim path is not among those the credential configuration declares. */
+    /** No claim the credential configuration declares is at the configured path or around it, or the path is none. */
     protected const string REASON_NOT_DECLARED = 'notDeclared';
 
-    /** Declared, but discarded during serialization for this credential format. */
+    /** Declared, but the credential format has no place for an attribute there. */
     protected const string REASON_DROPPED_FOR_FORMAT = 'droppedForFormat';
 
 
@@ -1279,7 +1280,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         try {
             $credentialConfigurations = $this->buildCredentialConfigurationList(
                 $this->findIdsWithJsonLdContext($jsonLdContexts),
-                $attributeMap,
+                $attributeMapError === null,
             );
         } catch (Throwable $exception) {
             $error = $this->describeResolutionError(
@@ -2377,8 +2378,10 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
      * }>
      * @throws \Exception
      */
-    protected function buildCredentialConfigurationList(array $idsWithJsonLdContext, array $attributeMap): array
-    {
+    protected function buildCredentialConfigurationList(
+        array $idsWithJsonLdContext,
+        bool $isAttributeMapReadable,
+    ): array {
         $configurations = [];
 
         foreach ($this->moduleConfig->getVciCredentialConfigurationIdsSupported() as $id) {
@@ -2412,11 +2415,10 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 'scope' => is_string($scope) ? $scope : null,
                 'displayNames' => $this->buildDisplayNames($configuration),
                 'claimPaths' => $this->buildClaimPaths($validClaimPaths),
-                'attributeMappings' => $this->buildAttributeMappings(
-                    $this->findAttributeMappingsFor($attributeMap, $id),
-                    $validClaimPaths,
-                    $format,
-                ),
+                // One which can not be read is reported on its own row.
+                'attributeMappings' => $isAttributeMapReadable ?
+                    $this->buildAttributeMappings($this->moduleConfig->getVciAttributeClaimMappingsFor($id)) :
+                    [],
                 'jsonLdContextUrl' => in_array($id, $idsWithJsonLdContext, true) ?
                     $this->routes->urlCredentialJsonLdContext($id) :
                     null,
@@ -2447,20 +2449,6 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         }
 
         return $ids;
-    }
-
-
-    /**
-     * Configured attribute mappings for one credential configuration.
-     *
-     * Mirrors ModuleConfig::getVciUserAttributeToCredentialClaimPathMapFor().
-     */
-    protected function findAttributeMappingsFor(array $attributeMap, string $credentialConfigurationId): array
-    {
-        /** @var mixed $mappings */
-        $mappings = $attributeMap[$credentialConfigurationId] ?? [];
-
-        return is_array($mappings) ? $mappings : [];
     }
 
 
@@ -2609,11 +2597,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
 
 
     /**
-     * Render a declared claim path, in dotted form. Segments which are not scalar are skipped, since
-     * they cannot be part of a usable path.
-     *
-     * Declared paths are shown as configured, because ModuleConfig hands them to issuance unchanged
-     * and issuance matches a mapping against them verbatim.
+     * Render a claim path, in dotted form. Segments which are not scalar are skipped.
      */
     protected function renderClaimPath(array $path): string
     {
@@ -2631,44 +2615,11 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
 
 
     /**
-     * Render the claim path a mapping actually writes to.
+     * The attribute mappings of one credential configuration, each with where it writes in the credential, or as
+     * configured where it writes nothing, and why that is.
      *
-     * Unlike a declared path, a mapping path is filtered down to its string segments before issuance
-     * writes at it, so ['credentialSubject', 0, 'mail'] populates 'credentialSubject.mail'. Showing
-     * the configured segments verbatim would name a path the issued credential never has.
-     *
-     * For 'vc+sd-jwt' there is a further step: the controller takes the last segment as the claim
-     * name and, if the remaining parent path does not already mention 'credentialSubject', roots it
-     * there. A configured ['mail'] therefore discloses at 'credentialSubject.mail'. The other formats
-     * use the filtered path as it stands.
-     */
-    protected function renderEffectiveClaimPath(array $path, ?string $format): string
-    {
-        $segments = array_values(array_filter($path, 'is_string'));
-
-        if ($format === CredentialFormatIdentifiersEnum::VcSdJwt->value) {
-            $claimName = array_pop($segments);
-
-            // A path with no string segments cannot yield a claim name, and issuance abandons it.
-            if (is_string($claimName)) {
-                if (!in_array(ClaimsEnum::Credential_Subject->value, $segments, true)) {
-                    array_unshift($segments, ClaimsEnum::Credential_Subject->value);
-                }
-
-                $segments[] = $claimName;
-            }
-        }
-
-        return implode('.', $segments);
-    }
-
-
-    /**
-     * Effective user attribute to claim path mappings for one credential configuration.
-     *
-     * The option holds a list of single-entry maps, each being attribute name to path segments.
-     *
-     * @return array<array{
+     * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping> $attributeClaimMappings
+     * @return list<array{
      *     attribute: string,
      *     path: string,
      *     ineffectiveReason: ?string,
@@ -2676,84 +2627,31 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
      *     hasIgnoredPairs: bool
      * }>
      */
-    protected function buildAttributeMappings(
-        array $configuredMappings,
-        array $validClaimPaths,
-        ?string $format,
-    ): array {
-        $mappings = [];
-
-        /** @var mixed $mapping */
-        foreach ($configuredMappings as $mapping) {
-            if (!is_array($mapping)) {
-                continue;
-            }
-
-            // Mirrors JwtCredentialFormatIssuer, which reads only key()/current() of a
-            // map entry, so any further pair in the same entry is ignored during issuance. It also
-            // requires the attribute name to be a string.
-            $attribute = key($mapping);
-            /** @var mixed $path */
-            $path = current($mapping);
-
-            if (!is_string($attribute)) {
-                continue;
-            }
-
-            $mappings[] = [
-                'attribute' => $attribute,
-                'path' => match (true) {
-                    is_array($path) => $this->renderEffectiveClaimPath($path, $format),
-                    is_scalar($path) => (string)$path,
-                    default => '',
-                },
-                'ineffectiveReason' => $ineffectiveReason =
-                    $this->findIneffectiveMappingReason($path, $validClaimPaths, $format),
-                'isEffective' => is_null($ineffectiveReason),
-                'hasIgnoredPairs' => count($mapping) > 1,
-            ];
-        }
-
-        return $mappings;
-    }
-
-
-    /**
-     * Whether a mapping will actually be applied during issuance.
-     *
-     * Mirrors JwtCredentialFormatIssuer: the configured path must be an array, it is
-     * filtered down to its string segments, and it must appear among the claim paths the credential
-     * configuration declares. A mapping which fails this is skipped, so listing it as effective
-     * would promise an attribute that never reaches the credential.
-     *
-     * There is a second, format specific rule. For 'jwt_vc_json' the controller writes the value at
-     * the configured path but then serializes only the 'credentialSubject' branch, so a path which
-     * is not rooted there is written and immediately dropped. The SD-JWT formats do not have this
-     * problem: 'dc+sd-jwt' uses the path as-is, and 'vc+sd-jwt' prepends 'credentialSubject' itself.
-     *
-     * @param mixed $path
-     * @return ?string One of the REASON_* constants, or null when the mapping does take effect.
-     */
-    protected function findIneffectiveMappingReason(mixed $path, array $validClaimPaths, ?string $format): ?string
+    protected function buildAttributeMappings(array $attributeClaimMappings): array
     {
-        if (!is_array($path)) {
-            return self::REASON_NOT_DECLARED;
-        }
+        return array_map(
+            function (AttributeClaimMapping $mapping): array {
+                /** @psalm-suppress MixedAssignment */
+                $path = $mapping->getLocation() ?? $mapping->getTarget();
 
-        $stringSegments = array_filter($path, 'is_string');
-
-        if (!in_array($stringSegments, $validClaimPaths)) {
-            return self::REASON_NOT_DECLARED;
-        }
-
-        if (
-            $format === CredentialFormatIdentifiersEnum::JwtVcJson->value &&
-            reset($stringSegments) !== ClaimsEnum::Credential_Subject->value
-        ) {
-            return self::REASON_DROPPED_FOR_FORMAT;
-        }
-
-        return null;
+                return [
+                    'attribute' => $mapping->getAttributeName(),
+                    'path' => match (true) {
+                        is_array($path) => $this->renderClaimPath($path),
+                        is_scalar($path) => (string)$path,
+                        default => '',
+                    },
+                    'ineffectiveReason' => match (true) {
+                        $mapping->isEffective() => null,
+                        $mapping->isDeclared() => self::REASON_DROPPED_FOR_FORMAT,
+                        default => self::REASON_NOT_DECLARED,
+                    },
+                    'isEffective' => $mapping->isEffective(),
+                    'hasIgnoredPairs' => $mapping->hasOtherPairs(),
+                ];
+            },
+            $attributeClaimMappings,
+        );
     }
 
 

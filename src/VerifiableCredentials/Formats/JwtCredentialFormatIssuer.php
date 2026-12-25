@@ -4,22 +4,29 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\VerifiableCredentials\Formats;
 
-use ArrayObject;
 use DateInterval;
 use DateTimeImmutable;
 use DateTimeInterface;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Exceptions\CredentialIssuanceException;
+use SimpleSAML\Module\oidc\Exceptions\OidcException;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\VciIssuerIdentityRepository;
 use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\StatusList\CredentialStatusIssuer;
+use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
-use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimLocator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
+use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
+use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaim;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialIssuance;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuedCredentials;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciIssuerIdentity;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciIssuerIdentityResolver;
@@ -29,6 +36,7 @@ use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
 use SimpleSAML\OpenID\Codebooks\CredentialTypesEnum;
 use SimpleSAML\OpenID\Codebooks\TermsOfUseTypesEnum;
 use SimpleSAML\OpenID\Exceptions\OpenIdException;
+use SimpleSAML\OpenID\SdJwt\DisclosureBag;
 use SimpleSAML\OpenID\TokenStatusList\StatusClaim;
 use SimpleSAML\OpenID\VerifiableCredentials;
 use Throwable;
@@ -71,7 +79,9 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
         protected readonly VciContextResolver $vciContextResolver,
         protected readonly CredentialStatusIssuer $credentialStatusIssuer,
         protected readonly Helpers $helpers,
-        protected readonly CredentialClaimLocator $credentialClaimLocator,
+        protected readonly AttributeClaimMapper $attributeClaimMapper,
+        protected readonly IssuerWrittenClaims $issuerWrittenClaims,
+        protected readonly CredentialClaimFinder $credentialClaimFinder,
         protected readonly VciCertificateChainResolver $vciCertificateChainResolver,
     ) {
     }
@@ -132,7 +142,6 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
         $resolvedCredentialConfiguration = $issuance->getCredentialConfiguration();
         $credentialFormatId = $issuance->getFormat();
         $userId = $issuance->getUserId();
-        $userAttributes = $issuance->getUserAttributes();
         // A non-empty string in a dc+sd-jwt configuration, the one format which states it (assertUsable()).
         /** @psalm-suppress MixedAssignment */
         $vct = $resolvedCredentialConfiguration[ClaimsEnum::Vct->value] ?? null;
@@ -168,231 +177,16 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
         $this->helpers->dateTime()->ceilTo($now->add($credentialTtl), $timeClaimGranularity) :
         null;
 
-        // Where each mandatory claim sits in a credential of this format, to be compared with where the mapped
-        // attributes land; one the issuer writes itself is its own to include, not the user's to lack.
-        $mandatoryClaimPaths = array_values(array_filter(
-            array_map(
-                fn(array $claimPath): array => $this->credentialClaimLocator->locate($credentialFormatId, $claimPath),
-                $this->moduleConfig->getVciMandatoryCredentialClaimPathsFor($resolvedCredentialIdentifier),
-            ),
-            fn(array $location): bool => !$this->credentialClaimLocator->isWrittenByIssuer(
-                $credentialFormatId,
-                $location,
-            ),
-        ));
+        // The attributes are the same for every credential of the request. Judged for all of them before any is issued,
+        // so that a request refused here leaves no Status List entry behind.
+        $mappedClaims = $this->mapAttributes($issuance);
+        $this->ensureMandatoryClaims($issuance, $mappedClaims, $expiresAt instanceof DateTimeImmutable);
 
         foreach ($issuance->getValidatedProofs() as $validatedProof) {
             // A configuration which issues credentials that are not bound to a holder key has no wallet
             // key to name here, so the subject is one this issuer derives from the authenticated user.
             $sub = $validatedProof?->getSubject() ??
             ($this->moduleConfig->getIssuer() . '/sub/' . $userId);
-
-        // Get valid claim paths so we can check if the user attribute is allowed to be included in the credential,
-        // as per the credential configuration supported configuration.
-            $validClaimPaths = $this->moduleConfig->getVciValidCredentialClaimPathsFor($resolvedCredentialIdentifier);
-            $this->loggerService->debug('Mapping user attributes to credential claims.', [
-                'resolvedCredentialIdentifier' => $resolvedCredentialIdentifier,
-                'validClaimPaths' => $validClaimPaths,
-            ]);
-        // Map user attributes to credential claims
-            $credentialSubject = []; // For JwtVcJson
-            $disclosureBag = $this->verifiableCredentials->disclosureBagFactory()->build(); // For DcSdJwt
-            $attributeToCredentialClaimPathMap = $this->moduleConfig->getVciUserAttributeToCredentialClaimPathMapFor(
-                $resolvedCredentialIdentifier,
-            );
-            $this->loggerService->debug('Using attribute to claim path map.', [
-                'map' => $attributeToCredentialClaimPathMap,
-            ]);
-            // What the map gives the credential, each value where it is in a credential of this format
-            // (CredentialClaimLocator::claimPathInCredential()), in a credential which is an object.
-            $isDisclosed = in_array($credentialFormatId, self::SD_JWT_FORMAT_IDS, true);
-            $writtenClaims = new ArrayObject();
-            /** @psalm-suppress MixedAssignment */
-            foreach ($attributeToCredentialClaimPathMap as $mapEntry) {
-                if (!is_array($mapEntry)) {
-                    $this->loggerService->warning(
-                        sprintf(
-                            'Attribute to credential claim path map entry is not an array. Value was: %s',
-                            var_export($mapEntry, true),
-                        ),
-                    );
-                    continue;
-                }
-
-                $this->loggerService->debug('Processing attribute mapping entry.', ['entry' => $mapEntry]);
-
-                $userAttributeName = key($mapEntry);
-                if (!is_string($userAttributeName)) {
-                    $this->loggerService->warning(
-                        sprintf(
-                            'User attribute name from map entry is not a string. Map entry was: %s',
-                            var_export($mapEntry, true),
-                        ),
-                    );
-                    continue;
-                }
-
-                $this->loggerService->debug(
-                    'User attribute name: ' . $userAttributeName,
-                );
-
-            /** @psalm-suppress MixedAssignment */
-                $credentialClaimPath = current($mapEntry);
-                if (!is_array($credentialClaimPath)) {
-                    $this->loggerService->warning(
-                        sprintf(
-                            'Credential claim path for user attribute name %s is not an array. Value was: %s',
-                            $userAttributeName,
-                            var_export($credentialClaimPath, true),
-                        ),
-                    );
-                    continue;
-                }
-                $credentialClaimPath = array_filter($credentialClaimPath, 'is_string');
-                if (!in_array($credentialClaimPath, $validClaimPaths)) {
-                    $this->loggerService->warning(
-                        'Attribute "%s" does not use one of valid credential claim paths.',
-                        $mapEntry,
-                    );
-                    continue;
-                }
-
-                $this->loggerService->debug('Mapping attribute to claim path.', [
-                    'attribute' => $userAttributeName,
-                    'path' => $credentialClaimPath,
-                ]);
-
-                if (!isset($userAttributes[$userAttributeName])) {
-                    $this->loggerService->warning(
-                        'Attribute "%s" does not exist in user attributes.',
-                        $mapEntry,
-                    );
-                    continue;
-                }
-
-            // Normalize to string for single array values.
-            /** @psalm-suppress MixedAssignment */
-                $attributeValue = is_array($userAttributes[$userAttributeName]) &&
-                count($userAttributes[$userAttributeName]) === 1 ?
-                reset($userAttributes[$userAttributeName]) :
-                $userAttributes[$userAttributeName];
-
-                $claimPathInCredential = $this->credentialClaimLocator->claimPathInCredential(
-                    $credentialFormatId,
-                    $credentialClaimPath,
-                );
-                if ($claimPathInCredential !== null) {
-                    $writtenClaims = $this->withClaimAt(
-                        $writtenClaims,
-                        $claimPathInCredential,
-                        $attributeValue,
-                        $isDisclosed,
-                    );
-                }
-
-                if ($credentialFormatId === CredentialFormatIdentifiersEnum::JwtVcJson->value) {
-                    $this->loggerService->debug(
-                        'JwtVcJson format detected, adding user attribute to credential subject.',
-                    );
-                    $this->verifiableCredentials->helpers()->arr()->setNestedValue(
-                        $credentialSubject,
-                        $attributeValue,
-                        ...$credentialClaimPath,
-                    );
-                }
-
-                if (in_array($credentialFormatId, self::SD_JWT_FORMAT_IDS, true)) {
-                    $this->loggerService->debug('Adding attribute to SD-JWT disclosure bag.', [
-                        'attribute' => $userAttributeName,
-                        'format' => $credentialFormatId,
-                    ]);
-
-                // For now, we will only support disclosures for object properties.
-                    $claimName = array_pop($credentialClaimPath);
-                    if (!is_string($claimName)) {
-                        $message = sprintf(
-                            'Invalid credential claim path for user attribute name %s. Can not extract claim name.' .
-                            ' Path was: %s',
-                            $userAttributeName,
-                            print_r($credentialClaimPath, true),
-                        );
-                        $this->loggerService->error($message);
-                        continue;
-                    }
-
-                    $this->loggerService->debug('Claim name: ' . $claimName);
-
-                    if (
-                        $credentialFormatId === CredentialFormatIdentifiersEnum::VcSdJwt->value &&
-                        !in_array(ClaimsEnum::Credential_Subject->value, $credentialClaimPath, true)
-                    ) {
-                        $this->loggerService->debug(
-                            'VC SD JWT - adding credential subject to claim path for claim "%s".',
-                        );
-                        array_unshift($credentialClaimPath, ClaimsEnum::Credential_Subject->value);
-                        $this->loggerService->debug(
-                            'Credential claim path for credential subject: ' . print_r($credentialClaimPath, true),
-                        );
-                    }
-
-                /** @psalm-suppress ArgumentTypeCoercion */
-                    $disclosure = $this->verifiableCredentials->disclosureFactory()->build(
-                        value: $attributeValue,
-                        name: $claimName,
-                        path: $credentialClaimPath,
-                        saltBlacklist: $disclosureBag->salts(),
-                    );
-
-                    $disclosureBag->add($disclosure);
-                }
-            }
-
-            // The subject identifier the data model formats state in credentialSubject, which the issuer writes
-            // below, after every mapping (setCredentialClaimValue()), and which makes that member an object
-            // whatever a mapping left there. (Found by review.)
-            if ($credentialFormatId !== CredentialFormatIdentifiersEnum::DcSdJwt->value) {
-                $writtenClaims = $this->withClaimAt(
-                    $writtenClaims,
-                    [ClaimsEnum::Credential_Subject->value, ClaimsEnum::Id->value],
-                    $sub,
-                    false,
-                );
-            }
-
-            // A claim the configuration advertises as mandatory is always in the credential (OpenID4VCI 1.0
-            // Appendix B.2), so a user whose attributes leave one out is refused rather than issued a credential a
-            // wallet would reject. The attributes are the same for every credential of the request, so this refuses
-            // at the first, before anything is allocated for it. Every mandatory claim the issuer does not write
-            // itself is judged by what the mapping wrote, at it, inside it or around it (isInCredential()), whichever
-            // mappings could give it; a configuration with one no mapping could give was refused above
-            // (ModuleConfig::findFaultInVciCredentialConfiguration()).
-            $missingClaimPaths = array_values(array_filter(
-                $mandatoryClaimPaths,
-                fn(array $claimPath): bool => !$this->isInCredential($claimPath, $writtenClaims),
-            ));
-            if ($missingClaimPaths !== []) {
-                $this->loggerService->warning(
-                    'Credential request denied: the user lacks the attribute of a claim the credential ' .
-                    'configuration marks as mandatory.',
-                    [
-                        'credentialConfigurationId' => $resolvedCredentialIdentifier,
-                        'claimPaths' => $missingClaimPaths,
-                    ],
-                );
-
-                throw new CredentialIssuanceException(
-                    'credential_request_denied',
-                    'The credential can not be issued: a claim it always includes has no value for this user.',
-                    400,
-                );
-            }
-
-            // Make sure that the subject identifier is in credentialSubject claim.
-            $this->setCredentialClaimValue(
-                $credentialSubject,
-                [ClaimsEnum::Credential_Subject->value, ClaimsEnum::Id->value],
-                $sub,
-            );
 
             // The same key issuer metadata advertised, and the same one the credential's Status List Token
             // is signed with. Asked for by name so those three can not drift apart.
@@ -519,8 +313,11 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
                         ClaimsEnum::Issuer->value => $issuerIdentity->getIssuer(),
                         ClaimsEnum::Issuance_Date->value => $issuedAt->format(DateTimeInterface::RFC3339),
                         ClaimsEnum::Id->value => $vcId,
-                        ClaimsEnum::Credential_Subject->value =>
-                        $credentialSubject[ClaimsEnum::Credential_Subject->value] ?? [],
+                        // The attributes and the identifier of the subject, all of them in this member.
+                        ...$mappedClaims->with(new CredentialClaims([new CredentialClaim(
+                            [ClaimsEnum::Credential_Subject->value, ClaimsEnum::Id->value],
+                            $sub,
+                        )]))->toArray(),
                 ];
 
                 // Stated in the credential body as well as in the JWT `exp` claim above, mirroring the
@@ -587,7 +384,7 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
                     $signatureAlgorithm,
                     $sdJwtPayload,
                     $header,
-                    disclosureBag: $disclosureBag,
+                    disclosureBag: $this->discloseClaims($mappedClaims),
                 );
             }
 
@@ -610,8 +407,8 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
                         ],
                         ClaimsEnum::Issuer->value => $issuerIdentity->getIssuer(),
                         ClaimsEnum::ValidFrom->value => $issuedAt->format(DateTimeInterface::RFC3339),
-                        ClaimsEnum::Credential_Subject->value =>
-                        $credentialSubject[ClaimsEnum::Credential_Subject->value] ?? [],
+                        // The attributes are disclosures in it.
+                        ClaimsEnum::Credential_Subject->value => [ClaimsEnum::Id->value => $sub],
                         ClaimsEnum::Iss->value => $issuerIdentity->getIssuer(),
                         ClaimsEnum::Iat->value => $issuedAt->getTimestamp(),
                         ClaimsEnum::Nbf->value => $issuedAt->getTimestamp(),
@@ -639,7 +436,7 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
                     $signatureAlgorithm,
                     $sdJwtPayload,
                     $header,
-                    disclosureBag: $disclosureBag,
+                    disclosureBag: $this->discloseClaims($mappedClaims),
                 );
             }
             if ($verifiableCredential === null) {
@@ -689,131 +486,136 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
 
 
     /**
-     * The claims written so far with a value the mapping gives the credential put at its claim path: the record
-     * isInCredential() resolves claim paths against, shaped as the credential's JSON is, since that is what a claims
-     * path pointer is applied to. An ArrayObject stands for a JSON object the credential is sure to have there: the
-     * credential itself, and in the SD-JWT formats the object a value is disclosed in, which holds its `_sd` digests.
-     * Any other container the mapping brings into being is a PHP array, as the credential builds it, and so a JSON
-     * array when its keys run 0, 1, ...: a member named '0' alone makes one. A member which is neither is replaced,
-     * since a later value under it takes its place. The paths are those a mapping writes at, which name members
-     * alone. (Found by review: an object here must be one in the credential, and a member name is any string.)
+     * What the attribute mapping of the credential configuration writes for the user.
      *
-     * @param \ArrayObject<array-key,mixed>|array $claims
-     * @param list<mixed> $claimPath
-     * @return \ArrayObject<array-key,mixed>|array
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialIssuanceException
      */
-    protected function withClaimAt(
-        ArrayObject|array $claims,
-        array $claimPath,
-        mixed $value,
-        bool $isDisclosed,
-    ): ArrayObject|array {
-        /** @psalm-suppress MixedAssignment */
-        $member = array_shift($claimPath);
-
-        if (!is_string($member)) {
-            return $claims;
-        }
-
-        if ($claimPath === []) {
-            if ($isDisclosed && is_array($claims)) {
-                $claims = new ArrayObject($claims);
-            }
-
-            /** @psalm-suppress MixedAssignment, MixedArgument */
-            $claims[$member] = $value;
-
-            return $claims;
-        }
-
-        /** @psalm-suppress MixedAssignment */
-        $inner = $claims[$member] ?? null;
-        $claims[$member] = $this->withClaimAt(
-            $inner instanceof ArrayObject || is_array($inner) ? $inner : [],
-            $claimPath,
-            $value,
-            $isDisclosed,
+    protected function mapAttributes(CredentialIssuance $issuance): CredentialClaims
+    {
+        $credentialConfigurationId = $issuance->getCredentialConfigurationId();
+        $mappings = $this->moduleConfig->getVciAttributeClaimMappingsFor($credentialConfigurationId);
+        $ineffectiveMappings = array_filter(
+            $mappings,
+            static fn(AttributeClaimMapping $mapping): bool => !$mapping->isEffective(),
         );
 
-        return $claims;
+        if ($ineffectiveMappings !== []) {
+            $this->loggerService->warning(
+                'Attributes are mapped to claims the credential configuration does not describe, or which its ' .
+                'credential format has no place for, so they are left out.',
+                [
+                    'credentialConfigurationId' => $credentialConfigurationId,
+                    'attributes' => array_values(array_map(
+                        static fn(AttributeClaimMapping $mapping): string => $mapping->getAttributeName(),
+                        $ineffectiveMappings,
+                    )),
+                ],
+            );
+        }
+
+        try {
+            return $this->attributeClaimMapper->map($mappings, $issuance->getUserAttributes());
+        } catch (OidcException $exception) {
+            $this->loggerService->error(
+                'Credential request denied: a user attribute can not be made a claim.',
+                ['credentialConfigurationId' => $credentialConfigurationId, 'error' => $exception->getMessage()],
+            );
+
+            throw new CredentialIssuanceException(
+                'credential_request_denied',
+                'The credential can not be issued: an attribute of this user has no usable value.',
+                400,
+            );
+        }
     }
 
 
     /**
-     * Whether the claim at a path is in what the mapping wrote: every member it names along the way is there, in
-     * an object (a string component selects an object member, never an array element: OpenID4VCI 1.0 Appendix
-     * C.1.1, so a '0' does not find the first element of a list). So a claim is in it whether a value was written
-     * at it, inside it (a value at ['address', 'locality'] brings the 'address' object into being) or around it (an
-     * 'address' object holding a locality). A mapping writes at member names alone (it keeps the string components
-     * of a path), so a path is followed up to its first index or null: the value there is an attribute's, and which
-     * of its elements the pointer selects is not judged. A path which starts with an index or a null names no
-     * member of the credential, which is an object, so its claim is in none, as the configuration check has it
-     * (CredentialClaimLocator::isWrittenBy()).
+     * A claim the configuration advertises as mandatory is always in the credential (OpenID4VCI 1.0 Appendix B.2), so a
+     * user whose attributes leave one out is refused rather than issued a credential a wallet would reject. Each
+     * credential of the request is judged, with the claims the issuer is about to write into it, which may differ
+     * with the key it is bound to.
      *
-     * @param list<mixed> $claimPath
-     * @param \ArrayObject<array-key,mixed>|array $claims
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialIssuanceException
+     * @throws \SimpleSAML\Error\ConfigurationError
      */
-    protected function isInCredential(array $claimPath, ArrayObject|array $claims): bool
-    {
-        if (!is_string($claimPath[0] ?? null)) {
-            return false;
+    protected function ensureMandatoryClaims(
+        CredentialIssuance $issuance,
+        CredentialClaims $mappedClaims,
+        bool $expires,
+    ): void {
+        $credentialConfigurationId = $issuance->getCredentialConfigurationId();
+        $mandatoryClaimPaths = $this->moduleConfig->getVciMandatoryCredentialClaimPathsFor($credentialConfigurationId);
+
+        if ($mandatoryClaimPaths === []) {
+            return;
         }
 
-        $node = $claims;
+        $hasStatus = $this->moduleConfig->getVciStatusListPoolFor($credentialConfigurationId) instanceof
+        StatusListPool;
+        // Nothing of a configuration in another format is read as JSON-LD.
+        $contextCount = $issuance->getFormat() === CredentialFormatIdentifiersEnum::VcSdJwt->value ?
+        max(1, count($this->vciContextResolver->resolve(
+            $credentialConfigurationId,
+            $issuance->getCredentialConfiguration(),
+        ))) :
+        1;
 
-        /** @psalm-suppress MixedAssignment */
-        foreach ($claimPath as $component) {
-            if (!is_string($component)) {
-                return true;
-            }
+        foreach ($issuance->getValidatedProofs() as $validatedProof) {
+            $claims = $this->issuerWrittenClaims->in($issuance->getFormat(), new IssuerClaimConditions(
+                $this->moduleConfig->getVciCredentialTypesFor($credentialConfigurationId),
+                $contextCount,
+                $expires,
+                $hasStatus,
+                $this->moduleConfig->getFederationEnabled(),
+                $validatedProof?->getConfirmation(),
+            ))->with($mappedClaims);
+            $missingClaimPaths = array_values(array_filter(
+                $mandatoryClaimPaths,
+                fn(array $claimPath): bool => !$this->credentialClaimFinder->has($claims, $claimPath),
+            ));
 
-            if ($node instanceof ArrayObject) {
-                if (!$node->offsetExists($component)) {
-                    return false;
-                }
-
-                /** @psalm-suppress MixedAssignment */
-                $node = $node->offsetGet($component);
+            if ($missingClaimPaths === []) {
                 continue;
             }
 
-            if (!is_array($node) || array_is_list($node) || !array_key_exists($component, $node)) {
-                return false;
-            }
+            $this->loggerService->warning(
+                'Credential request denied: a claim the credential configuration marks as mandatory would be ' .
+                'missing, since the user lacks its attribute.',
+                ['credentialConfigurationId' => $credentialConfigurationId, 'claimPaths' => $missingClaimPaths],
+            );
 
-            /** @psalm-suppress MixedAssignment */
-            $node = $node[$component];
+            throw new CredentialIssuanceException(
+                'credential_request_denied',
+                'The credential can not be issued: a claim it always includes has no value for this user.',
+                400,
+            );
         }
-
-        return true;
     }
 
 
     /**
-     * Helper method to set a claim value at a path. Supports creating nested arrays dynamically.
-     * @psalm-suppress UnusedVariable, MixedAssignment
-     * @param array-key[] $path
+     * Each claim as a disclosure of its own. Made anew for every credential, since the salts of two must not be the
+     * same.
      */
-    protected function setCredentialClaimValue(array &$claims, array $path, mixed $value): void
+    protected function discloseClaims(CredentialClaims $claims): DisclosureBag
     {
-        $temp = &$claims;
+        $disclosureBag = $this->verifiableCredentials->disclosureBagFactory()->build();
 
-        foreach ($path as $key) {
-            if (!is_array($temp)) {
-                $temp = [];
-            }
+        foreach ($claims->all() as $claim) {
+            $path = $claim->getLocation();
+            $name = array_pop($path);
 
-            $temp[$key] ??= [];
-
-            $temp = &$temp[$key];
+            /** @psalm-suppress ArgumentTypeCoercion */
+            $disclosureBag->add($this->verifiableCredentials->disclosureFactory()->build(
+                value: $claim->getValue(),
+                name: $name,
+                path: $path,
+                saltBlacklist: $disclosureBag->salts(),
+            ));
         }
 
-        // If the value is an array and holds only one element, we will set the value directly.
-        if (is_array($value) && count($value) === 1) {
-            $temp = $value[0];
-        } else {
-            $temp = $value;
-        }
+        return $disclosureBag;
     }
 
 

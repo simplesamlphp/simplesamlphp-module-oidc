@@ -315,11 +315,14 @@ Currently implemented OpenID4VCI features:
   not is refused, and with it discovery, registration, authorization, the
   Credential Issuer metadata, credential offers and issuance, until it is
   corrected. A claim marked `mandatory` has to be in every credential. So a
-  configuration with one that nothing writes, neither the issuer itself (as
-  it does `credentialSubject.id`) nor an attribute mapped to it or to a claim
-  around or inside it (`vci_user_attribute_to_credential_claim_path_map`), is
-  refused the same way, and a user whose attributes leave one out is refused
-  the credential with `credential_request_denied`.
+  configuration with one that neither the issuer always writes itself (as it
+  does `credentialSubject.id`) nor an attribute is mapped to, to a claim
+  inside it or to the array it is an element of
+  (`vci_user_attribute_to_credential_claim_path_map`), is refused
+  the same way, and a user whose attributes leave one out is refused the
+  credential with `credential_request_denied`. A mapping which can't be used,
+  such as one to a claim the issuer writes itself, two to the same claim or
+  one without an attribute's name, is a fault of its configuration too.
 - Proof of Possession & Binding
   - Proof Types: `jwt` (JSON Web Token proofs), and `attestation` (a key
   attestation without a proof of possession, one credential per attested key)

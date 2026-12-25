@@ -28,8 +28,11 @@ use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\LockStoreResolver;
 use SimpleSAML\Module\oidc\Utils\ResponseTypeGrantTypeCorrespondence;
 use SimpleSAML\Module\oidc\ValueAbstracts\IntrospectionUpstream;
+use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
-use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimLocator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
+use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciIssuerIdentifier;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements;
@@ -627,7 +630,9 @@ class ModuleConfig
         protected readonly ValueAbstracts $valueAbstracts = new ValueAbstracts(),
         protected readonly OpenIdHelpers $openIdHelpers = new OpenIdHelpers(),
         protected readonly ClaimsDescriptionValidator $claimsDescriptionValidator = new ClaimsDescriptionValidator(),
-        protected readonly CredentialClaimLocator $credentialClaimLocator = new CredentialClaimLocator(),
+        protected readonly AttributeClaimMapper $attributeClaimMapper = new AttributeClaimMapper(),
+        protected readonly IssuerWrittenClaims $issuerWrittenClaims = new IssuerWrittenClaims(),
+        protected readonly CredentialClaimFinder $credentialClaimFinder = new CredentialClaimFinder(),
         protected readonly LockStoreResolver $lockStoreResolver = new LockStoreResolver(),
     ) {
         $this->moduleConfig = Configuration::loadFromArray(
@@ -4481,8 +4486,9 @@ class ModuleConfig
      * descriptions with display objects of their own one for each language (Appendix B.2, B.3). An empty object
      * is refused where one is required, since it would be published as an empty JSON array. `claims` and `display`
      * at the top level, where the pre-final drafts had them, are refused: OpenID4VCI 1.0 has them in
-     * `credential_metadata`, and a wallet ignores them anywhere else. A claim marked `mandatory` has to be one the
-     * issuer or an attribute mapping writes (findUnwrittenVciMandatoryClaim()).
+     * `credential_metadata`, and a wallet ignores them anywhere else. Its attribute mapping has to be one which can
+     * be used (AttributeClaimMapper::findFault()), and a claim marked `mandatory` one which is in every credential
+     * (findFaultInVciCredentialClaims()).
      *
      * Whether a `vct` is a collision-resistant name is not judged here: a URI (URI_PATTERN) is the usual form of
      * one, not the only one, so the configuration overview and the Credential Endpoint's log only warn about a
@@ -4573,6 +4579,17 @@ class ModuleConfig
             }
         }
 
+        return $this->findFaultInVciCredentialMetadata($configuration, $of) ??
+        $this->findFaultInVciCredentialClaims($credentialConfigurationId, $configuration, $format, $of);
+    }
+
+
+    /**
+     * Why the `credential_metadata` of a credential configuration can not be published, or null when it can or there
+     * is none.
+     */
+    protected function findFaultInVciCredentialMetadata(array $configuration, string $of): ?string
+    {
         if (! array_key_exists(ClaimsEnum::CredentialMetadata->value, $configuration)) {
             return null;
         }
@@ -4619,102 +4636,68 @@ class ModuleConfig
             }
         }
 
-        return $this->findUnwrittenVciMandatoryClaim($credentialConfigurationId, $format, $claimsDescriptions, $of);
+        return null;
     }
 
 
     /**
-     * Why a claim a credential configuration marks as mandatory would be in none of its credentials, or null when
-     * every such claim is written: by the issuer itself (CredentialClaimLocator::ISSUER_WRITTEN_CLAIM_PATHS), or by
-     * an attribute mapping of the configuration (OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP) at it,
-     * around it or inside it, as the Credential Endpoint applies the mapping. OpenID4VCI 1.0 Appendix B.2 has the
-     * issuer always include a mandatory claim, so one nothing writes would be advertised and never issued. Whether
-     * the attributes of a user give a mandatory claim is the Credential Endpoint's to judge, at issuance.
+     * Why the claims of a credential configuration can not be issued as it has them, or null when they can: its
+     * attribute mapping can not be used (AttributeClaimMapper::findFault()), or a claim it marks as mandatory, which
+     * the issuer always includes (OpenID4VCI 1.0 Appendix B.2), is not in every credential: neither can the mapping
+     * give it nor does the issuer always write it. Whether the attributes of a user give it is the Credential
+     * Endpoint's to judge.
      *
-     * The mapping is read only when a mandatory claim is not the issuer's own. One which can not be read is this
-     * configuration's fault too, rather than an error escaping the check: whether the claim is written can not be
-     * told, and the callers which show a fault (the configuration overview, the issuance test page) keep showing it.
-     *
-     * @param array $claimsDescriptions Claims descriptions findFaultInClaimsDescriptions() found no fault in.
+     * An option which can not be read is this configuration's fault too, rather than an error escaping the check, so
+     * that the callers which show a fault (the configuration overview, the issuance test page) keep showing it.
      */
-    protected function findUnwrittenVciMandatoryClaim(
+    protected function findFaultInVciCredentialClaims(
         string $credentialConfigurationId,
+        array $configuration,
         string $format,
-        array $claimsDescriptions,
         string $of,
     ): ?string {
-        $claimPaths = [];
-        $mandatoryClaimPaths = [];
-
-        /** @psalm-suppress MixedAssignment */
-        foreach ($claimsDescriptions as $claimsDescription) {
-            if (! is_array($claimsDescription)) {
-                continue;
-            }
-
-            /** @psalm-suppress MixedAssignment */
-            $claimPath = $claimsDescription[ClaimsEnum::Path->value] ?? null;
-            if (! is_array($claimPath)) {
-                continue;
-            }
-            $claimPaths[] = $claimPath;
-
-            if (
-                ($claimsDescription[ClaimsEnum::Mandatory->value] ?? false) === true &&
-                ! $this->credentialClaimLocator->isWrittenByIssuer(
-                    $format,
-                    $this->credentialClaimLocator->locate($format, $claimPath),
-                )
-            ) {
-                $mandatoryClaimPaths[] = $claimPath;
-            }
-        }
-
-        if ($mandatoryClaimPaths === []) {
-            return null;
-        }
-
         try {
-            $attributeMap = $this->getVciUserAttributeToCredentialClaimPathMapFor($credentialConfigurationId);
+            $faultInEntries = $this->attributeClaimMapper->findFaultInEntries(
+                $this->getVciUserAttributeToCredentialClaimPathMap()[$credentialConfigurationId] ?? [],
+            );
+            $mappings = $this->readVciAttributeClaimMappings($credentialConfigurationId, $configuration);
         } catch (Throwable $throwable) {
-            return 'The claim ' . $this->describeClaimPath($mandatoryClaimPaths[0]) . ' of ' . $of . ' is marked ' .
-            'mandatory, but whether an attribute mapping writes it can not be told: ' .
-            self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . ' can not be read (' .
-            $throwable->getMessage() . ').';
+            return 'The attribute mapping of ' . $of . ' (' .
+            self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . ') can not be read: ' .
+            $throwable->getMessage();
         }
 
-        // Where the mapping writes, read as the Credential Endpoint reads an entry: its first pair, an attribute name
-        // and a path whose string members name a claim the configuration describes (compared loosely, as there).
-        $mappedLocations = [];
-        /** @psalm-suppress MixedAssignment */
-        foreach ($attributeMap as $mapEntry) {
-            /** @psalm-suppress MixedAssignment */
-            $mappedClaimPath = is_array($mapEntry) && is_string(key($mapEntry)) ? current($mapEntry) : null;
-            if (! is_array($mappedClaimPath)) {
-                continue;
-            }
+        $fault = $faultInEntries ?? $this->attributeClaimMapper->findFault($format, $mappings);
 
-            $mappedClaimPath = array_filter($mappedClaimPath, 'is_string');
-            if (! in_array($mappedClaimPath, $claimPaths)) {
-                continue;
-            }
-
-            $mappedLocation = $this->credentialClaimLocator->claimPathInCredential($format, $mappedClaimPath);
-            if ($mappedLocation !== null) {
-                $mappedLocations[] = $mappedLocation;
-            }
+        if ($fault !== null) {
+            return 'The attribute mapping of ' . $of . ' (' .
+            self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . ') can not be used. ' . $fault;
         }
 
-        foreach ($mandatoryClaimPaths as $claimPath) {
-            if (
-                ! $this->credentialClaimLocator->isWrittenBy(
-                    $this->credentialClaimLocator->locate($format, $claimPath),
-                    $mappedLocations,
-                )
-            ) {
-                return 'The claim ' . $this->describeClaimPath($claimPath) . ' of ' . $of . ' is marked mandatory, ' .
-                'but neither the issuer nor an attribute mapping writes it, so no credential would include it: map ' .
-                'an attribute to it or to a claim around or inside it (' .
+        foreach ($this->mandatoryVciClaimPathsOf($configuration) as $claimPath) {
+            foreach ($mappings as $mapping) {
+                if ($this->attributeClaimMapper->canGive($mapping, $claimPath)) {
+                    continue 2;
+                }
+            }
+
+            $theClaim = 'The claim ' . $this->attributeClaimMapper->describePath($claimPath) . ' of ' . $of .
+            ' is marked mandatory, but ';
+
+            try {
+                $isAlwaysWritten = $this->isVciClaimAlwaysWrittenByIssuer(
+                    $credentialConfigurationId,
+                    $configuration,
+                    $format,
+                    $claimPath,
+                );
+            } catch (Throwable $throwable) {
+                return $theClaim . 'whether the issuer always writes it can not be told: ' . $throwable->getMessage();
+            }
+
+            if (! $isAlwaysWritten) {
+                return $theClaim . 'nothing puts it into every credential: the issuer does not always write it, and ' .
+                'no attribute mapping can give it. Map an attribute to it or to a claim inside it (' .
                 self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP . '), or do not mark it mandatory.';
             }
         }
@@ -4724,14 +4707,64 @@ class ModuleConfig
 
 
     /**
-     * A claims path pointer as a fault names it: as JSON, the way it is published.
+     * Whether the issuer writes a claim itself into every credential of a configuration, whichever way a credential
+     * names the key it is bound to.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
      */
-    protected function describeClaimPath(array $claimPath): string
+    protected function isVciClaimAlwaysWrittenByIssuer(
+        string $credentialConfigurationId,
+        array $configuration,
+        string $format,
+        array $claimPath,
+    ): bool {
+        foreach ($this->findVciConfirmationShapesFor($credentialConfigurationId) as $confirmation) {
+            $claims = $this->issuerWrittenClaims->in($format, new IssuerClaimConditions(
+                $this->vciCredentialTypesOf($configuration),
+                // The one every credential of the data model has. Others are not counted here.
+                1,
+                $this->getVciCredentialTtlFor($credentialConfigurationId) !== null,
+                $this->getVciStatusListPoolFor($credentialConfigurationId) !== null,
+                $this->getFederationEnabled(),
+                $confirmation,
+            ));
+
+            if (! $this->credentialClaimFinder->has($claims, $claimPath)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+
+    /**
+     * The ways the credentials of a configuration may name the key they are bound to
+     * (ValidatedOpenId4VciProof::getConfirmation()), by the shape of the `cnf` claim: null for one which is bound to
+     * none. A key named by value may be of any type, so of its members only `kty` is sure to be there.
+     *
+     * @return non-empty-list<?array<string,mixed>>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function findVciConfirmationShapesFor(string $credentialConfigurationId): array
     {
-        return (string)json_encode(
-            array_values($claimPath),
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE,
-        );
+        $bindingPolicy = $this->getVciCredentialBindingPolicyFor($credentialConfigurationId);
+
+        if (! $bindingPolicy->requiresKeyProof()) {
+            return [null];
+        }
+
+        $byValue = [ClaimsEnum::Jwk->value => ['kty' => '']];
+        $byReference = [ClaimsEnum::Kid->value => ''];
+
+        return match (true) {
+            // HAIP 1.0 section 6.1, and an attestation proof carries the keys it attests.
+            $this->isVciHaipOptionOn(),
+            ! $this->getVciCredentialProofTypesFor($credentialConfigurationId)
+                ->offers(VciProofTypeEnum::Jwt) => [$byValue],
+            ! $bindingPolicy->acceptsInlineKey() => [$byReference],
+            default => [$byValue, $byReference],
+        };
     }
 
 
@@ -4837,67 +4870,90 @@ class ModuleConfig
 
 
     /**
-     * Extract and parse the claims path definition from the credential configuration supported.
-     * Returns the valid paths for the claims, as a list.
+     * The paths of the claims a credential configuration describes, as a list.
      */
     public function getVciValidCredentialClaimPathsFor(string $credentialConfigurationId): array
     {
-        /** @psalm-suppress MixedAssignment */
-        $credentialConfiguration = $this->getVciCredentialConfigurationsSupported()[$credentialConfigurationId] ?? [];
-
-        if (!is_array($credentialConfiguration)) {
-            return [];
-        }
-
-        /** @psalm-suppress MixedArrayAccess */
-        $claimsConfig = $credentialConfiguration[ClaimsEnum::CredentialMetadata->value][ClaimsEnum::Claims->value] ??
-        $credentialConfiguration[ClaimsEnum::Claims->value] ?? [];
-
-        $validPaths = [];
-
-        if (!is_array($claimsConfig)) {
-            return $validPaths;
-        }
+        $paths = [];
 
         /** @psalm-suppress MixedAssignment */
-        foreach ($claimsConfig as $claim) {
+        foreach ($this->vciClaimsDescriptionsOf($this->vciConfigurationOf($credentialConfigurationId)) as $claim) {
             if (is_array($claim)) {
                 /** @psalm-suppress MixedAssignment */
-                $validPaths[] = $claim[ClaimsEnum::Path->value] ?? null;
+                $paths[] = $claim[ClaimsEnum::Path->value] ?? null;
             }
         }
 
-        return array_values(array_filter($validPaths));
+        return array_values(array_filter($paths));
     }
 
 
     /**
      * The claim paths a credential configuration advertises as mandatory, ones the issuer always includes in its
-     * credentials (OpenID4VCI 1.0 Appendix B.2), read from where getVciValidCredentialClaimPathsFor() reads them.
+     * credentials (OpenID4VCI 1.0 Appendix B.2).
      *
      * @return list<list<mixed>>
      */
     public function getVciMandatoryCredentialClaimPathsFor(string $credentialConfigurationId): array
     {
+        return $this->mandatoryVciClaimPathsOf($this->vciConfigurationOf($credentialConfigurationId));
+    }
+
+
+    /**
+     * The attribute mapping of a credential configuration, read against the claims it describes.
+     *
+     * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping>
+     */
+    public function getVciAttributeClaimMappingsFor(string $credentialConfigurationId): array
+    {
+        return $this->readVciAttributeClaimMappings(
+            $credentialConfigurationId,
+            $this->vciConfigurationOf($credentialConfigurationId),
+        );
+    }
+
+
+    /**
+     * The types of the credentials of a configuration in a format of the W3C data model, which its
+     * `credential_definition` has to have.
+     *
+     * @return list<string>
+     */
+    public function getVciCredentialTypesFor(string $credentialConfigurationId): array
+    {
+        return $this->vciCredentialTypesOf($this->vciConfigurationOf($credentialConfigurationId));
+    }
+
+
+    protected function vciConfigurationOf(string $credentialConfigurationId): array
+    {
         /** @psalm-suppress MixedAssignment */
-        $credentialConfiguration = $this->getVciCredentialConfigurationsSupported()[$credentialConfigurationId] ?? [];
+        $configuration = $this->getVciCredentialConfigurationsSupported()[$credentialConfigurationId] ?? null;
 
-        if (!is_array($credentialConfiguration)) {
-            return [];
-        }
+        return is_array($configuration) ? $configuration : [];
+    }
 
+
+    protected function vciClaimsDescriptionsOf(array $configuration): array
+    {
         /** @psalm-suppress MixedArrayAccess, MixedAssignment */
-        $claimsConfig = $credentialConfiguration[ClaimsEnum::CredentialMetadata->value][ClaimsEnum::Claims->value] ??
-        $credentialConfiguration[ClaimsEnum::Claims->value] ?? [];
+        $claimsDescriptions = $configuration[ClaimsEnum::CredentialMetadata->value][ClaimsEnum::Claims->value] ??
+        $configuration[ClaimsEnum::Claims->value] ?? null;
 
-        if (!is_array($claimsConfig)) {
-            return [];
-        }
+        return is_array($claimsDescriptions) ? $claimsDescriptions : [];
+    }
 
+
+    /**
+     * @return list<list<mixed>>
+     */
+    protected function mandatoryVciClaimPathsOf(array $configuration): array
+    {
         $mandatoryPaths = [];
 
         /** @psalm-suppress MixedAssignment */
-        foreach ($claimsConfig as $claim) {
+        foreach ($this->vciClaimsDescriptionsOf($configuration) as $claim) {
             if (!is_array($claim) || ($claim[ClaimsEnum::Mandatory->value] ?? false) !== true) {
                 continue;
             }
@@ -4911,6 +4967,45 @@ class ModuleConfig
         }
 
         return $mandatoryPaths;
+    }
+
+
+    /**
+     * @return list<string>
+     */
+    protected function vciCredentialTypesOf(array $configuration): array
+    {
+        /** @psalm-suppress MixedArrayAccess, MixedAssignment */
+        $types = $configuration[ClaimsEnum::CredentialDefinition->value][ClaimsEnum::Type->value] ?? null;
+
+        return is_array($types) ? array_values(array_filter($types, 'is_string')) : [];
+    }
+
+
+    /**
+     * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping>
+     */
+    protected function readVciAttributeClaimMappings(string $credentialConfigurationId, array $configuration): array
+    {
+        /** @psalm-suppress MixedAssignment */
+        $format = $configuration[ClaimsEnum::Format->value] ?? null;
+        $claimPaths = [];
+
+        /** @psalm-suppress MixedAssignment */
+        foreach ($this->vciClaimsDescriptionsOf($configuration) as $claim) {
+            /** @psalm-suppress MixedAssignment */
+            $claimPath = is_array($claim) ? $claim[ClaimsEnum::Path->value] ?? null : null;
+
+            if (is_array($claimPath)) {
+                $claimPaths[] = array_values($claimPath);
+            }
+        }
+
+        return $this->attributeClaimMapper->read(
+            is_string($format) ? $format : '',
+            $claimPaths,
+            $this->getVciUserAttributeToCredentialClaimPathMapFor($credentialConfigurationId),
+        );
     }
 
 

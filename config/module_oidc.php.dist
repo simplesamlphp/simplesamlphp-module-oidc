@@ -1563,20 +1563,23 @@ $config = [
      * the other two), and its `credential_metadata`, if it has one, holds one
      * `display` object with a `name` for each language, and `claims`
      * descriptions as OpenID4VCI 1.0 Appendix B has them (each `path` a claims
-     * path pointer, no claim described twice). `claims` and `display` belong in
-     * `credential_metadata`, not at the top level of the configuration. A
-     * configuration which is not issuable, or breaks a rule of the paragraph
-     * above, is refused, and with it the whole scope list and the Credential
+     * path pointer, no claim described twice). A `path` is where the claim is
+     * in the credential, which for a claim about the user is inside
+     * `credentialSubject` in 'jwt_vc_json' and 'vc+sd-jwt'. `claims` and
+     * `display` belong in `credential_metadata`, not at the top level of the
+     * configuration. A configuration which is not issuable, or breaks a rule of
+     * the paragraph above, is refused, and with it the whole scope list and the Credential
      * Issuer metadata, so discovery, registration, authorization, credential
      * offers and issuance fail until it is corrected; the configuration
      * overview names the fault.
      *
-     * A claim marked `mandatory` is one the issuer always includes. So a
-     * configuration with one that nothing writes, neither the issuer itself
-     * (as it does `credentialSubject.id`) nor an attribute mapped to it or to
-     * a claim around or inside it (see
-     * OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP), is not issuable,
-     * and a user whose attributes leave one out is refused the credential
+     * A claim marked `mandatory` is one the issuer always includes. So it has
+     * to be one the issuer writes into every credential itself (as it does
+     * `credentialSubject.id`), or one an attribute is mapped to, or to a claim
+     * inside it, or to the array it is an element of
+     * (see OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP).
+     * A configuration with another one is not issuable, and a user whose
+     * attributes leave one out is refused the credential
      * (`credential_request_denied`).
      */
     ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
@@ -1939,9 +1942,35 @@ $config = [
 
     /**
      * Mapping of user attributes to a credential claim path, per credential
-     * configuration ID. Note that the path must be present in the credential
-     * configuration supported above. This is an array of arrays, with the
-     * following format:
+     * configuration ID. The path is where the value goes: the names of the
+     * members which lead to the claim. It has an effect only if the credential
+     * configuration above describes the claim there, one around it, or every
+     * element of it (the same path with a `null` at its end). The configuration
+     * overview lists the entries without an effect.
+     *
+     * Claims about the user are inside `credentialSubject` in 'jwt_vc_json' and
+     * 'vc+sd-jwt'. In 'vc+sd-jwt' a path here, though not one in `claims`, may
+     * leave that name out; in 'jwt_vc_json' such a path has no effect.
+     *
+     * An attribute with one value is written as a string, and one with more as
+     * an array of strings. If the configuration describes elements of the claim
+     * (a path with a `null` or an index at its end), it is always an array.
+     *
+     * A credential configuration is not issuable (see above) while an entry of
+     * its mapping:
+     * - has no attribute name, or something else than a non-empty list of names
+     *   as the path;
+     * - goes to a claim which the issuer writes itself in that format, such as
+     *   `iss` or `cnf` in 'dc+sd-jwt' and `credentialSubject.id` in the others,
+     *   or to one around or inside it;
+     * - goes to a claim, or uses a name, which the format reserves: `_sd`,
+     *   `_sd_alg` and `...` in the SD-JWT formats, and `vct#integrity` in
+     *   'dc+sd-jwt';
+     * - goes to the same claim as another entry, or inside it, if both have an
+     *   effect. To make one claim of two attributes, merge them with an
+     *   authentication processing filter.
+     *
+     * This is an array of arrays, with the following format:
      *  [
      *     'credential-configuration-id' => [
      *          ['user-attribute-name' => ['path-element', 'path-element', ...]],
