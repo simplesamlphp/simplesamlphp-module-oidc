@@ -54,6 +54,7 @@ use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
@@ -960,10 +961,12 @@ class CredentialIssuerCredentialControllerTest extends TestCase
                 new AttributeClaimMapper(),
                 new IssuerWrittenClaims(),
                 new CredentialClaimFinder(),
+                new ClaimsSelector(),
                 $this->vciCertificateChainResolverMock,
             )),
             $this->credentialOfferLinkerMock,
             $this->credentialOfferRepositoryMock,
+            new ClaimsSelector(),
         );
     }
 
@@ -4027,6 +4030,173 @@ class CredentialIssuerCredentialControllerTest extends TestCase
 
         $this->assertSame([], $this->errorResponses);
         $this->assertSame('John', $this->credentialSubjectOfFirstCredential()['given_name'] ?? null);
+    }
+
+
+    /**
+     * A wallet which selects claims gets those, and the ones the configuration marks as mandatory (OpenID4VCI 1.0
+     * Appendix B.2). What the issuer writes itself is not up to the selection.
+     *
+     * @param list<string> $parent Where the claims about the user are in a credential of the format.
+     */
+    #[DataProvider('formatsAndWhereTheirUserClaimsAre')]
+    public function testIssuesTheClaimsTheWalletSelectsAndTheMandatoryOnes(string $format, array $parent): void
+    {
+        $this->mapUserClaimsUnder($parent);
+        $this->mandatoryClaimPaths = [[...$parent, 'family_name']];
+
+        $this->issueWithSelection($format, [['path' => [...$parent, 'address', 'country']]]);
+
+        $this->assertSame([], $this->errorResponses);
+        $selected = $this->userClaimValuesOfCredential(0);
+        $signed = $this->signedPayloads[0];
+        $this->assertSame(
+            $format === CredentialFormatIdentifiersEnum::JwtVcJson->value ?
+            ['Doe', ['country' => 'HR']] :
+            ['Doe', 'HR'],
+            $selected,
+        );
+
+        $this->signedPayloads = [];
+        $this->signedDisclosureBags = [];
+        $this->issueWithSelection($format, null);
+
+        $this->assertCount(
+            $format === CredentialFormatIdentifiersEnum::JwtVcJson->value ? 4 : 5,
+            $this->userClaimValuesOfCredential(0),
+        );
+        $this->assertSame(array_keys($this->signedPayloads[0]), array_keys($signed));
+    }
+
+
+    /**
+     * @return array<string,array{0: string, 1: list<string>}>
+     */
+    public static function formatsAndWhereTheirUserClaimsAre(): array
+    {
+        $subject = [ClaimsEnum::Credential_Subject->value];
+
+        return [
+            'jwt_vc_json' => [CredentialFormatIdentifiersEnum::JwtVcJson->value, $subject],
+            'dc+sd-jwt' => [CredentialFormatIdentifiersEnum::DcSdJwt->value, []],
+            'vc+sd-jwt' => [CredentialFormatIdentifiersEnum::VcSdJwt->value, $subject],
+        ];
+    }
+
+
+    /**
+     * A claim the wallet marks as mandatory is one without which it won't accept the credential (OpenID4VCI 1.0
+     * Appendix B.1), so a request for one that would lack it is refused, before a Status List entry is allocated: a
+     * claim the user has no attribute for, one nothing writes, and part of a list, which is not cut.
+     *
+     * @param list<list<string|int|null>> $paths
+     */
+    #[DataProvider('claimsTheWalletCanNotGet')]
+    public function testRefusesACredentialWithoutAClaimTheWalletMarksAsMandatory(array $paths): void
+    {
+        $logged = $this->captureLog();
+        $this->mapUserClaimsUnder([]);
+        $this->credentialStatusIssuerMock->expects($this->never())->method('issueFor');
+
+        $this->issueWithSelection(
+            CredentialFormatIdentifiersEnum::DcSdJwt->value,
+            [
+                ['path' => ['given_name'], 'mandatory' => true],
+                ...array_map(static fn(array $path): array => ['path' => $path, 'mandatory' => true], $paths),
+            ],
+        );
+
+        $this->assertRefusedWith('credential_request_denied', 400);
+        $this->assertSame([], $this->signedPayloads);
+        $this->assertContains(
+            [
+                'Credential request denied: the credential would lack a claim the wallet marked as mandatory.',
+                ['credentialConfigurationId' => self::CONFIGURATION_ID, 'claimPaths' => $paths],
+            ],
+            $this->logLinesOfLevel($logged, 'notice'),
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: list<list<string|int|null>>}>
+     */
+    public static function claimsTheWalletCanNotGet(): array
+    {
+        return [
+            'one the user lacks' => [[['middle_name']]],
+            'one nothing writes' => [[['phone']]],
+            'one element of a longer list' => [[['roles', 0]]],
+            'an element the list does not have' => [[['roles', 2]]],
+            'a claim of the issuer this credential does not have' => [[['exp']]],
+            'a key by value in a credential which names it' => [[['cnf', 'jwk']]],
+        ];
+    }
+
+
+    public function testIssuesACredentialWithTheClaimsTheWalletMarksAsMandatory(): void
+    {
+        $this->mapUserClaimsUnder([]);
+
+        $this->issueWithSelection(CredentialFormatIdentifiersEnum::DcSdJwt->value, [
+            ['path' => ['roles', 0], 'mandatory' => true],
+            ['path' => ['roles', 1], 'mandatory' => true],
+            ['path' => ['cnf', 'kid'], 'mandatory' => true],
+            ['path' => ['vct'], 'mandatory' => true],
+            ['path' => ['middle_name']],
+        ]);
+
+        $this->assertSame([], $this->errorResponses);
+        $this->assertSame([['staff', 'member']], $this->userClaimValuesOfCredential(0));
+    }
+
+
+    /**
+     * @param list<string> $parent
+     */
+    protected function mapUserClaimsUnder(array $parent): void
+    {
+        $this->attributeToClaimPathMap = [
+            ['givenName' => [...$parent, 'given_name']],
+            ['middleName' => [...$parent, 'middle_name']],
+            ['sn' => [...$parent, 'family_name']],
+            ['l' => [...$parent, 'address', 'locality']],
+            ['c' => [...$parent, 'address', 'country']],
+            ['affiliation' => [...$parent, 'roles']],
+        ];
+        $this->validClaimPaths = array_map(
+            static fn(array $entry): array => array_values($entry)[0],
+            $this->attributeToClaimPathMap,
+        );
+        $this->userClaims = [
+            'givenName' => ['Jane'],
+            'sn' => ['Doe'],
+            'l' => ['Zagreb'],
+            'c' => ['HR'],
+            'affiliation' => ['staff', 'member'],
+        ];
+    }
+
+
+    /**
+     * @param ?list<array<string,mixed>> $claims The claims of the authorization detail, or null for one without.
+     */
+    protected function issueWithSelection(string $format, ?array $claims): void
+    {
+        $this->credentialConfiguration = [
+            ClaimsEnum::Format->value => $format,
+            ...$format === CredentialFormatIdentifiersEnum::DcSdJwt->value ?
+            [ClaimsEnum::Vct->value => self::VCT] :
+            [],
+        ];
+        $this->authorizationDetails = [
+            $this->authorizationDetail('OtherCredential') + [ClaimsEnum::Claims->value => [['path' => ['other']]]],
+            $this->authorizationDetail(self::CONFIGURATION_ID) +
+            ($claims === null ? [] : [ClaimsEnum::Claims->value => $claims]),
+        ];
+        $this->validatedProofs = [$this->validatedProof()];
+
+        $this->dispatch([ClaimsEnum::CredentialIdentifier->value => self::CONFIGURATION_ID]);
     }
 
 

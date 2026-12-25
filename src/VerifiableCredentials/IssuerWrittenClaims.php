@@ -79,6 +79,50 @@ class IssuerWrittenClaims
 
 
     /**
+     * Whether a claims path pointer leads to one of those locations, into one, or to what holds one.
+     *
+     * @param list<mixed> $claimPath
+     */
+    public function mayTouch(string $format, array $claimPath): bool
+    {
+        return $this->touchesOneOf($this->locationsIn($format), $claimPath);
+    }
+
+
+    /**
+     * The same of claims the issuer writes under some conditions (in()). What is in one of them may differ from what
+     * in() has there: the members of a key are those of its type, and a credential may name more contexts.
+     *
+     * @param list<mixed> $claimPath
+     */
+    public function touches(CredentialClaims $claims, array $claimPath): bool
+    {
+        return $this->touchesOneOf(
+            array_map(static fn(CredentialClaim $claim): array => $claim->getLocation(), $claims->all()),
+            $claimPath,
+        );
+    }
+
+
+    /**
+     * @param list<list<string>> $locations
+     * @param list<mixed> $claimPath
+     */
+    protected function touchesOneOf(array $locations, array $claimPath): bool
+    {
+        foreach ($locations as $location) {
+            $length = min(count($claimPath), count($location));
+
+            if (array_slice($claimPath, 0, $length) === array_slice($location, 0, $length)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+
+    /**
      * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaim>
      */
     protected function claimsOfTheJwt(IssuerClaimConditions $conditions): array

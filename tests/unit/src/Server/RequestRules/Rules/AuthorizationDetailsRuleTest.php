@@ -23,6 +23,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeInterface;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 
 /**
@@ -138,6 +139,7 @@ class AuthorizationDetailsRuleTest extends TestCase
             $this->helpers,
             $this->moduleConfigStub,
             new ClaimsDescriptionValidator(),
+            new ClaimsSelector(),
         );
     }
 
@@ -616,7 +618,7 @@ class AuthorizationDetailsRuleTest extends TestCase
 
 
     /**
-     * Accepted, and handed on as sent: the claims are not honoured, and the rule does not rewrite them.
+     * Accepted, and handed on as sent.
      *
      * @param array<mixed> $claims
      * @throws \Throwable
@@ -645,6 +647,56 @@ class AuthorizationDetailsRuleTest extends TestCase
         ];
 
         $this->assertSame($authorizationDetails, $this->check(self::encode($authorizationDetails))?->getValue());
+    }
+
+
+    /**
+     * A credential identifier names one Credential Dataset, so two details for one configuration have to select the
+     * same claims, and then are one.
+     *
+     * @throws \Throwable
+     */
+    public function testKeepsOneOfTwoDetailsWhichSelectTheSame(): void
+    {
+        $claims = [['path' => ['given_name']], ['path' => ['mail'], 'mandatory' => true]];
+        $first = [...self::validDetail(), 'claims' => $claims, 'locations' => ['https://op.example.org']];
+        $other = self::validDetail(self::OTHER_CONFIGURATION_ID);
+        $authorizationDetails = [$first, $other, [...self::validDetail(), 'claims' => array_reverse($claims)], $other];
+
+        $this->assertSame([$first, $other], $this->check(self::encode($authorizationDetails))?->getValue());
+    }
+
+
+    /**
+     * @throws \Throwable
+     */
+    #[DataProvider('conflictingDetailsProvider')]
+    public function testRefusesTwoDetailsWhichSelectDifferentClaims(array $further, array $otherFurther): void
+    {
+        $this->assertRefusedWith(
+            'Two authorization details for one credential configuration select different claims.',
+            self::encode([
+                [...self::validDetail(), ...$further],
+                self::validDetail(self::OTHER_CONFIGURATION_ID),
+                [...self::validDetail(), ...$otherFurther],
+            ]),
+        );
+    }
+
+
+    /**
+     * @return array<string, array{array<mixed>, array<mixed>}>
+     */
+    public static function conflictingDetailsProvider(): array
+    {
+        $givenName = ['path' => ['given_name']];
+
+        return [
+            'other claims' => [['claims' => [$givenName]], ['claims' => [['path' => ['family_name']]]]],
+            'claims in the first' => [['claims' => [$givenName]], []],
+            'claims in the second' => [[], ['claims' => [$givenName]]],
+            'mandatory in one' => [['claims' => [$givenName]], ['claims' => [[...$givenName, 'mandatory' => true]]]],
+        ];
     }
 
 

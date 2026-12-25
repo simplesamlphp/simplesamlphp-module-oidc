@@ -1581,6 +1581,15 @@ $config = [
      * A configuration with another one is not issuable, and a user whose
      * attributes leave one out is refused the credential
      * (`credential_request_denied`).
+     *
+     * A claim which is not marked `mandatory` is left out of the credential
+     * when the wallet selects claims and does not select that one. So it can't
+     * be:
+     * - one the issuer writes itself, or one inside or around it, also where
+     *   the issuer never writes that part;
+     * - one inside or around a mandatory claim which the same attribute gives;
+     * - an element of a list whose other element is mandatory.
+     * Mark such a claim `mandatory` too, or do not describe it.
      */
     ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
         // Sample for 'jwt_vc_json' format with notes about required and

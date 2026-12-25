@@ -284,9 +284,9 @@ class TokenResponse extends BearerTokenResponse implements
                 if ($credentialConfigurationId !== null) {
                     $authorizationDetail['credential_identifiers'] = [$credentialConfigurationId];
                 }
-                // The claims a wallet described are checked (AuthorizationDetailsRule) but not honoured: the
-                // credential holds the claims of its configuration. Returned, they would read as a selection
-                // granted.
+                // The claims a wallet selected are not all it gets, since those the credential configuration marks
+                // mandatory are always in the credential, nor sure to be there, since a user may lack one. Returned,
+                // they would read as what is granted.
                 unset($authorizationDetail[ClaimsEnum::Claims->value]);
                 $normalizedAuthorizationDetails[] = $authorizationDetail;
             }

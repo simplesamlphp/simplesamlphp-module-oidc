@@ -101,6 +101,7 @@ use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
 use SimpleSAML\OpenID\Codebooks\ClientAuthenticationMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
@@ -2240,6 +2241,83 @@ class AuthCodeGrantTest extends TestCase
         );
 
         $this->assertSame([$first, self::detail('diploma')], $this->accessTokenFactoryArguments[9]);
+    }
+
+
+    /**
+     * The claims a wallet gets are those it was authorized for: a token request which names none keeps them, and one
+     * which names fewer gets those.
+     *
+     * @param mixed[]|null $requested
+     * @param mixed[] $expected
+     */
+    #[DataProvider('claimsOfATokenRequest')]
+    public function testHoldsTheClaimsOfTheTokenToTheAuthorizedOnes(?array $requested, array $expected): void
+    {
+        $this->storedAuthCode(
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            authorizationDetails: [
+                self::detail('diploma'),
+                self::detail('pid', ['claims' => [['path' => ['address']], ['path' => ['mail']]]]),
+            ],
+        );
+        $this->expectAccessTokenToBeIssued();
+        $this->requestedAuthorizationDetails = $requested;
+
+        $this->sut()->respondToAccessTokenRequest(
+            $this->requestFor($this->payload(['scopes' => ['pid', 'diploma']])),
+            $this->responseType(),
+            new DateInterval('PT5M'),
+        );
+
+        $this->assertSame($expected, $this->accessTokenFactoryArguments[9]);
+    }
+
+
+    /**
+     * @return array<string,array{0: mixed[]|null, 1: mixed[]}>
+     */
+    public static function claimsOfATokenRequest(): array
+    {
+        $authorized = ['claims' => [['path' => ['address']], ['path' => ['mail']]]];
+        $fewer = ['claims' => [['path' => ['address', 'locality'], 'mandatory' => true]]];
+
+        return [
+            'no authorization details' => [null, [self::detail('diploma'), self::detail('pid', $authorized)]],
+            'a detail without claims' => [
+                [self::detail('pid', ['locations' => [self::ISSUER]])],
+                [self::detail('pid', ['locations' => [self::ISSUER], ...$authorized])],
+            ],
+            'a detail with fewer' => [[self::detail('pid', $fewer)], [self::detail('pid', $fewer)]],
+            'one for which all were authorized' => [
+                [self::detail('diploma', $fewer)],
+                [self::detail('diploma', $fewer)],
+            ],
+        ];
+    }
+
+
+    /**
+     * A token request can't ask for more than was authorized (RFC 9396 section 6). Refused before anything is spent.
+     */
+    public function testRefusesATokenRequestWhichSelectsAClaimTheAuthorizationRequestDidNot(): void
+    {
+        $this->storedAuthCode(
+            flowType: FlowTypeEnum::VciAuthorizationCode,
+            authorizationDetails: [self::detail('pid', ['claims' => [['path' => ['address', 'locality']]]])],
+        );
+        $this->requestedAuthorizationDetails = [
+            self::detail('pid', ['claims' => [['path' => ['address', 'locality']], ['path' => ['address', 'street']]]]),
+        ];
+
+        $this->authCodeRepositoryMock->expects($this->never())->method('consumeAuthCode');
+        $this->accessTokenRepositoryMock->expects($this->never())->method('persistNewAccessToken');
+
+        $this->assertRejectsWithHint(
+            'invalid_authorization_details',
+            'The authorization code does not grant a claim the authorization details select.',
+            $this->requestFor($this->payload(['scopes' => ['pid']])),
+        );
     }
 
 
@@ -4820,6 +4898,7 @@ class AuthCodeGrantTest extends TestCase
             ),
             $this->credentialOfferRepositoryMock,
             $this->issuanceContext,
+            new ClaimsSelector(),
         );
 
         $grant->setEncryptionKey($this->encryptionKey);

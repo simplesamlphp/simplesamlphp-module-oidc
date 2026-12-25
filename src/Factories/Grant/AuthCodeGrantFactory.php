@@ -23,6 +23,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 
 class AuthCodeGrantFactory
 {
@@ -45,6 +46,7 @@ class AuthCodeGrantFactory
         private readonly ResponseModeResolver $responseModeResolver,
         private readonly CredentialOfferRepository $credentialOfferRepository,
         private readonly IssuanceContext $issuanceContext,
+        private readonly ClaimsSelector $claimsSelector,
     ) {
     }
 
@@ -74,6 +76,7 @@ class AuthCodeGrantFactory
             $this->responseModeResolver,
             $this->credentialOfferRepository,
             $this->issuanceContext,
+            $this->claimsSelector,
         );
         $authCodeGrant->setRefreshTokenTTL($this->moduleConfig->getRefreshTokenDuration());
 

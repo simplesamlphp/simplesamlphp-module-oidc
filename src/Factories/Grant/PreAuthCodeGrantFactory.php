@@ -23,6 +23,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\TxCodeAttemptLimiter;
 
 class PreAuthCodeGrantFactory
@@ -47,6 +48,7 @@ class PreAuthCodeGrantFactory
         private readonly TxCodeAttemptLimiter $txCodeAttemptLimiter,
         private readonly CredentialOfferRepository $credentialOfferRepository,
         private readonly IssuanceContext $issuanceContext,
+        private readonly ClaimsSelector $claimsSelector,
     ) {
     }
 
@@ -76,6 +78,7 @@ class PreAuthCodeGrantFactory
             $this->responseModeResolver,
             $this->credentialOfferRepository,
             $this->issuanceContext,
+            $this->claimsSelector,
             $this->txCodeAttemptLimiter,
         );
         $preAuthCodeGrant->setRefreshTokenTTL($this->moduleConfig->getRefreshTokenDuration());

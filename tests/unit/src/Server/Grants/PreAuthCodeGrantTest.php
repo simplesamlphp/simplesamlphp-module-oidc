@@ -66,6 +66,7 @@ use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\PreAuthorizedCodeClient;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\TxCodeAttemptLimiter;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
@@ -2003,6 +2004,7 @@ class PreAuthCodeGrantTest extends TestCase
             $this->createStub(ResponseModeResolver::class),
             $this->credentialOfferRepositoryMock,
             $issuanceContext ?? new IssuanceContext(),
+            new ClaimsSelector(),
             $this->txCodeAttemptLimiterMock,
         );
         $grant->setScopeRepository(

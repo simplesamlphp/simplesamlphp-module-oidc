@@ -96,6 +96,7 @@ use SimpleSAML\Module\oidc\Utils\SubjectResolver;
 use SimpleSAML\Module\oidc\ValueAbstracts\AuthCodeSeal;
 use SimpleSAML\Module\oidc\ValueAbstracts\ResolvedClientAuthenticationMethod;
 use SimpleSAML\Module\oidc\ValueAbstracts\VerifiedDpopProof;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\ClientAuthenticationMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
@@ -180,6 +181,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         protected readonly ResponseModeResolver $responseModeResolver,
         protected readonly CredentialOfferRepository $credentialOfferRepository,
         protected readonly IssuanceContext $issuanceContext,
+        protected readonly ClaimsSelector $claimsSelector,
     ) {
         parent::__construct($authCodeRepository, $refreshTokenRepository, $authCodeTTL);
 
@@ -1335,7 +1337,8 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
      * none (section 6.2 makes them optional), and its credentials are requested by credential_configuration_id.
      *
      * A configuration gets one authorization detail, the first which names it, so that a credential identifier
-     * names one Credential Dataset.
+     * names one Credential Dataset. The claims it selects are those of the token request's detail, which can't be
+     * more than the authorization request's selects, or that one's when it names none.
      *
      * @param mixed[]|null $requestedAuthorizationDetails As AuthorizationDetailsRule validated them.
      * @param mixed[]|null $storedAuthorizationDetails As the authorization request stored them with the code.
@@ -1372,6 +1375,16 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         }
 
         $authorizationDetails = [];
+        $storedDetailsByConfiguration = [];
+
+        /** @psalm-suppress MixedAssignment */
+        foreach ($storedAuthorizationDetails ?? [] as $authorizationDetail) {
+            $credentialConfigurationId = $this->credentialConfigurationIdOf($authorizationDetail);
+
+            if ($credentialConfigurationId !== null && is_array($authorizationDetail)) {
+                $storedDetailsByConfiguration[$credentialConfigurationId] ??= $authorizationDetail;
+            }
+        }
 
         if ($requestedAuthorizationDetails !== null) {
             /** @psalm-suppress MixedAssignment */
@@ -1380,6 +1393,7 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
 
                 if (
                     $credentialConfigurationId === null ||
+                    !is_array($authorizationDetail) ||
                     !in_array($credentialConfigurationId, $grantedConfigurationIds, true)
                 ) {
                     $this->loggerService->notice(
@@ -1391,7 +1405,23 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
                     );
                 }
 
-                $authorizationDetails[$credentialConfigurationId] ??= $authorizationDetail;
+                $heldDetail = $this->claimsSelector->hold(
+                    $authorizationDetail,
+                    $storedDetailsByConfiguration[$credentialConfigurationId] ?? [],
+                );
+
+                if ($heldDetail === null) {
+                    $this->loggerService->notice(
+                        'Token request rejected: `authorization_details` select a claim the authorization request ' .
+                        'did not.',
+                        ['credentialConfigurationId' => $credentialConfigurationId],
+                    );
+                    throw OidcServerException::invalidAuthorizationDetails(
+                        'The authorization code does not grant a claim the authorization details select.',
+                    );
+                }
+
+                $authorizationDetails[$credentialConfigurationId] ??= $heldDetail;
             }
 
             return [
@@ -1409,17 +1439,10 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
             return [$scopes, null];
         }
 
-        /** @psalm-suppress MixedAssignment */
-        foreach ($storedAuthorizationDetails as $authorizationDetail) {
-            $credentialConfigurationId = $this->credentialConfigurationIdOf($authorizationDetail);
-
-            if (
-                $credentialConfigurationId !== null &&
-                in_array($credentialConfigurationId, $grantedConfigurationIds, true)
-            ) {
-                $authorizationDetails[$credentialConfigurationId] ??= $authorizationDetail;
-            }
-        }
+        $authorizationDetails = array_intersect_key(
+            $storedDetailsByConfiguration,
+            array_flip($grantedConfigurationIds),
+        );
 
         foreach ($grantedConfigurationIds as $credentialConfigurationId) {
             /** @psalm-suppress MixedAssignment */

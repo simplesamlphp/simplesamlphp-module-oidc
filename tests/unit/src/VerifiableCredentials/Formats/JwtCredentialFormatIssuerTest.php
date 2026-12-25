@@ -20,6 +20,7 @@ use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\StatusList\CredentialStatusIssuer;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
 use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
@@ -73,6 +74,7 @@ class JwtCredentialFormatIssuerTest extends TestCase
             new AttributeClaimMapper(),
             new IssuerWrittenClaims(),
             new CredentialClaimFinder(),
+            new ClaimsSelector(),
             $this->createMock(VciCertificateChainResolver::class),
         );
     }

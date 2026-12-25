@@ -86,8 +86,8 @@ class TokenResponseTest extends TestCase
     /**
      * What the token response makes of AUTHORIZATION_DETAILS: only the openid_credential entries, the one with a
      * credential_configuration_id gaining credential_identifiers naming it, the other passed through as it was.
-     * The claims are left out, since they are checked but not honoured (the credential holds its configuration's
-     * claims); the member the module does not use is kept.
+     * The claims are left out: the credential issued has what they select, and the wallet knows what it asked for. The
+     * member the module does not use is kept.
      */
     private const array NORMALIZED_AUTHORIZATION_DETAILS = [
         [

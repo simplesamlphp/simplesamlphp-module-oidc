@@ -32,6 +32,8 @@ use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciIssuerIdentifier;
@@ -4645,7 +4647,8 @@ class ModuleConfig
      * attribute mapping can not be used (AttributeClaimMapper::findFault()), or a claim it marks as mandatory, which
      * the issuer always includes (OpenID4VCI 1.0 Appendix B.2), is not in every credential: neither can the mapping
      * give it nor does the issuer always write it. Whether the attributes of a user give it is the Credential
-     * Endpoint's to judge.
+     * Endpoint's to judge. Nor can they when a claim it does not mark as mandatory, which is left out for a wallet
+     * that does not ask for it, is one that can not be left out (findFaultInVciOptionalClaims()).
      *
      * An option which can not be read is this configuration's fault too, rather than an error escaping the check, so
      * that the callers which show a fault (the configuration overview, the issuance test page) keep showing it.
@@ -4702,6 +4705,73 @@ class ModuleConfig
             }
         }
 
+        return $this->findFaultInVciOptionalClaims($credentialConfigurationId, $configuration, $format, $mappings, $of);
+    }
+
+
+    /**
+     * Why a claim a credential configuration does not mark as mandatory can not be left out of a credential, or null
+     * when every such claim can: the issuer writes it itself, or a mapping to a mandatory claim writes it too, since
+     * a mapped value is never cut (ClaimsSelector::select()).
+     *
+     * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping> $mappings
+     */
+    protected function findFaultInVciOptionalClaims(
+        string $credentialConfigurationId,
+        array $configuration,
+        string $format,
+        array $mappings,
+        string $of,
+    ): ?string {
+        $mandatoryClaimPaths = $this->mandatoryVciClaimPathsOf($configuration);
+        $alwaysKeptMappings = array_filter(
+            $mappings,
+            function (AttributeClaimMapping $mapping) use ($mandatoryClaimPaths): bool {
+                foreach ($mandatoryClaimPaths as $claimPath) {
+                    if ($this->attributeClaimMapper->canGive($mapping, $claimPath)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            },
+        );
+
+        foreach ($this->optionalVciClaimPathsOf($configuration) as $claimPath) {
+            $theClaim = 'The claim ' . $this->attributeClaimMapper->describePath($claimPath) . ' of ' . $of .
+            ' is not marked mandatory, but ';
+            $remedy = ' Mark it mandatory, or do not describe it.';
+
+            foreach ($alwaysKeptMappings as $mapping) {
+                if ($this->attributeClaimMapper->canGive($mapping, $claimPath)) {
+                    return $theClaim . 'the attribute "' . $mapping->getAttributeName() . '", mapped to a claim ' .
+                    'which is, gives it too, so it can not be left out for a wallet which does not ask for it.' .
+                    $remedy;
+                }
+            }
+
+            if (! $this->issuerWrittenClaims->mayTouch($format, $claimPath)) {
+                continue;
+            }
+
+            try {
+                $issuerWrittenClaims = $this->vciIssuerWrittenClaimsOf(
+                    $credentialConfigurationId,
+                    $configuration,
+                    $format,
+                );
+            } catch (Throwable $throwable) {
+                return $theClaim . 'whether the issuer writes it itself can not be told: ' . $throwable->getMessage();
+            }
+
+            foreach ($issuerWrittenClaims as $claims) {
+                if ($this->issuerWrittenClaims->touches($claims, $claimPath)) {
+                    return $theClaim . 'it is, holds or is a part of a claim the issuer writes itself, so it can not ' .
+                    'be left out for a wallet which does not ask for it.' . $remedy;
+                }
+            }
+        }
+
         return null;
     }
 
@@ -4718,23 +4788,43 @@ class ModuleConfig
         string $format,
         array $claimPath,
     ): bool {
-        foreach ($this->findVciConfirmationShapesFor($credentialConfigurationId) as $confirmation) {
-            $claims = $this->issuerWrittenClaims->in($format, new IssuerClaimConditions(
-                $this->vciCredentialTypesOf($configuration),
-                // The one every credential of the data model has. Others are not counted here.
-                1,
-                $this->getVciCredentialTtlFor($credentialConfigurationId) !== null,
-                $this->getVciStatusListPoolFor($credentialConfigurationId) !== null,
-                $this->getFederationEnabled(),
-                $confirmation,
-            ));
-
+        foreach ($this->vciIssuerWrittenClaimsOf($credentialConfigurationId, $configuration, $format) as $claims) {
             if (! $this->credentialClaimFinder->has($claims, $claimPath)) {
                 return false;
             }
         }
 
         return true;
+    }
+
+
+    /**
+     * What the issuer writes itself into a credential of a configuration, for each way one may name the key it is
+     * bound to.
+     *
+     * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaims>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function vciIssuerWrittenClaimsOf(
+        string $credentialConfigurationId,
+        array $configuration,
+        string $format,
+    ): array {
+        return array_map(
+            fn(?array $confirmation): CredentialClaims => $this->issuerWrittenClaims->in(
+                $format,
+                new IssuerClaimConditions(
+                    $this->vciCredentialTypesOf($configuration),
+                    // The one every credential of the data model has. Others are not counted here.
+                    1,
+                    $this->getVciCredentialTtlFor($credentialConfigurationId) !== null,
+                    $this->getVciStatusListPoolFor($credentialConfigurationId) !== null,
+                    $this->getFederationEnabled(),
+                    $confirmation,
+                ),
+            ),
+            $this->findVciConfirmationShapesFor($credentialConfigurationId),
+        );
     }
 
 
@@ -4950,11 +5040,29 @@ class ModuleConfig
      */
     protected function mandatoryVciClaimPathsOf(array $configuration): array
     {
-        $mandatoryPaths = [];
+        return $this->vciClaimPathsOf($configuration, true);
+    }
+
+
+    /**
+     * @return list<list<mixed>>
+     */
+    protected function optionalVciClaimPathsOf(array $configuration): array
+    {
+        return $this->vciClaimPathsOf($configuration, false);
+    }
+
+
+    /**
+     * @return list<list<mixed>>
+     */
+    protected function vciClaimPathsOf(array $configuration, bool $isMandatory): array
+    {
+        $paths = [];
 
         /** @psalm-suppress MixedAssignment */
         foreach ($this->vciClaimsDescriptionsOf($configuration) as $claim) {
-            if (!is_array($claim) || ($claim[ClaimsEnum::Mandatory->value] ?? false) !== true) {
+            if (!is_array($claim) || (($claim[ClaimsEnum::Mandatory->value] ?? false) === true) !== $isMandatory) {
                 continue;
             }
 
@@ -4962,11 +5070,11 @@ class ModuleConfig
             $path = $claim[ClaimsEnum::Path->value] ?? null;
 
             if (is_array($path)) {
-                $mandatoryPaths[] = array_values($path);
+                $paths[] = array_values($path);
             }
         }
 
-        return $mandatoryPaths;
+        return $paths;
     }
 
 

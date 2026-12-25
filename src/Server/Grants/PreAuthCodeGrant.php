@@ -44,6 +44,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\TxCodeAttemptLimiter;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
@@ -81,6 +82,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
         ResponseModeResolver $responseModeResolver,
         CredentialOfferRepository $credentialOfferRepository,
         IssuanceContext $issuanceContext,
+        ClaimsSelector $claimsSelector,
         protected readonly TxCodeAttemptLimiter $txCodeAttemptLimiter,
     ) {
         parent::__construct(
@@ -103,6 +105,7 @@ class PreAuthCodeGrant extends AuthCodeGrant
             $responseModeResolver,
             $credentialOfferRepository,
             $issuanceContext,
+            $claimsSelector,
         );
     }
 

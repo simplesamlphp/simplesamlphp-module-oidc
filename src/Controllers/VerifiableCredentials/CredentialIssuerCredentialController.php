@@ -26,6 +26,7 @@ use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\StatusList\CredentialOfferLinker;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\Routes;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
 use SimpleSAML\Module\oidc\VerifiableCredentials\OpenId4VciProofValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialIssuance;
@@ -58,6 +59,7 @@ class CredentialIssuerCredentialController
         protected readonly CredentialFormatIssuers $credentialFormatIssuers,
         protected readonly CredentialOfferLinker $credentialOfferLinker,
         protected readonly CredentialOfferRepository $credentialOfferRepository,
+        protected readonly ClaimsSelector $claimsSelector,
     ) {
         if (!$this->moduleConfig->getVciEnabled()) {
             $this->loggerService->warning('Verifiable Credential capabilities not enabled.');
@@ -377,6 +379,9 @@ class CredentialIssuerCredentialController
         // section 8.2), so one sent for a flow which used no `authorization_details`, and so was issued none,
         // is unknown rather than ignored.
         $authorizationDetails = $accessToken->getAuthorizationDetails();
+        // The claims the wallet asked for in the credential, which its authorization detail names. Without one it
+        // named none.
+        $claimsSelection = null;
         if ($authorizationDetails !== null || $hasCredentialIdentifier) {
             if (!is_string($credentialIdentifier) || $credentialIdentifier === '') {
                 $this->loggerService->error(
@@ -416,6 +421,7 @@ class CredentialIssuerCredentialController
                         ['credentialIdentifier' => $credentialIdentifier],
                     );
                     $isCredentialIdentifierUsedInFlow = true;
+                    $claimsSelection = $this->claimsSelector->selectionOf($authorizationDetail);
                     break;
                 }
             }
@@ -579,6 +585,7 @@ class CredentialIssuerCredentialController
                 $userId,
                 $userAttributes,
                 $validatedProofs,
+                $claimsSelection,
             ));
         } catch (CredentialIssuanceException $credentialIssuanceException) {
             // Logged where it was decided.

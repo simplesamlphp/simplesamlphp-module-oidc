@@ -4916,6 +4916,210 @@ class ModuleConfigTest extends TestCase
 
 
     /**
+     * A claim not marked mandatory is left out for a wallet which selects others (OpenID4VCI 1.0 Appendix B.2), so a
+     * configuration which describes one that is always there promises what the issuer does not do.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('optionalClaimWhichIsAlwaysThereProvider')]
+    public function testRefusesAConfigurationWithAnOptionalClaimWhichCanNotBeLeftOut(
+        array $configuration,
+        array $attributeMap,
+        string $claimPath,
+        string $reason,
+        array $options = [],
+    ): void {
+        $sut = $this->sut(overrides: array_merge(
+            $this->withCredentialConfigurations(['TestCredential' => $configuration]),
+            [
+                ModuleConfig::OPTION_VCI_ENABLED => true,
+                ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => $attributeMap,
+            ],
+            $options,
+        ));
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'The claim ' . $claimPath . ' of Verifiable Credential configuration [TestCredential] is not marked ' .
+            'mandatory, but ' . $reason,
+        );
+
+        $sut->getScopes();
+    }
+
+
+    /**
+     * @return array<string, array{0: array, 1: array, 2: string, 3: string, 4?: array}>
+     */
+    public static function optionalClaimWhichIsAlwaysThereProvider(): array
+    {
+        $mandatory = static fn(array $path): array => [
+            ClaimsEnum::Path->value => $path,
+            ClaimsEnum::Mandatory->value => true,
+        ];
+        $optional = static fn(array $path): array => [ClaimsEnum::Path->value => $path];
+        $subject = ClaimsEnum::Credential_Subject->value;
+        $byIssuer = 'it is, holds or is a part of a claim the issuer writes itself, so it can not be left out for a ' .
+        'wallet which does not ask for it. Mark it mandatory, or do not describe it.';
+        $byMapping = static fn(string $attribute): string => 'the attribute "' . $attribute . '", mapped to a claim ' .
+        'which is, gives it too, so it can not be left out for a wallet which does not ask for it. Mark it ' .
+        'mandatory, or do not describe it.';
+
+        return [
+            'a claim the issuer writes' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['vct'])]),
+                [],
+                '["vct"]',
+                $byIssuer,
+            ],
+            'said not to be mandatory' => [
+                self::configurationWithClaims('dc+sd-jwt', [[...$optional(['vct']), 'mandatory' => false]]),
+                [],
+                '["vct"]',
+                $byIssuer,
+            ],
+            'an object the issuer writes a claim in' => [
+                self::configurationWithClaims('jwt_vc_json', [$optional([$subject])]),
+                [],
+                '["credentialSubject"]',
+                $byIssuer,
+            ],
+            'a claim in some of the credentials' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['cnf', 'jwk'])]),
+                [],
+                '["cnf","jwk"]',
+                $byIssuer,
+            ],
+            'a member keys of some types have' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['cnf', 'jwk', 'crv'])]),
+                [],
+                '["cnf","jwk","crv"]',
+                $byIssuer,
+            ],
+            'a context beside the one of the data model' => [
+                self::configurationWithClaims('vc+sd-jwt', [$optional(['@context', 1])]),
+                [],
+                '["@context",1]',
+                $byIssuer,
+            ],
+            'the end of a lifetime' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['exp'])]),
+                [],
+                '["exp"]',
+                $byIssuer,
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'P1Y']],
+            ],
+            'a claim inside a mandatory one' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$mandatory(['address']), $optional(['address', 'locality'])],
+                ),
+                ['TestCredential' => [['c' => ['address', 'country']], ['l' => ['address', 'locality']]]],
+                '["address","locality"]',
+                $byMapping('l'),
+            ],
+            'a claim around a mandatory one' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$optional(['address']), $mandatory(['address', 'locality'])],
+                ),
+                ['TestCredential' => [['l' => ['address', 'locality']]]],
+                '["address"]',
+                $byMapping('l'),
+            ],
+            'the array of a mandatory element' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['roles', 0]), $optional(['roles'])]),
+                ['TestCredential' => [['affiliation' => ['roles']]]],
+                '["roles"]',
+                $byMapping('affiliation'),
+            ],
+            'an element beside a mandatory one' => [
+                self::configurationWithClaims('dc+sd-jwt', [$mandatory(['roles']), $optional(['roles', 1])]),
+                ['TestCredential' => [['affiliation' => ['roles']]]],
+                '["roles",1]',
+                $byMapping('affiliation'),
+            ],
+            'an option it depends on which can not be read' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['exp'])]),
+                [],
+                '["exp"]',
+                'whether the issuer writes it itself can not be told: ',
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'not a duration']],
+            ],
+        ];
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    #[DataProvider('optionalClaimWhichCanBeLeftOutProvider')]
+    public function testAcceptsAConfigurationWhoseOptionalClaimsCanBeLeftOut(
+        array $configuration,
+        array $attributeMap,
+        array $options = [],
+    ): void {
+        $sut = $this->sut(overrides: array_merge(
+            $this->withCredentialConfigurations(['TestCredential' => $configuration]),
+            [
+                ModuleConfig::OPTION_VCI_ENABLED => true,
+                ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => $attributeMap,
+            ],
+            $options,
+        ));
+
+        $this->assertNull($sut->findFaultInVciCredentialConfiguration('TestCredential', $configuration));
+    }
+
+
+    /**
+     * @return array<string, array{0: array, 1: array, 2?: array}>
+     */
+    public static function optionalClaimWhichCanBeLeftOutProvider(): array
+    {
+        $mandatory = static fn(array $path): array => [
+            ClaimsEnum::Path->value => $path,
+            ClaimsEnum::Mandatory->value => true,
+        ];
+        $optional = static fn(array $path): array => [ClaimsEnum::Path->value => $path];
+
+        return [
+            'members of one object, each mapped on its own' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$mandatory(['address', 'locality']), $optional(['address', 'country'])],
+                ),
+                ['TestCredential' => [['l' => ['address', 'locality']], ['c' => ['address', 'country']]]],
+            ],
+            'an object and a member, both optional' => [
+                self::configurationWithClaims(
+                    'dc+sd-jwt',
+                    [$optional(['address']), $optional(['address', 'country']), $mandatory(['mail'])],
+                ),
+                ['TestCredential' => [['c' => ['address', 'country']], ['m' => ['mail']]]],
+            ],
+            'one nothing writes' => [self::configurationWithClaims('dc+sd-jwt', [$optional(['mail'])]), []],
+            'one the issuer would write for credentials with a lifetime' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['exp'])]),
+                [],
+            ],
+            'a member of the key of a credential which is bound to none' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['cnf', 'jwk', 'crv'])]),
+                [],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => [
+                    'TestCredential' => VciCredentialBindingPolicyEnum::Proofless,
+                ]],
+            ],
+            'without reading an option none of its claims depends on' => [
+                self::configurationWithClaims('dc+sd-jwt', [$optional(['mail'])]),
+                ['TestCredential' => [['m' => ['mail']]]],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['TestCredential' => 'not a duration']],
+            ],
+        ];
+    }
+
+
+    /**
      * A mandatory claim is written when the issuer writes it itself into every credential of the configuration, or when
      * an attribute is mapped to it or inside it, where the format puts the mapped value; whether a user's attributes
      * give it is the Credential Endpoint's to judge.
@@ -4962,7 +5166,7 @@ class ModuleConfigTest extends TestCase
             'an attribute mapped inside it' => [
                 self::configurationWithClaims(
                     'dc+sd-jwt',
-                    [$mandatory(['address']), $optional(['address', 'locality'])],
+                    [$mandatory(['address']), $mandatory(['address', 'locality'])],
                 ),
                 ['TestCredential' => [['l' => ['address', 'locality']]]],
             ],
@@ -4974,7 +5178,7 @@ class ModuleConfigTest extends TestCase
             'one element of an array an attribute is mapped to' => [
                 self::configurationWithClaims(
                     'jwt_vc_json',
-                    [$optional([$subject, 'nationalities']), $mandatory([$subject, 'nationalities', 0])],
+                    [$mandatory([$subject, 'nationalities']), $mandatory([$subject, 'nationalities', 0])],
                 ),
                 ['TestCredential' => [['nationality' => [$subject, 'nationalities']]]],
             ],

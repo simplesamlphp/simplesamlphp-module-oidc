@@ -30,6 +30,21 @@ class CredentialClaimFinderTest extends TestCase
     }
 
 
+    public function testFindsWhereWhatIsSelectedIs(): void
+    {
+        $sut = new CredentialClaimFinder();
+        $claims = new CredentialClaims([
+            new CredentialClaim(['roles'], ['staff', 'staff']),
+            new CredentialClaim(['numbered', '0'], 'zero'),
+        ]);
+
+        $this->assertSame([['roles', 0], ['roles', 1]], $sut->find($claims, ['roles', null]));
+        $this->assertSame([['numbered', '0']], $sut->find($claims, ['numbered', '0']));
+        $this->assertSame([], $sut->find($claims, ['mail']));
+        $this->assertSame([], $sut->find($claims, []));
+    }
+
+
     /**
      * PHP makes a list of the claims "0" and "1", which are members of the credential all the same.
      */

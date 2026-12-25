@@ -40,6 +40,7 @@ use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Core;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Jwks;
@@ -80,7 +81,7 @@ class RequestRulesManagerFactoryTest extends TestCase
      * Constructor parameters across all of those rules, counted so that the wiring test cannot pass by
      * asserting nothing. Adding a dependency to any rule is expected to move this number.
      */
-    private const int DEFAULT_RULE_COLLABORATOR_COUNT = 102;
+    private const int DEFAULT_RULE_COLLABORATOR_COUNT = 103;
 
 
     private ModuleConfig&MockObject $moduleConfigMock;
@@ -133,6 +134,8 @@ class RequestRulesManagerFactoryTest extends TestCase
 
     private CredentialOfferRepository&MockObject $credentialOfferRepositoryMock;
 
+    private ClaimsSelector&MockObject $claimsSelectorMock;
+
     private FederationCache&MockObject $federationCacheMock;
 
 
@@ -165,6 +168,7 @@ class RequestRulesManagerFactoryTest extends TestCase
         $this->issuerStateRepositoryMock = $this->createMock(IssuerStateRepository::class);
         $this->claimsDescriptionValidatorMock = $this->createMock(ClaimsDescriptionValidator::class);
         $this->credentialOfferRepositoryMock = $this->createMock(CredentialOfferRepository::class);
+        $this->claimsSelectorMock = $this->createMock(ClaimsSelector::class);
         $this->federationCacheMock = $this->createMock(FederationCache::class);
     }
 
@@ -202,6 +206,7 @@ class RequestRulesManagerFactoryTest extends TestCase
             $this->issuerStateRepositoryMock,
             $this->claimsDescriptionValidatorMock,
             $this->credentialOfferRepositoryMock,
+            $this->claimsSelectorMock,
             $withFederationCache ? $this->federationCacheMock : null,
         );
     }
@@ -223,6 +228,7 @@ class RequestRulesManagerFactoryTest extends TestCase
             AuthSimpleFactory::class => $this->authSimpleFactoryMock,
             ClaimTranslatorExtractor::class => $this->claimTranslatorExtractorMock,
             ClaimsDescriptionValidator::class => $this->claimsDescriptionValidatorMock,
+            ClaimsSelector::class => $this->claimsSelectorMock,
             ClientEntityFactory::class => $this->clientEntityFactoryMock,
             ClientRepository::class => $this->clientRepositoryMock,
             CodeChallengeVerifiersRepository::class => $this->codeChallengeVerifiersRepositoryMock,

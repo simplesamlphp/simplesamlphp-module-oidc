@@ -289,9 +289,10 @@ Currently implemented OpenID4VCI features:
   them, the token response carries one for every configuration the token
   grants, those requested by `scope` included, each with its
   `credential_identifiers`. `claims` in a detail are checked against
-  OpenID4VCI 1.0 Appendix B but not honoured: the credential carries the claims
-  of its configuration, and the token response leaves `claims` out of the
-  details it returns. A credential configuration whose metadata states no
+  OpenID4VCI 1.0 Appendix B and select the claims of the credential (see below);
+  the token response leaves `claims` out of the details it returns. Two details
+  for one credential configuration have to select the same claims. A credential
+  configuration whose metadata states no
   `scope` can be requested through authorization details only.
   - Scopes: a scope value the issuer does not support is ignored (OpenID4VCI
   1.0 section 5.1.2), and a credential request which is then left naming no
@@ -323,6 +324,17 @@ Currently implemented OpenID4VCI features:
   credential with `credential_request_denied`. A mapping which can't be used,
   such as one to a claim the issuer writes itself, two to the same claim or
   one without an attribute's name, is a fault of its configuration too.
+  - A wallet may select the claims it wants, with `claims` in its authorization
+  details (OpenID4VCI 1.0 Appendix B.1). It gets those, the ones marked
+  `mandatory`, and what the issuer writes itself. A wallet which names no claims
+  gets all of them. A mapped value is issued whole or not at all, so to select a
+  list, a wallet has to name the list or all of its elements. A token request
+  may select fewer claims than the authorization request did, but no others. If
+  the credential would lack a claim the wallet marks as `mandatory`, the request
+  is refused with `credential_request_denied`. A claim which is described but
+  not marked `mandatory` has to be one that can be left out: a configuration is
+  refused if the issuer writes the claim itself, or one around or inside it, or
+  if an attribute mapped to a `mandatory` claim gives it too.
 - Proof of Possession & Binding
   - Proof Types: `jwt` (JSON Web Token proofs), and `attestation` (a key
   attestation without a proof of possession, one credential per attested key)

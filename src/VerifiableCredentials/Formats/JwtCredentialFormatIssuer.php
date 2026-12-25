@@ -19,6 +19,7 @@ use SimpleSAML\Module\oidc\StatusList\CredentialStatusIssuer;
 use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
@@ -82,6 +83,7 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
         protected readonly AttributeClaimMapper $attributeClaimMapper,
         protected readonly IssuerWrittenClaims $issuerWrittenClaims,
         protected readonly CredentialClaimFinder $credentialClaimFinder,
+        protected readonly ClaimsSelector $claimsSelector,
         protected readonly VciCertificateChainResolver $vciCertificateChainResolver,
     ) {
     }
@@ -179,7 +181,11 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
 
         // The attributes are the same for every credential of the request. Judged for all of them before any is issued,
         // so that a request refused here leaves no Status List entry behind.
-        $mappedClaims = $this->mapAttributes($issuance);
+        $mappedClaims = $this->claimsSelector->select(
+            $this->mapAttributes($issuance),
+            $this->moduleConfig->getVciMandatoryCredentialClaimPathsFor($resolvedCredentialIdentifier),
+            $issuance->getClaimsSelection(),
+        );
         $this->ensureMandatoryClaims($issuance, $mappedClaims, $expiresAt instanceof DateTimeImmutable);
 
         foreach ($issuance->getValidatedProofs() as $validatedProof) {
@@ -532,9 +538,10 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
 
     /**
      * A claim the configuration advertises as mandatory is always in the credential (OpenID4VCI 1.0 Appendix B.2), so a
-     * user whose attributes leave one out is refused rather than issued a credential a wallet would reject. Each
-     * credential of the request is judged, with the claims the issuer is about to write into it, which may differ
-     * with the key it is bound to.
+     * user whose attributes leave one out is refused rather than issued a credential a wallet would reject. So is one
+     * for whom the credential would lack a claim the wallet itself marked mandatory, without which it won't accept the
+     * credential (Appendix B.1). Each credential of the request is judged, with the claims the issuer is about to write
+     * into it, which may differ with the key it is bound to.
      *
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialIssuanceException
      * @throws \SimpleSAML\Error\ConfigurationError
@@ -547,7 +554,9 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
         $credentialConfigurationId = $issuance->getCredentialConfigurationId();
         $mandatoryClaimPaths = $this->moduleConfig->getVciMandatoryCredentialClaimPathsFor($credentialConfigurationId);
 
-        if ($mandatoryClaimPaths === []) {
+        $walletsMandatoryClaimPaths = $issuance->getClaimsSelection()?->getMandatoryPaths() ?? [];
+
+        if ($mandatoryClaimPaths === [] && $walletsMandatoryClaimPaths === []) {
             return;
         }
 
@@ -570,26 +579,37 @@ class JwtCredentialFormatIssuer implements CredentialFormatIssuerInterface
                 $this->moduleConfig->getFederationEnabled(),
                 $validatedProof?->getConfirmation(),
             ))->with($mappedClaims);
-            $missingClaimPaths = array_values(array_filter(
-                $mandatoryClaimPaths,
-                fn(array $claimPath): bool => !$this->credentialClaimFinder->has($claims, $claimPath),
-            ));
+            $isMissing = fn(array $claimPath): bool => !$this->credentialClaimFinder->has($claims, $claimPath);
+            $missingClaimPaths = array_values(array_filter($mandatoryClaimPaths, $isMissing));
 
-            if ($missingClaimPaths === []) {
-                continue;
+            if ($missingClaimPaths !== []) {
+                $this->loggerService->warning(
+                    'Credential request denied: a claim the credential configuration marks as mandatory would be ' .
+                    'missing, since the user lacks its attribute.',
+                    ['credentialConfigurationId' => $credentialConfigurationId, 'claimPaths' => $missingClaimPaths],
+                );
+
+                throw new CredentialIssuanceException(
+                    'credential_request_denied',
+                    'The credential can not be issued: a claim it always includes has no value for this user.',
+                    400,
+                );
             }
 
-            $this->loggerService->warning(
-                'Credential request denied: a claim the credential configuration marks as mandatory would be ' .
-                'missing, since the user lacks its attribute.',
-                ['credentialConfigurationId' => $credentialConfigurationId, 'claimPaths' => $missingClaimPaths],
-            );
+            $missingClaimPaths = array_values(array_filter($walletsMandatoryClaimPaths, $isMissing));
 
-            throw new CredentialIssuanceException(
-                'credential_request_denied',
-                'The credential can not be issued: a claim it always includes has no value for this user.',
-                400,
-            );
+            if ($missingClaimPaths !== []) {
+                $this->loggerService->notice(
+                    'Credential request denied: the credential would lack a claim the wallet marked as mandatory.',
+                    ['credentialConfigurationId' => $credentialConfigurationId, 'claimPaths' => $missingClaimPaths],
+                );
+
+                throw new CredentialIssuanceException(
+                    'credential_request_denied',
+                    'The credential can not be issued: it would not have a claim the wallet marked as mandatory.',
+                    400,
+                );
+            }
         }
     }
 

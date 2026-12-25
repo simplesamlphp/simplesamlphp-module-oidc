@@ -31,6 +31,7 @@ use SimpleSAML\Module\oidc\Utils\AccessTokenClaimsResolver;
 use SimpleSAML\Module\oidc\Utils\IssuanceContext;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\Utils\SubjectResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Codebooks\GrantTypesEnum;
 
 /**
@@ -143,6 +144,7 @@ class AuthCodeGrantFactoryTest extends TestCase
             $this->responseModeResolverMock,
             $this->credentialOfferRepositoryMock,
             $this->issuanceContext,
+            new ClaimsSelector(),
         );
     }
 

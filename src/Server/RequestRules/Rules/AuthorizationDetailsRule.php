@@ -16,6 +16,7 @@ use SimpleSAML\Module\oidc\Server\ResponseModes\ResponseModeInterface;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
@@ -36,9 +37,9 @@ use SimpleSAML\OpenID\Codebooks\ParamsEnum;
  * value; one which is not a non-empty array of details it ignores, as it would any other parameter it does not use
  * (RFC 6749 section 3.1). A server which issues credentials refuses it.
  *
- * The claims descriptions of a detail are checked (Appendix B.1, B.3 and C) but not honoured: the credential holds
- * the claims of its configuration whatever was asked, and the token response leaves claims out of the details it
- * returns (TokenResponse), so they are not taken for a selection granted.
+ * The claims descriptions of a detail are checked (Appendix B.1, B.3 and C). They select the claims of the credential
+ * (ClaimsSelector), so two details for one credential configuration have to select the same: a credential identifier
+ * names one Credential Dataset. Only the first of them is kept.
  *
  * @extends \SimpleSAML\Module\oidc\Server\RequestRules\Rules\AbstractRule<array>
  */
@@ -55,6 +56,7 @@ class AuthorizationDetailsRule extends AbstractRule
         Helpers $helpers,
         protected readonly ModuleConfig $moduleConfig,
         protected readonly ClaimsDescriptionValidator $claimsDescriptionValidator,
+        protected readonly ClaimsSelector $claimsSelector,
     ) {
         parent::__construct($requestParamsResolver, $helpers);
     }
@@ -136,14 +138,32 @@ class AuthorizationDetailsRule extends AbstractRule
 
         $credentialConfigurationIds = $this->moduleConfig->getVciCredentialConfigurationIdsSupported();
 
+        $detailsByConfiguration = [];
+        // Taken once for each detail: a wallet decides how many there are, and how many claims each selects.
+        $selectionFingerprints = [];
+
         /** @psalm-suppress MixedAssignment */
         foreach ($authorizationDetails as $authorizationDetail) {
             $reason = $this->findFaultInAuthorizationDetail($authorizationDetail, $credentialConfigurationIds);
+
+            if ($reason === null && is_array($authorizationDetail)) {
+                $id = (string)$authorizationDetail[ClaimsEnum::CredentialConfigurationId->value];
+                $selectionFingerprint = $this->claimsSelector->fingerprintOf($authorizationDetail);
+
+                if (! isset($detailsByConfiguration[$id])) {
+                    $detailsByConfiguration[$id] = $authorizationDetail;
+                    $selectionFingerprints[$id] = $selectionFingerprint;
+                } elseif ($selectionFingerprints[$id] !== $selectionFingerprint) {
+                    $reason = 'Two authorization details for one credential configuration select different claims.';
+                }
+            }
 
             if ($reason !== null) {
                 throw $this->refusal($reason, $currentResultBag, $responseMode, $loggerService);
             }
         }
+
+        $authorizationDetails = array_values($detailsByConfiguration);
 
         $loggerService->debug(
             'AuthorizationDetailsRule: authorization_details decoded.',

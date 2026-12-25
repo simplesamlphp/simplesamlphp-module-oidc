@@ -16,6 +16,8 @@ class CredentialIssuance
      * attributes in the pre-authorized code flow, the user record's otherwise.
      * @param array<?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\ValidatedOpenId4VciProof> $validatedProofs
      * One for each credential to issue; null for one which is not bound to a holder key.
+     * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\ClaimsSelection $claimsSelection The claims the
+     * wallet asked for, or null when it named none, which asks for all of them.
      */
     public function __construct(
         protected readonly string $credentialConfigurationId,
@@ -24,6 +26,7 @@ class CredentialIssuance
         protected readonly string $userId,
         protected readonly array $userAttributes,
         protected readonly array $validatedProofs,
+        protected readonly ?ClaimsSelection $claimsSelection = null,
     ) {
     }
 
@@ -70,5 +73,11 @@ class CredentialIssuance
     public function getValidatedProofs(): array
     {
         return $this->validatedProofs;
+    }
+
+
+    public function getClaimsSelection(): ?ClaimsSelection
+    {
+        return $this->claimsSelection;
     }
 }

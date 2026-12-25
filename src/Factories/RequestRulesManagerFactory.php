@@ -57,6 +57,7 @@ use SimpleSAML\Module\oidc\Utils\FederationParticipationValidator;
 use SimpleSAML\Module\oidc\Utils\JwksResolver;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Core;
 use SimpleSAML\OpenID\Federation;
 use SimpleSAML\OpenID\Jwks;
@@ -89,6 +90,7 @@ class RequestRulesManagerFactory
         private readonly IssuerStateRepository $issuerStateRepository,
         private readonly ClaimsDescriptionValidator $claimsDescriptionValidator,
         private readonly CredentialOfferRepository $credentialOfferRepository,
+        private readonly ClaimsSelector $claimsSelector,
         private readonly ?FederationCache $federationCache = null,
     ) {
     }
@@ -206,6 +208,7 @@ class RequestRulesManagerFactory
                 $this->helpers,
                 $this->moduleConfig,
                 $this->claimsDescriptionValidator,
+                $this->claimsSelector,
             ),
             new OfferedCredentialsRule(
                 $this->requestParamsResolver,

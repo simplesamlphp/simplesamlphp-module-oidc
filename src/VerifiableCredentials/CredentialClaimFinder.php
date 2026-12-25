@@ -28,18 +28,28 @@ class CredentialClaimFinder
      */
     public function has(CredentialClaims $claims, array $claimPath): bool
     {
+        return $this->find($claims, $claimPath) !== [];
+    }
+
+
+    /**
+     * Where what the pointer selects is: member names, and indexes for the elements of an array.
+     *
+     * @param array<mixed> $claimPath
+     * @return list<list<string|int>>
+     */
+    public function find(CredentialClaims $claims, array $claimPath): array
+    {
         if ($claimPath === []) {
-            return false;
+            return [];
         }
 
         try {
-            $this->claimsPathPointerResolver->locationsForJsonBased($this->rootOf($claims), $claimPath);
+            return $this->claimsPathPointerResolver->locationsForJsonBased($this->rootOf($claims), $claimPath);
         } catch (ClaimsPathPointerException) {
             // It selects nothing, or takes an object for an array or the other way round.
-            return false;
+            return [];
         }
-
-        return true;
     }
 
 

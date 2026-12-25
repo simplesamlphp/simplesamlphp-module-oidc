@@ -11,6 +11,14 @@ namespace SimpleSAML\Module\oidc\VerifiableCredentials\Values;
 class CredentialClaims
 {
     /**
+     * What toArray() gives, made once: a claims path pointer is looked up in it, and a wallet decides on their number.
+     *
+     * @var ?array<array-key,mixed>
+     */
+    protected ?array $members = null;
+
+
+    /**
      * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaim> $claims
      */
     public function __construct(
@@ -43,7 +51,7 @@ class CredentialClaims
      */
     public function toArray(): array
     {
-        return $this->membersOf(array_map(
+        return $this->members ??= $this->membersOf(array_map(
             static fn(CredentialClaim $claim): array => [$claim->getLocation(), $claim->getValue()],
             $this->claims,
         ));

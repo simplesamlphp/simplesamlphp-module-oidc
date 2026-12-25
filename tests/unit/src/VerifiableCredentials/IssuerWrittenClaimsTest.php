@@ -148,4 +148,27 @@ class IssuerWrittenClaimsTest extends TestCase
         yield 'JWT' => ['jwt_vc_json', [...$dataModel, ['issuanceDate'], ['expirationDate']]];
         yield 'another format' => ['mso_mdoc', []];
     }
+
+
+    #[DataProvider('pointersToIssuerWrittenClaims')]
+    public function testTellsWhetherAPointerMayTouchWhatTheIssuerWrites(
+        string $format,
+        array $claimPath,
+        bool $may,
+    ): void {
+        $this->assertSame($may, (new IssuerWrittenClaims())->mayTouch($format, $claimPath));
+    }
+
+
+    public static function pointersToIssuerWrittenClaims(): Iterator
+    {
+        yield 'one' => ['dc+sd-jwt', ['exp'], true];
+        yield 'inside one' => ['dc+sd-jwt', ['cnf', 'jwk'], true];
+        yield 'an element of one' => ['vc+sd-jwt', ['type', null], true];
+        yield 'around one' => ['jwt_vc_json', ['credentialSubject'], true];
+        yield 'beside one' => ['jwt_vc_json', ['credentialSubject', 'given_name'], false];
+        yield 'none' => ['dc+sd-jwt', ['given_name'], false];
+        yield 'one of another format' => ['dc+sd-jwt', ['issuer'], false];
+        yield 'one of the same name further inside' => ['dc+sd-jwt', ['address', 'exp'], false];
+    }
 }
