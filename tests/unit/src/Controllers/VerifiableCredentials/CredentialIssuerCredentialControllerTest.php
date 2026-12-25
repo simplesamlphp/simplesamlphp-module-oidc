@@ -2163,6 +2163,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             $this->errorResponses[0]['description'],
         );
         $this->assertFalse($response->headers->has('WWW-Authenticate'));
+        $this->assertTrue($response->headers->hasCacheControlDirective('no-store'));
         $this->assertSame([], $this->jsonResponses);
         $this->assertSame([], $this->signedPayloads);
         $this->assertSame(
@@ -2172,6 +2173,38 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             ]],
             $this->logLinesOfLevel($logged, 'error'),
         );
+    }
+
+
+    /**
+     * The credentials of a request are handed out together or not at all: the one signed before the entry of the next
+     * could not be allocated is not.
+     */
+    public function testHandsOutNoCredentialWhenALaterStatusListEntryCanNotBeAllocated(): void
+    {
+        $calls = 0;
+        $this->credentialStatusIssuerMock->method('issueFor')->willReturnCallback(
+            function () use (&$calls): StatusClaim {
+                return ++$calls === 1 ? $this->statusClaim($calls) : throw new StatusListException('list is full');
+            },
+        );
+        $this->vciIssuerIdentityRepositoryMock->expects($this->never())->method('recordUsage');
+
+        $response = $this->issue(proofJwts: ['jwt1', 'jwt2']);
+
+        $this->assertSame(2, $calls);
+        $this->assertCount(1, $this->signedPayloads);
+        $this->assertRefusedWith('server_error', 500);
+        $this->assertSame(500, $response->getStatusCode());
+        $this->assertSame(
+            [
+                'error' => 'server_error',
+                'error_description' => 'Unable to issue a revocable credential at this time.',
+            ],
+            json_decode((string)$response->getContent(), true),
+        );
+        $this->assertSame([], $this->jsonResponses);
+        $this->assertSame([], $this->linkCalls);
     }
 
 
@@ -3558,6 +3591,36 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             ]],
             $this->logLinesOfLevel($logged, 'warning'),
         );
+    }
+
+
+    /**
+     * What the format asks of the configuration is checked before the key proofs are, so the log has its warning by
+     * the time they are looked at.
+     */
+    public function testChecksTheConfigurationForItsFormatBeforeTheKeyProofs(): void
+    {
+        $logged = $this->captureLog();
+        $this->credentialConfiguration = [
+            ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::DcSdJwt->value,
+            ClaimsEnum::Vct->value => 'TestCredentialType',
+        ];
+        $this->validatedProofs = [$this->validatedProof()];
+        $warnings = [];
+        // Beside the validator's stand-in, which answers.
+        $this->openId4VciProofValidatorMock->expects($this->once())->method('validateRequest')->willReturnCallback(
+            function () use ($logged, &$warnings): array {
+                $warnings = array_column($this->logLinesOfLevel($logged, 'warning'), 0);
+
+                return [];
+            },
+        );
+
+        $this->dispatch();
+
+        $this->assertCount(1, $this->signedPayloads);
+        $this->assertCount(1, $warnings);
+        $this->assertStringStartsWith('The vct of a credential configuration is not a URI', $warnings[0]);
     }
 
 

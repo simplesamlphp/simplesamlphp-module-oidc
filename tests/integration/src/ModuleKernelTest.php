@@ -330,9 +330,10 @@ class ModuleKernelTest extends TestCase
 
 
     /**
-     * The Credential Endpoint of a deployment with Verifiable Credentials switched off answers 403, whatever is wrong
-     * with the DID settings, which nobody had a reason to set there. The container builds everything the controller
-     * takes before the controller itself can refuse, so nothing among it may build the DID facade, which reads them.
+     * The Credential Endpoint of a deployment with Verifiable Credentials switched off refuses with its own 403,
+     * whatever is wrong with the DID settings, which nobody had a reason to set there. The container builds everything
+     * the controller takes before the controller itself can refuse, so nothing among it may build the DID facade,
+     * which reads them.
      */
     public function testTheCredentialEndpointIsForbiddenWithoutVciWhateverTheDidSettingsAre(): void
     {

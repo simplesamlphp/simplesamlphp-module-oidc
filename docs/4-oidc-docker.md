@@ -80,11 +80,15 @@ a placeholder, so expect to issue another one.
 
 The document signer names a CRL at
 `http://op.local.stack-dev.cirrusidentity.com/mdoc-crl/`, which the OP container
-serves on port 80 from the mounted `docker/mdoc-crl` directory. A CRL is valid
-for 60 days. To refresh it, run `./docker/generate-dev-certs.sh` again: the OP
-serves the new CRL at once, without a new image or a restart. The script also
-replaces a document signer with less than 30 days left, and says so; rebuild the
-image then.
+serves on port 80 from the mounted `docker/mdoc-crl` directory. The other
+containers of the network reach it there. With Docker Compose, the ports
+published on the host do not serve it: they are the proxy's, which redirects to
+HTTPS, where the OP does not have it.
+
+A CRL is valid for 60 days. To refresh it, run
+`./docker/generate-dev-certs.sh` again: the OP serves the new CRL at once,
+without a new image or a restart. The script also replaces a document signer
+with less than 30 days left, and says so; rebuild the image then.
 
 Do not run the script while you build the image: the build can fail when the active
 document signer changes under it.
