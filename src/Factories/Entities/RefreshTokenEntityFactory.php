@@ -43,7 +43,7 @@ class RefreshTokenEntityFactory
         if (
             !is_string($state['id']) ||
             !is_string($state['expires_at']) ||
-            !is_a($state['access_token'], AccessTokenEntityInterface::class)
+            !$state['access_token'] instanceof AccessTokenEntityInterface
         ) {
             throw OidcServerException::serverError('Invalid Refresh Token state');
         }

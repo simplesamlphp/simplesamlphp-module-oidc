@@ -79,7 +79,7 @@ class AuthCodeEntityFactory
             !is_string($state['scopes']) ||
             !is_string($state['id']) ||
             !is_string($state['expires_at']) ||
-            !is_a($state['client'], ClientEntityInterface::class)
+            !$state['client'] instanceof ClientEntityInterface
         ) {
             throw OidcServerException::serverError('Invalid Auth Code Entity state');
         }
