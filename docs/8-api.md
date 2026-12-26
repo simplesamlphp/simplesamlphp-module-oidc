@@ -176,7 +176,10 @@ an object) is answered with `400` `invalid_request`, since a credential could no
 pre-authorized code grant to populate credential data. The offer's pre-authorized code, and the access token issued
 for it, carry these attributes, and the credentials they buy are issued from them. They are not written to the user
 record: an offer naming an existing user leaves what OpenID Connect releases for that user as it was, and two offers
-naming the same user each issue their own attributes.
+naming the same user each issue their own attributes. For an `mso_mdoc` credential, give each value in the form of its
+data element's type, such as `2001-02-03` for a date: the offer is made whatever the values are, but one of another form
+is left out of the credential, and without a mandatory one the credential is refused (see
+[mdoc credentials](3-oidc-configuration.md#what-an-mdoc-holds)).
 
 #### Response
 

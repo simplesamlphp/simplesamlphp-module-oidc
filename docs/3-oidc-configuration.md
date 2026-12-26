@@ -991,7 +991,9 @@ the VCI screen.
 
 A credential says who issued it in its `iss` claim and which key signed it in its
 `kid` header, and whoever verifies it has to be able to resolve both.
-`OPTION_VCI_ISSUER_IDENTIFIER_MODE` decides how:
+`OPTION_VCI_ISSUER_IDENTIFIER_MODE` decides how, for every format but `mso_mdoc`:
+an mdoc has neither, and names its issuer by the certificate of its
+[document signer](#document-signers-for-mdoc-credentials).
 
 - `did_jwk` (default): `iss` is a `did:jwk` derived from the active signing key
   and `kid` is that DID with the `#0` fragment. The credential carries the key
@@ -1023,8 +1025,9 @@ root certificates, which is required as soon as any key has a chain. Both are
 read from SimpleSAMLphp's certificate directory unless the path is absolute.
 
 What the key signs then carries the chain in its `x5c` header: credentials of
-every format, under whichever mode above, beside the `kid` the mode gives them,
-and Status List Tokens under the `x509` [key profile](#key-profile). The mode
+every format but `mso_mdoc`, which this key does not sign, under whichever mode
+above, beside the `kid` the mode gives them, and Status List Tokens under the
+`x509` [key profile](#key-profile). The mode
 still decides `iss`. A verifier which goes by the certificate has to tie it to the
 issuer, and the plainest way is the `https` mode with a certificate naming the
 issuer URL (a URI subject alternative name) or its host (a DNS one); the
@@ -1046,9 +1049,9 @@ self-signed roots only.
 
 ### Document signers for mdoc credentials
 
-A credential in the mdoc format (`mso_mdoc`) is signed by a document signer: a
-key with a certificate under a root CA of its own, called an IACA. No credential
-configuration can use that format, so these options only prepare for it.
+A credential in the mdoc format (`mso_mdoc`, see
+[mdoc credentials](#mdoc-credentials-mso_mdoc)) is signed by a document signer: a
+key with a certificate under a root CA of its own, called an IACA.
 
 `OPTION_VCI_MDOC_SIGNER_KEY_PAIRS` lists the document signers, in the format of
 `OPTION_VCI_SIGNATURE_KEY_PAIRS`. Each needs a certificate chain
@@ -1081,7 +1084,9 @@ These differ from the keys which sign JWTs in a few ways:
 
 The first entry signs. To replace it, add the new one after it, look at the
 configuration screen, and then move it to the front. A fault in an entry which
-does not sign stops nothing.
+does not sign stops nothing. While there is an `mso_mdoc` credential
+configuration, a missing signer, or a fault in the one which signs, stops the
+issuance of mdoc credentials and the Credential Issuer metadata.
 
 A document signer is validated as the chains above are, and its certificate has to
 be one of the private key. The Verifiable Credential configuration screen also
@@ -1220,7 +1225,8 @@ None of this affects any other configuration. DIIP's requirements are additive,
 so a deployment can offer conformant configurations alongside ones which accept
 inline keys or `did:key` holders.
 
-The credential states which key it is held by in a `cnf` claim, in every format:
+The credential states which key it is held by in a `cnf` claim, in every format
+but `mso_mdoc` (see [mdoc credentials](#mdoc-credentials-mso_mdoc)):
 `cnf.kid` naming the verification method the proof named, or `cnf.jwk` carrying
 the key itself when the proof sent one inline. `credentialSubject.id` is not
 equivalent to it — a verifier checking holder binding reads `cnf`.
@@ -1306,7 +1312,105 @@ credential is valid for at least its lifetime and less than two granularities
 longer, and is never issued already expired, however short the lifetime. The
 granularity is given in weeks, days, hours, minutes or seconds; a month or a
 year has no fixed length to round on and is refused. `PT0S` turns rounding off,
-and credentials then state their times to the second.
+and credentials then state their times to the second. The times of an mdoc are
+rounded to the same granularity, but its lifetime is
+[counted differently](#how-long-an-mdoc-is-valid).
+
+## mdoc credentials (`mso_mdoc`)
+
+A credential configuration with the format `mso_mdoc` issues credentials in the
+mdoc format of ISO/IEC 18013-5 (OpenID4VCI 1.0 Appendix A.2), such as Person
+Identification Data (PID) of the EUDI Wallet. An mdoc is of a document type, and
+holds data elements, each of which has an identifier in a namespace.
+
+### What an mdoc configuration needs
+
+The configuration template describes each of these options, with one example for
+all of them (`MembershipMdoc`):
+
+1. A [document signer](#document-signers-for-mdoc-credentials) and its trust
+   anchors.
+2. The credential configuration itself, with a `doctype`. The `path` of each of
+   its `claims` starts with the namespace and the identifier of the data element.
+3. The types of the data elements which are not text
+   (`OPTION_VCI_MDOC_ELEMENT_TYPES`): integers, booleans, bytes, dates, and
+   arrays and maps of these.
+4. What gives the data elements their values: user attributes
+   (`OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP`), or the issuer
+   itself (`OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS`).
+5. A lifetime under `OPTION_VCI_CREDENTIAL_TTLS`, since an mdoc states until when
+   it is valid.
+
+While the last four don't fit together, the credential configuration is not
+issuable: discovery, authorization, credential offers and issuance fail for every
+configuration, and the configuration overview names the fault. The development
+configuration `docker/ssp/module_oidc.php` has a complete PID.
+
+### What an mdoc holds
+
+- **A user attribute is written only where the configuration describes a claim.**
+  One mapped to anything else has no effect, and the log and the configuration
+  overview say so.
+- **A value has to fit the type of its data element.** An attribute whose value
+  does not, or which has more than one value for a single one, is left out, and
+  the log names the attribute.
+- **A user without a value for a `mandatory` claim is refused the credential**
+  (`credential_request_denied`). So is one for whom there is no data element at
+  all.
+- **A wallet which selects claims gets those and the mandatory ones.** That goes
+  for the data elements of the issuer as well, so describe one which has to be in
+  every credential as a `mandatory` claim.
+
+A data element can state the moment the credential is valid from or until
+(`MdocDerivedDateEnum`). The administrative dates of a PID (`issuance_date` and
+`expiry_date`) can't: they are dates of the PID, which a new credential must not
+move, so take them from an attribute.
+
+In an mdoc which states them, `issuing_country` has to be the country in the
+subject of the document signer's certificate, and `issuing_jurisdiction` its
+state or province, if the subject names one. Where one differs, the log has a
+warning, since a verifier may refuse the credential. A mobile driving licence
+(`org.iso.18013.5.1.mDL`) is then not issued at all.
+
+### Which keys an mdoc can be bound to
+
+An mdoc is always bound to a key of the wallet, which it holds as its device key,
+so the configuration can only have the default binding policy, `ProofBound`. The
+key has to be an EC key on P-256, P-384 or P-521, whichever way the key proof
+names it. The Credential Issuer metadata says so: `cose_key` is the only binding
+method, and a `jwt` proof can be signed with `ES256`, `ES384` or `ES512`.
+
+### How long an mdoc is valid
+
+An mdoc states when it was signed, and from and until when it is valid. The first
+two are the start of the current period of `OPTION_VCI_TIME_CLAIM_GRANULARITY`,
+the start of the day by default. The lifetime is counted from the end of that
+period and rounded up, so that every credential of the period states the same
+times. The configured lifetime is therefore the least a credential is valid for:
+
+| Lifetime | Granularity | Issued on 10 March at 15:00 UTC, valid until |
+| --- | --- | --- |
+| `PT1H` | `P1D` | 12 March, 00:00 UTC |
+| `P1D` | `P1D` | 12 March, 00:00 UTC |
+| `P14D` | `P1D` | 25 March, 00:00 UTC |
+| `PT1H` | `PT1H` | 10 March, 17:00 UTC |
+
+A lifetime in months or years can end up to three days later still, since months
+differ in length.
+
+An mdoc is never valid outside the validity of its document signer's
+certificates, which can make its life shorter than configured. So replace a
+document signer while its certificate has more left than the lifetime and two
+periods. Have its certificates start and end at a whole period, 00:00 UTC by
+default, so that a time cut to theirs is still a rounded one.
+
+### What an mdoc does not have
+
+An mdoc is issued without a status. It can't be revoked or suspended, a
+[Status List pool](#pools) which lists its configuration is refused, and
+[Credential Offer Details](8-api.md#credential-offer-details) doesn't list it. A
+short lifetime is what limits how long a credential which should no longer be
+used is accepted.
 
 ## Key attestations
 
@@ -1849,10 +1953,11 @@ option on.
 - **60-second codes.** An issuance authorization code lives 60 seconds at most
   (FAPI 2.0 section 5.3.2.1; the authorization code lifetime when that is
   shorter).
-- **The holder's key in `cnf.jwk`.** A credential bound to a key names the key
+- **The holder's key in `cnf.jwk`.** A credential bound to a key, other than an
+  mdoc, which always holds the key itself, names the key
   itself, in `cnf.jwk` alone (HAIP section 6.1), a key the proof names by a DID
   verification method too (by its key members, not the document's members
-  about it), and a proof-bound credential configuration advertises `["jwk"]` as
+  about it), and such a proof-bound configuration advertises `["jwk"]` as
   its `cryptographic_binding_methods_supported`, which says how the credential
   is bound. A proof may still name its key by a DID verification method.
 - **No `http` redirect URIs but a native client's loopback one.** An issuance
@@ -1896,13 +2001,17 @@ the profile, and nothing is issued while it does not. It needs:
   `protocol_signature_key_pairs` and `vci_signature_key_pairs`, a key pair kept
   for a rollover included, since every one of them is published;
 - a `scope` in every credential configuration (HAIP section 4.1), and at
-  least one `dc+sd-jwt` configuration;
+  least one `dc+sd-jwt` or `mso_mdoc` configuration;
 - no credential configuration under the `diip_proof_bound`
   [binding policy](#holder-binding-and-the-diip-profile);
-- a certificate chain on the key pair which signs, the first under
+- unless every credential configuration is an `mso_mdoc` one, a certificate
+  chain on the key pair which signs, the first under
   `vci_signature_key_pairs`, and `vci_issuer_trust_anchors_filename` (see
   [Issuer certificates](#issuer-certificates-x5c)), with
   `vci_issuer_identifier_mode` `https`;
+- if any credential configuration is an `mso_mdoc` one, a
+  [document signer](#document-signers-for-mdoc-credentials) and its trust
+  anchors, `vci_mdoc_signer_key_pairs` and `vci_mdoc_trust_anchors_filename`;
 - while status lists are on, the `x509` [key profile](#key-profile) for every
   pool: its own `key_profile`, or `vci_status_list_key_profile` for a pool
   which sets none.
@@ -2508,6 +2617,7 @@ there is nothing you can do about it afterwards. Token Status Lists
 ([draft-ietf-oauth-status-list](https://datatracker.ietf.org/doc/draft-ietf-oauth-status-list/)) are
 what make one revocable: each issued credential carries a `status` claim naming a list and an index
 inside it, and a Relying Party checks the credential by fetching that list.
+[mdoc credentials](#what-an-mdoc-does-not-have) are issued without a status.
 
 The list is one compressed bit array covering many credentials, published as a signed token. That is
 the design's privacy property, and the reason lists are shared rather than per-credential: fetching
@@ -2675,7 +2785,8 @@ retired, which the lifecycle below does only after the last credential in those 
 
 ### Credential expiry
 
-Credentials this module issues do not expire unless you say so:
+Credentials this module issues do not expire unless you say so, except
+[mdoc ones](#how-long-an-mdoc-is-valid), which need a lifetime:
 
 ```php
 ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => [

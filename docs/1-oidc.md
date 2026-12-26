@@ -186,40 +186,43 @@ with the OP as its Authorization Server. What that covers:
   Offers by reference, and offers sent to a wallet's
   `credential_offer_endpoint`; deferred issuance; the Notification Endpoint;
   encrypted Credential Requests and Responses; DPoP nonces; signed Credential
-  Issuer Metadata, and language negotiation of the metadata; the `mso_mdoc`,
+  Issuer Metadata, and language negotiation of the metadata; the
   `ldp_vc` and `jwt_vc_json-ld` formats; the `di_vp` proof type, and the
   `x5c` header of `jwt` proofs (a key proof naming its key by a certificate is
   refused); a key proof's `trust_chain` header (checked for its signing
   algorithm only).
 - **The OpenID4VC High Assurance Interoperability Profile (HAIP 1.0) is
-  supported with `vci_haip` on, for `dc+sd-jwt` credentials.** With the option,
-  issuance requests are held to its request rules (see
+  supported with `vci_haip` on, for `dc+sd-jwt` and `mso_mdoc` credentials.**
+  With the option, issuance requests are held to its request rules (see
   [HAIP 1.0](3-oidc-configuration.md#haip-10-vci_haip)): pushed, in the
   authorization code flow, with PKCE `S256`, from a wallet which authenticates
   at the PAR and token endpoints (with a Wallet Attestation, for wallets
   registered for it), with `http` redirect URIs only from native clients at a
   loopback address and RSA keys of 2048 bits at least, and with 60-second
-  codes; credentials name the holder's key in `cnf.jwk`; the authorization
+  codes; credentials name the holder's key in `cnf.jwk`, or hold it as the
+  device key of an mdoc; the authorization
   endpoint allows no CORS and redirects with 303, for every request; and
   nothing is issued under a configuration the profile can not work with (DPoP
   not required, a credential configuration without a `scope`, a signing key
   without a certificate chain, an RSA key pair shorter than 2048 bits, and the
-  like). Credentials and Status List Tokens carry X.509 (`x5c`) certificate
-  chains. Key attestations, which HAIP leaves to ecosystems to require, can be
+  like). Credentials and Status List Tokens carry X.509 certificate chains
+  (`x5c`, and `x5chain` in an mdoc). Key attestations, which HAIP leaves to
+  ecosystems to require, can be
   required per credential configuration, in a `jwt` proof's `key_attestation`
   header or as an `attestation` proof, with X.509 chains as HAIP section 4.5.1
   has them (see [Key attestations](3-oidc-configuration.md#key-attestations)).
   The OpenID Foundation certifies OpenID4VCI issuers through its HAIP issuer
   test plan, and CI runs it against the conformance image with HAIP on, in both
   its flows, and again with credential configurations requiring key
-  attestations of each proof type; every test which runs passes (see
+  attestations of each proof type and with an mdoc; every test which runs passes
+  (see
   [Conformance testing](#conformance-testing)), which is a test result, not a
   certification. What stays with the deployment: the option and what it
   requires, the web server's TLS (FAPI 2.0 section 5.2, which HAIP applies), and
   limiting a credential's validity, which HAIP recommends (credential lifetimes,
   status lists), and whether a credential configuration requires key
-  attestations. Not implemented: the `mso_mdoc` profile (an issuer needs one of
-  the two), signed metadata and the `haip-vci://` scheme, and the refresh tokens
+  attestations. Not implemented: signed metadata and the `haip-vci://` scheme,
+  and the refresh tokens
   HAIP recommends for credential refresh. The same document lists the gaps,
   H-G1 to H-G11, most of them closed by the option.
 - **Drafts underneath.** `dc+sd-jwt` credentials follow the IETF SD-JWT VC
@@ -315,9 +318,14 @@ Currently implemented OpenID4VCI features:
   Disclosure JWT. A credential states the `vct` its configuration advertises;
   one which is not a URI, the usual form of a collision-resistant name, is
   warned about in the log and the configuration overview.
+  - ISO mdoc (`mso_mdoc`): the format of ISO/IEC 18013-5, for any document type,
+  signed by a document signer. An mdoc always expires, and is issued without a
+  status, so it can't be revoked or suspended. See
+  [mdoc credentials](3-oidc-configuration.md#mdoc-credentials-mso_mdoc).
   - While issuance is enabled, a credential configuration has to be issuable as
   it stands: a format above with what it requires (`vct` for `dc+sd-jwt`,
-  `credential_definition.type` for the other two), and `credential_metadata`
+  `doctype` for `mso_mdoc`, `credential_definition.type` for the other two), and
+  `credential_metadata`
   with one display object for each language and claims descriptions as
   OpenID4VCI 1.0 Appendix B has them (`claims` and `display` at the top level,
   where the pre-final drafts had them, are refused). A configuration which is
@@ -372,7 +380,8 @@ Currently implemented OpenID4VCI features:
   is not verified, so nothing is taken from it. A `trust_chain` header is checked
   for the algorithms of its statements only. Neither changes the key a credential
   is bound to.
-  - Holder binding is stated in a `cnf` claim, in every credential format.
+  - Holder binding is stated in a `cnf` claim, in every credential format but
+  `mso_mdoc`: an mdoc holds the key itself, as its device key.
   - Each credential configuration decides for itself whether a key proof is
   required and which identifier rules apply to it. See
   [Configuration](3-oidc-configuration.md#holder-binding-and-the-diip-profile).
@@ -437,7 +446,8 @@ requires the key proof to name its key in a `kid` header which is an absolute
 applies to the configurations that ask for it and to no others, because DIIP's
 requirements are additive. The rest are not per configuration at all — the
 *issuer's* identity is deployment wide, and a `cnf` claim is emitted by every
-proof-bound configuration rather than only by the DIIP ones.
+proof-bound configuration rather than only by the DIIP ones (except `mso_mdoc`
+ones, whose format is not of the profile and has no such claim).
 
 **Choosing that policy is therefore not by itself a conformant deployment**, and
 neither is any single setting. The profile also places requirements on the
@@ -455,9 +465,11 @@ profile's requirement here is on *checking* `validFrom` and `validUntil`, which
 is a verifier's action and so outside this module's role, but it also recommends
 that issuers set an expiration wherever they can — and
 `OPTION_VCI_CREDENTIAL_TTLS` names no credential configuration until one is
-added, so by default nothing issued carries an expiry. Each format states the
-window in the vocabulary of its own data model: `vc+sd-jwt` uses `validFrom` and
-`validUntil`, `jwt_vc_json` declares the VCDM 1.1 context and so uses
+added, so by default nothing issued carries an expiry (an `mso_mdoc`
+configuration, whose format is not of the profile, is refused without one). Each
+of the other formats states the window in the vocabulary of its own data model:
+`vc+sd-jwt` uses `validFrom` and `validUntil`, `jwt_vc_json` declares the VCDM
+1.1 context and so uses
 `issuanceDate` and `expirationDate`, and `dc+sd-jwt` uses the JWT `nbf`; all
 three carry `exp` once a lifetime is set. A `jwt_vc_json` or `dc+sd-jwt`
 credential will therefore never carry `validUntil`, which is its data model
