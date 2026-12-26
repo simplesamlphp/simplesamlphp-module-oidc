@@ -10,7 +10,9 @@ use SimpleSAML\Module\oidc\Repositories\VciIssuerIdentityRepository;
 use SimpleSAML\Module\oidc\Services\LoggerService;
 use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
 use SimpleSAML\Module\oidc\Utils\Routes;
+use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocIssuingPlace;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerProfile;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
@@ -87,6 +89,8 @@ trait VciOverviewTestTrait
             $mdocSignerResolver ?? $this->createMock(MdocSignerResolver::class),
             new MdocSignerProfile(),
             $keyAttestationVerifier ?? $this->createMock(KeyAttestationVerifier::class),
+            new MdocIssuingPlace(),
+            new AttributeClaimMapper(),
         );
     }
 }

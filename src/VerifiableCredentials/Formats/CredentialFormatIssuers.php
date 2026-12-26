@@ -13,6 +13,7 @@ class CredentialFormatIssuers
 {
     public function __construct(
         protected readonly JwtCredentialFormatIssuer $jwtCredentialFormatIssuer,
+        protected readonly MdocCredentialFormatIssuer $mdocCredentialFormatIssuer,
     ) {
     }
 
@@ -23,8 +24,10 @@ class CredentialFormatIssuers
      */
     public function getFor(string $format): CredentialFormatIssuerInterface
     {
-        if (in_array($format, $this->jwtCredentialFormatIssuer->getFormats(), true)) {
-            return $this->jwtCredentialFormatIssuer;
+        foreach ([$this->jwtCredentialFormatIssuer, $this->mdocCredentialFormatIssuer] as $credentialFormatIssuer) {
+            if (in_array($format, $credentialFormatIssuer->getFormats(), true)) {
+                return $credentialFormatIssuer;
+            }
         }
 
         throw new OpenIdException('Invalid credential format ID.');

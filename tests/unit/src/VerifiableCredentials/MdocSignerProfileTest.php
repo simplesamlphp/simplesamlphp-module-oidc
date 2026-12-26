@@ -150,6 +150,7 @@ class MdocSignerProfileTest extends TestCase
         ?array $issuerInLeaf = null,
         string $notAfter = '2026-03-01 00:00:00',
         ?callable $sign = null,
+        bool $isForDrivingLicences = false,
     ): array {
         $issuerName = $issuer instanceof Name ? $issuer : self::distinguishedName($issuer);
         $root = TBSCertificate::create(
@@ -181,7 +182,36 @@ class MdocSignerProfileTest extends TestCase
         return (new MdocSignerProfile())->findDeviations(new VciCertificateChain(
             new CertificateChain($leaf),
             new CertificateChain($leaf, $factory->fromDer($root->toDER())),
-        ));
+        ), $isForDrivingLicences);
+    }
+
+
+    /**
+     * Only of a signer of mobile driving licences, and only when the extension is there: that it is not is said
+     * whatever is signed.
+     */
+    public function testWantsThePurposeOfDrivingLicencesOfTheirSigner(): void
+    {
+        $deviation = 'Its extended key usage extension does not name the purpose of mobile driving licences ' .
+        '(1.0.18013.5.1.2), which a credential configuration issues.';
+        $names = static fn(string ...$purposes): array => [
+            'extendedKeyUsage' => ExtendedKeyUsageExtension::create(true, ...$purposes),
+        ];
+
+        $this->assertSame([$deviation], $this->deviations($names(self::PURPOSE), isForDrivingLicences: true));
+        $this->assertSame([], $this->deviations($names(self::PURPOSE)));
+        $this->assertSame(
+            [],
+            $this->deviations($names(self::PURPOSE, '1.0.18013.5.1.2'), isForDrivingLicences: true),
+        );
+        $this->assertSame(
+            ['It has no extended key usage extension.'],
+            $this->deviations(['extendedKeyUsage' => null], isForDrivingLicences: true),
+        );
+        $this->assertSame(
+            ['Its extended key usage extension names no purpose.'],
+            $this->deviations($names(), isForDrivingLicences: true),
+        );
     }
 
 

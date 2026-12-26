@@ -29,7 +29,7 @@ class VciCredentialProofTypesTest extends TestCase
         $this->assertFalse($proofTypes->requiresAnyKeyAttestation());
         $this->assertSame(
             ['jwt' => ['proof_signing_alg_values_supported' => self::ALGORITHMS]],
-            $proofTypes->toMetadata(self::ALGORITHMS),
+            $proofTypes->toMetadata(static fn(): array => self::ALGORITHMS),
         );
     }
 
@@ -52,7 +52,7 @@ class VciCredentialProofTypesTest extends TestCase
                     'key_attestations_required' => ['key_storage' => ['iso_18045_high']],
                 ],
             ],
-            $proofTypes->toMetadata(self::ALGORITHMS),
+            $proofTypes->toMetadata(static fn(): array => self::ALGORITHMS),
         );
     }
 
@@ -75,7 +75,7 @@ class VciCredentialProofTypesTest extends TestCase
                 'jwt' => ['proof_signing_alg_values_supported' => self::ALGORITHMS],
                 'attestation' => ['proof_signing_alg_values_supported' => self::ALGORITHMS],
             ],
-            $proofTypes->toMetadata(self::ALGORITHMS),
+            $proofTypes->toMetadata(static fn(): array => self::ALGORITHMS),
         );
     }
 
@@ -94,14 +94,25 @@ class VciCredentialProofTypesTest extends TestCase
         $this->assertSame('{"attestation":{"proof_signing_alg_values_supported":["ES256","RS256"],' .
             '"key_attestations_required":{}},"jwt":{"proof_signing_alg_values_supported":["ES256","RS256"],' .
             '"key_attestations_required":{"user_authentication":["iso_18045_moderate"]}}}', json_encode(
-                $proofTypes->toMetadata(self::ALGORITHMS),
+                $proofTypes->toMetadata(static fn(): array => self::ALGORITHMS),
             ));
 
         // A list with a gap would be a JSON object.
         $this->assertSame(
             '{"attestation":{"proof_signing_alg_values_supported":["ES256","RS256"]}}',
             json_encode(
-                (new VciCredentialProofTypes(['attestation' => null]))->toMetadata([0 => 'ES256', 2 => 'RS256']),
+                (new VciCredentialProofTypes(['attestation' => null]))->toMetadata(
+                    static fn(): array => [0 => 'ES256', 2 => 'RS256'],
+                ),
+            ),
+        );
+
+        // Each has its own algorithms.
+        $this->assertSame(
+            [['attestation'], ['jwt']],
+            array_column(
+                $proofTypes->toMetadata(static fn(VciProofTypeEnum $proofType): array => [$proofType->value]),
+                'proof_signing_alg_values_supported',
             ),
         );
 

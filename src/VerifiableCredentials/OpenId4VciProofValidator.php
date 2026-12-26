@@ -28,6 +28,7 @@ use SimpleSAML\OpenID\Did;
 use SimpleSAML\OpenID\Did\DidDocument;
 use SimpleSAML\OpenID\Did\DidUrl;
 use SimpleSAML\OpenID\Did\ResolvedVerificationMethod;
+use SimpleSAML\OpenID\Exceptions\CoseException;
 use SimpleSAML\OpenID\Exceptions\X509TrustStoreException;
 use SimpleSAML\OpenID\Helpers\Jwk as JwkHelper;
 use SimpleSAML\OpenID\Serializers\JwsSerializerEnum;
@@ -222,6 +223,7 @@ class OpenId4VciProofValidator
      * @param array<array-key,mixed> $requestData
      * @param ?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes $proofTypes The proof
      * types the credential configuration takes, or null for `jwt` proofs without key attestations.
+     * @param bool $areForMdoc Whether the credentials are mdocs, which take fewer keys (enforceDeviceKey()).
      * @return list<?\SimpleSAML\Module\oidc\VerifiableCredentials\Values\ValidatedOpenId4VciProof> One
      * entry per credential the request is to be issued, in the order the proofs arrived, or the order an
      * attestation proof lists its keys in. A null entry means an unbound credential, which only a proofless
@@ -238,6 +240,7 @@ class OpenId4VciProofValidator
         VciCredentialBindingPolicyEnum $bindingPolicy,
         AccessTokenEntity $accessToken,
         ?VciCredentialProofTypes $proofTypes = null,
+        bool $areForMdoc = false,
     ): array {
         if (!$bindingPolicy->requiresKeyProof()) {
             $this->refuseSuppliedProofs($requestData);
@@ -279,6 +282,7 @@ class OpenId4VciProofValidator
                 $bindingPolicy,
                 $proofTypes->getKeyAttestationRequirementsFor($proofType),
                 $isVciHaipEnabled,
+                $areForMdoc,
             ) :
             [
                 $this->validateProof(
@@ -288,6 +292,7 @@ class OpenId4VciProofValidator
                     $didResolutionBudget,
                     $isVciHaipEnabled,
                     $proofTypes,
+                    $areForMdoc,
                 ),
             ];
 
@@ -455,6 +460,7 @@ class OpenId4VciProofValidator
         DidResolutionBudget $didResolutionBudget,
         bool $isVciHaipEnabled = false,
         ?VciCredentialProofTypes $proofTypes = null,
+        bool $isForMdoc = false,
     ): ValidatedOpenId4VciProof {
         try {
             $proof = $this->verifiableCredentials->openId4VciProofFactory()->fromToken($proofJwt);
@@ -465,11 +471,12 @@ class OpenId4VciProofValidator
         }
 
         $requiresKeyAttestation = $proofTypes !== null && $proofTypes->requiresKeyAttestation(VciProofTypeEnum::Jwt);
+        $signingAlgorithms = $this->moduleConfig->getVciProofSigningAlgorithms(VciProofTypeEnum::Jwt, $isForMdoc);
 
         try {
-            $this->validateAlgorithm($proof);
+            $this->validateAlgorithm($proof, $signingAlgorithms);
             $this->refuseNullMembers($proof);
-            $this->validateAttachedJwsHeaders($proof, $proofJwt, $requiresKeyAttestation);
+            $this->validateAttachedJwsHeaders($proof, $proofJwt, $requiresKeyAttestation, $signingAlgorithms);
             $this->validateAudience($proof);
             $this->validateIssuer($proof, $accessToken);
 
@@ -482,9 +489,10 @@ class OpenId4VciProofValidator
             $jwk = $this->enforceCanonicalPublicKey($jwk);
 
             // While issuance follows HAIP, the key is one FAPI 2.0 lets sign with (section 5.4.1): an RSA key of 2048
-            // bits at least. Asked before the signature, which a key that does not fit is not trusted to verify.
-            if ($isVciHaipEnabled) {
-                $this->enforceKeyFitsTheAlgorithm($proof, $jwk);
+            // bits at least. Asked before the signature, which a key that does not fit is not trusted to verify. So for
+            // an mdoc, whose device key goes with one algorithm.
+            if ($isVciHaipEnabled || $isForMdoc) {
+                $this->enforceKeyFitsTheAlgorithm($proof, $jwk, $isVciHaipEnabled);
             }
 
             try {
@@ -505,6 +513,15 @@ class OpenId4VciProofValidator
                 $requiresKeyAttestation,
                 $proofTypes?->getKeyAttestationRequirementsFor(VciProofTypeEnum::Jwt),
             );
+
+            if ($isForMdoc) {
+                $this->enforceDeviceKey($jwk);
+
+                // Of an attestation which is not required nothing is taken, since nobody vouches for what it says.
+                if ($keyAttestation instanceof KeyAttestation && $requiresKeyAttestation) {
+                    $this->enforceDeviceKey($this->getOneAttestedKeyLike($keyAttestation, $jwk));
+                }
+            }
 
             // After the signature, so a nonce is only ever reported on a proof which is otherwise sound.
             $this->validateNonce($proof);
@@ -531,6 +548,7 @@ class OpenId4VciProofValidator
                 $holderJwk,
                 $keyThumbprint,
                 $confirmationJwk,
+                $jwk,
             );
 
             $this->loggerService->debug(
@@ -663,6 +681,7 @@ class OpenId4VciProofValidator
         VciCredentialBindingPolicyEnum $bindingPolicy,
         ?VciKeyAttestationRequirements $requirements,
         bool $isVciHaipEnabled,
+        bool $areForMdoc = false,
     ): array {
         // ModuleConfig refuses the attestation proof type for such a configuration; refused here too, since the keys
         // an attestation carries can be bound no other way.
@@ -679,7 +698,7 @@ class OpenId4VciProofValidator
             $this->keyAttestationVerifier->checkAsSent(
                 $keyAttestationJwt,
                 VciProofTypeEnum::Attestation,
-                $this->advertisedProofSigningAlgorithms(),
+                $this->moduleConfig->getVciProofSigningAlgorithms(VciProofTypeEnum::Attestation, $areForMdoc),
                 true,
             );
             $keyAttestation = $this->keyAttestationVerifier->parse($keyAttestationJwt, VciProofTypeEnum::Attestation);
@@ -719,6 +738,10 @@ class OpenId4VciProofValidator
                     );
                 }
 
+                if ($areForMdoc) {
+                    $this->enforceDeviceKey($attestedKey);
+                }
+
                 // Section 8.3, as validateRequest() has it for proofs, asked here as well so that it comes before
                 // the nonce: a wallet is not sent for a fresh nonce for an attestation which stays refused.
                 $thumbprint = (new JWK($attestedKey))->thumbprint('sha256');
@@ -739,6 +762,8 @@ class OpenId4VciProofValidator
                     null,
                     $attestedKey,
                     $thumbprint,
+                    null,
+                    $attestedKey,
                 );
             }
 
@@ -763,34 +788,78 @@ class OpenId4VciProofValidator
 
 
     /**
+     * Enforces that an mdoc can be bound to a key: an elliptic curve key on P-256, P-384 or P-521, whose own members do
+     * not say it is for something else than signatures (Cose\Factories\CoseKeyFactory::fromHolderJwk()).
+     *
+     * @param array<string,mixed> $jwk
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
-     * @throws \SimpleSAML\OpenID\Exceptions\OpenIdException
      */
-    protected function validateAlgorithm(OpenId4VciProof $proof): void
+    protected function enforceDeviceKey(array $jwk): void
     {
-        // Advertised, not merely usable with the key. A wallet was told which algorithms this issuer
-        // accepts for key proofs, and honouring one it was not told about verifies a signature under
-        // rules nobody published.
-        if (!in_array($proof->getAlgorithm(), $this->advertisedProofSigningAlgorithms(), true)) {
+        try {
+            $this->verifiableCredentials->cose()->coseKeyFactory()->fromHolderJwk($jwk);
+        } catch (CoseException $coseException) {
+            $this->loggerService->warning(
+                'A key can not be the device key of an mdoc credential.',
+                ['error' => $coseException->getMessage()],
+            );
+
             throw new CredentialRequestException(
                 'invalid_proof',
-                'Key proof is signed with an algorithm this issuer does not advertise for key proofs.',
+                'The credential can not be bound to the key: it takes a key for signatures on the curve P-256, P-384 ' .
+                'or P-521.',
             );
         }
     }
 
 
     /**
-     * The algorithms this issuer advertises as `proof_signing_alg_values_supported` for the `jwt` proof type, in
-     * every configuration which takes a key proof (CredentialIssuerMetadataService).
+     * The attested key which is the key given, compared as KeyAttestation::hasAttestedKey() does, by the members which
+     * define it. What else an attested key says of itself is the attester's to say, so it has to be there once: of two
+     * which say different things, neither could be taken for the one which holds.
      *
-     * @return string[]
+     * @param array<string,mixed> $jwk
+     * @return array<string,mixed>
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
+     * @throws \SimpleSAML\OpenID\Exceptions\OpenIdException
      */
-    protected function advertisedProofSigningAlgorithms(): array
+    protected function getOneAttestedKeyLike(KeyAttestation $keyAttestation, array $jwk): array
     {
-        return $this->moduleConfig->getSupportedAlgorithms()
-            ->getSignatureAlgorithmBag()
-            ->getAllNamesUnique();
+        $jwkHelper = $this->verifiableCredentials->helpers()->jwk();
+        $thumbprint = (new JWK($jwkHelper->getRequiredMembers($jwk)))->thumbprint('sha256');
+        $alike = array_values(array_filter(
+            $keyAttestation->getAttestedKeys(),
+            static fn(array $attestedKey): bool =>
+            (new JWK($jwkHelper->getRequiredMembers($attestedKey)))->thumbprint('sha256') === $thumbprint,
+        ));
+
+        if (count($alike) !== 1) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'The key attestation of the key proof has to attest the key of the proof exactly once.',
+            );
+        }
+
+        return $alike[0];
+    }
+
+
+    /**
+     * @param string[] $signingAlgorithms Those this issuer advertises for the proof.
+     * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
+     * @throws \SimpleSAML\OpenID\Exceptions\OpenIdException
+     */
+    protected function validateAlgorithm(OpenId4VciProof $proof, array $signingAlgorithms): void
+    {
+        // Advertised, not merely usable with the key. A wallet was told which algorithms this issuer
+        // accepts for key proofs, and honouring one it was not told about verifies a signature under
+        // rules nobody published.
+        if (!in_array($proof->getAlgorithm(), $signingAlgorithms, true)) {
+            throw new CredentialRequestException(
+                'invalid_proof',
+                'Key proof is signed with an algorithm this issuer does not advertise for key proofs.',
+            );
+        }
     }
 
 
@@ -839,6 +908,7 @@ class OpenId4VciProofValidator
      * the trust anchors to verify a required one against can not be used.
      *
      * @param non-empty-string $proofJwt The proof as it was sent, whose header says what JSON type a member is.
+     * @param string[] $signingAlgorithms Those this issuer advertises for the proof.
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
      * @throws \SimpleSAML\Error\ConfigurationError
      * @throws \SimpleSAML\OpenID\Exceptions\JwsException
@@ -847,6 +917,7 @@ class OpenId4VciProofValidator
         OpenId4VciProof $proof,
         string $proofJwt,
         bool $requiresKeyAttestation,
+        array $signingAlgorithms,
     ): void {
         $keyAttestationJwt = $this->keyAttestationJwtOf($proof);
 
@@ -863,7 +934,7 @@ class OpenId4VciProofValidator
             $this->keyAttestationVerifier->checkAsSent(
                 $keyAttestationJwt,
                 VciProofTypeEnum::Jwt,
-                $this->advertisedProofSigningAlgorithms(),
+                $signingAlgorithms,
                 $requiresKeyAttestation,
             );
 
@@ -899,7 +970,7 @@ class OpenId4VciProofValidator
 
         /** @psalm-suppress MixedAssignment */
         foreach ($trustChain as $entityStatement) {
-            $this->assertSignedWithAnAdvertisedAlgorithm($entityStatement);
+            $this->assertSignedWithAnAdvertisedAlgorithm($entityStatement, $signingAlgorithms);
         }
     }
 
@@ -946,9 +1017,10 @@ class OpenId4VciProofValidator
      * header does not carry the unencoded payload option of RFC 7797 (`b64`), which the openid library refuses
      * of every JWT it parses.
      *
+     * @param string[] $signingAlgorithms
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
      */
-    protected function assertSignedWithAnAdvertisedAlgorithm(mixed $jwt): void
+    protected function assertSignedWithAnAdvertisedAlgorithm(mixed $jwt, array $signingAlgorithms): void
     {
         $algorithm = null;
 
@@ -980,7 +1052,7 @@ class OpenId4VciProofValidator
             }
         }
 
-        if (!in_array($algorithm, $this->advertisedProofSigningAlgorithms(), true)) {
+        if (!in_array($algorithm, $signingAlgorithms, true)) {
             throw new CredentialRequestException(
                 'invalid_proof',
                 'The trust_chain header parameter of the key proof must hold JWTs signed with an algorithm this ' .
@@ -1401,8 +1473,11 @@ class OpenId4VciProofValidator
      * @param array<string,mixed> $jwk
      * @throws \SimpleSAML\Module\oidc\Exceptions\CredentialRequestException
      */
-    protected function enforceKeyFitsTheAlgorithm(OpenId4VciProof $proof, array $jwk): void
-    {
+    protected function enforceKeyFitsTheAlgorithm(
+        OpenId4VciProof $proof,
+        array $jwk,
+        bool $isVciHaipEnabled,
+    ): void {
         try {
             $this->verifiableCredentials->helpers()->jwk()->enforceKeyFitsSignatureAlgorithm(
                 $jwk,
@@ -1417,8 +1492,10 @@ class OpenId4VciProofValidator
 
             throw new CredentialRequestException(
                 'invalid_proof',
-                'The key the proof is to be verified with is not one its algorithm can be used with: credential ' .
-                'issuance following HAIP takes RSA keys of 2048 bits at least.',
+                'The key the proof is to be verified with is not one its algorithm can be used with' .
+                ($isVciHaipEnabled ?
+                ': credential issuance following HAIP takes RSA keys of 2048 bits at least.' :
+                '.'),
             );
         }
     }

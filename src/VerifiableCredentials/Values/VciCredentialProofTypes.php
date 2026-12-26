@@ -104,18 +104,22 @@ class VciCredentialProofTypes
     /**
      * The `proof_types_supported` object of the configuration's metadata (OpenID4VCI 1.0 section 12.2.4).
      *
-     * @param string[] $proofSigningAlgorithms The `proof_signing_alg_values_supported` of every proof type: for
-     * `attestation` the algorithms of the key attestation (Appendix F.3), for `jwt` those of the proof and of a key
-     * attestation it carries (F.1). Published as a JSON array whatever their keys.
+     * @param callable(\SimpleSAML\Module\oidc\Codebooks\VciProofTypeEnum):string[] $proofSigningAlgorithmsOf The
+     * `proof_signing_alg_values_supported` of a proof type: for `attestation` the algorithms of the key attestation
+     * (Appendix F.3), for `jwt` those of the proof and of a key attestation it carries (F.1). Published as a JSON
+     * array whatever their keys.
      * @return array<string,array<string,mixed>> By proof type, one entry for each offered.
      */
-    public function toMetadata(array $proofSigningAlgorithms): array
+    public function toMetadata(callable $proofSigningAlgorithmsOf): array
     {
         $metadata = [];
-        $proofSigningAlgorithms = array_values($proofSigningAlgorithms);
 
         foreach ($this->proofTypes as $proofType => $requirements) {
-            $metadata[$proofType] = [ClaimsEnum::ProofSigningAlgValuesSupported->value => $proofSigningAlgorithms];
+            $metadata[$proofType] = [
+                ClaimsEnum::ProofSigningAlgValuesSupported->value => array_values(
+                    $proofSigningAlgorithmsOf(VciProofTypeEnum::from($proofType)),
+                ),
+            ];
 
             if ($requirements !== null) {
                 $metadata[$proofType][ClaimsEnum::KeyAttestationsRequired->value] = $requirements->toMetadata();

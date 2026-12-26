@@ -14,8 +14,7 @@ use SimpleSAML\OpenID\X509\NameAttribute;
 /**
  * What verifiers of mdoc credentials may refuse in the certificate of a document signer which validates: the checks
  * the OpenID Foundation conformance suite makes of one (ValidateMdocDsCertificateProfile and
- * MdocCertificateProfileChecks, version 5.3.4), but for the extended key usage of mobile driving licences, which
- * depends on the document type.
+ * MdocCertificateProfileChecks, version 5.3.4).
  *
  * What is found is advice for the administrator. A certificate which does not validate, one with a critical extension
  * nobody here knows or an authority key identifier other than its issuer's subject key identifier among them, never
@@ -35,6 +34,9 @@ class MdocSignerProfile
     protected const string OID_KEY_USAGE = '2.5.29.15';
 
     protected const string OID_EXTENDED_KEY_USAGE = '2.5.29.37';
+
+    /** The extended key usage of a certificate mobile driving licences are signed with. */
+    protected const string OID_DRIVING_LICENCE_SIGNER = '1.0.18013.5.1.2';
 
     protected const string OID_AUTHORITY_KEY_IDENTIFIER = '2.5.29.35';
 
@@ -69,9 +71,11 @@ class MdocSignerProfile
     /**
      * What deviates in the signer's certificate, in words for the administrator; empty when nothing does.
      *
+     * @param bool $isForDrivingLicences Whether any of what it signs is a mobile driving licence. No other document
+     * type has an extended key usage this module knows of.
      * @return list<string>
      */
-    public function findDeviations(VciCertificateChain $chain): array
+    public function findDeviations(VciCertificateChain $chain, bool $isForDrivingLicences = false): array
     {
         $leaf = $chain->getLeaf();
         // The validated path has the trust anchor at its end, so the signer is never its last certificate.
@@ -82,7 +86,7 @@ class MdocSignerProfile
             [
                 fn(): array => $this->checkBasics($leaf),
                 fn(): array => $this->checkKeyUsage($leaf->getDetails()),
-                fn(): array => $this->checkExtendedKeyUsage($leaf->getDetails()),
+                fn(): array => $this->checkExtendedKeyUsage($leaf->getDetails(), $isForDrivingLicences),
                 fn(): array => $this->checkOtherExtensions($leaf->getDetails()),
                 fn(): array => $this->checkKeyIdentifiers($leaf->getDetails()),
                 fn(): array => $this->checkSubject($leaf->getDetails(), $issuer?->getDetails()),
@@ -172,7 +176,7 @@ class MdocSignerProfile
      * @return list<string>
      * @throws \SimpleSAML\OpenID\Exceptions\X509Exception
      */
-    protected function checkExtendedKeyUsage(CertificateDetails $details): array
+    protected function checkExtendedKeyUsage(CertificateDetails $details, bool $isForDrivingLicences): array
     {
         $purposes = $details->getExtendedKeyUsageOids();
 
@@ -184,6 +188,14 @@ class MdocSignerProfile
 
         if ($purposes === []) {
             $deviations[] = 'Its extended key usage extension names no purpose.';
+        }
+
+        if ($purposes !== [] && $isForDrivingLicences && !in_array(self::OID_DRIVING_LICENCE_SIGNER, $purposes, true)) {
+            $deviations[] = sprintf(
+                'Its extended key usage extension does not name the purpose of mobile driving licences (%s), which a ' .
+                'credential configuration issues.',
+                self::OID_DRIVING_LICENCE_SIGNER,
+            );
         }
 
         if (!in_array(self::OID_EXTENDED_KEY_USAGE, $details->getCriticalExtensionOids(), true)) {

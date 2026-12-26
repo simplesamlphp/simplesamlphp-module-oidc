@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Services;
 
+use Iterator;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -18,15 +19,16 @@ use SimpleSAML\Module\oidc\Services\CredentialIssuerMetadataService;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocSigner;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
-use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmBag;
 use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
+use SimpleSAML\OpenID\Cose\CoseAlgorithmEnum;
 use SimpleSAML\OpenID\Did;
-use SimpleSAML\OpenID\SupportedAlgorithms;
 use SimpleSAML\OpenID\ValueAbstracts\KeyPair;
 use SimpleSAML\OpenID\ValueAbstracts\SignatureKeyPair;
 use SimpleSAML\OpenID\ValueAbstracts\SignatureKeyPairBag;
@@ -80,6 +82,8 @@ class CredentialIssuerMetadataServiceTest extends TestCase
 
     protected MockObject $keyAttestationVerifierMock;
 
+    protected MockObject $mdocSignerResolverMock;
+
     protected SignatureKeyPairBag $vciSignatureKeyPairBag;
 
     protected VciCredentialProofTypes $proofTypes;
@@ -101,6 +105,13 @@ class CredentialIssuerMetadataServiceTest extends TestCase
 
     protected bool $isVciHaipEnabled = false;
 
+    protected bool $isAnyCredentialSignedAsJwt = true;
+
+    /**
+     * @var ?array<string,array<string,mixed>> Those of credentialConfigurations() while null.
+     */
+    protected ?array $credentialConfigurations = null;
+
 
     protected function setUp(): void
     {
@@ -115,6 +126,7 @@ class CredentialIssuerMetadataServiceTest extends TestCase
         $this->didMock = $this->createMock(Did::class);
         $this->didFactoryMock = $this->createMock(DidFactory::class);
         $this->vciCertificateChainResolverMock = $this->createMock(VciCertificateChainResolver::class);
+        $this->mdocSignerResolverMock = $this->createMock(MdocSignerResolver::class);
         $this->keyAttestationVerifierMock = $this->createMock(KeyAttestationVerifier::class);
 
         $this->didMock->method('supportedMethods')
@@ -130,7 +142,7 @@ class CredentialIssuerMetadataServiceTest extends TestCase
         $this->moduleConfigMock->method('getLogoUri')->willReturnCallback(fn(): ?string => $this->logoUri);
         $this->moduleConfigMock->method('getVciHaipEnabled')->willReturnCallback(fn(): bool => $this->isVciHaipEnabled);
         $this->moduleConfigMock->method('getVciCredentialConfigurationsSupported')
-            ->willReturn($this->credentialConfigurations());
+            ->willReturnCallback(fn(): array => $this->credentialConfigurations ?? $this->credentialConfigurations());
         $this->moduleConfigMock->method('getVciCredentialBindingPolicyFor')
             ->willReturnCallback(fn(): VciCredentialBindingPolicyEnum => $this->bindingPolicy);
         $this->moduleConfigMock->method('getVciCredentialProofTypesFor')
@@ -148,15 +160,13 @@ class CredentialIssuerMetadataServiceTest extends TestCase
             ->willReturnCallback(fn(): SignatureKeyPair => $this->vciSignatureKeyPairBag->getFirstOrFail());
 
         // What a wallet may sign its key proof with is a different list from what this issuer signs
-        // credentials with: every algorithm this deployment can verify, deduplicated. A real bag, with a
-        // repeat in it, so that the deduplication is what is asserted rather than assumed.
-        $supportedAlgorithmsMock = $this->createMock(SupportedAlgorithms::class);
-        $supportedAlgorithmsMock->method('getSignatureAlgorithmBag')->willReturn(new SignatureAlgorithmBag(
-            SignatureAlgorithmEnum::ES256,
-            SignatureAlgorithmEnum::RS256,
-            SignatureAlgorithmEnum::ES256,
-        ));
-        $this->moduleConfigMock->method('getSupportedAlgorithms')->willReturn($supportedAlgorithmsMock);
+        // credentials with, and depends on the type of the proof and on the format.
+        $this->moduleConfigMock->method('getVciProofSigningAlgorithms')->willReturnCallback(
+            static fn(VciProofTypeEnum $proofType, bool $isForMdoc): array =>
+            $isForMdoc && $proofType === VciProofTypeEnum::Jwt ? ['ES256'] : ['ES256', 'RS256'],
+        );
+        $this->moduleConfigMock->method('isAnyVciCredentialSignedAsJwt')
+            ->willReturnCallback(fn(): bool => $this->isAnyCredentialSignedAsJwt);
 
         $this->routesMock->method('urlCredentialIssuerCredential')->willReturn(self::CREDENTIAL_ENDPOINT);
         $this->routesMock->method('urlCredentialIssuerNonce')->willReturn(self::NONCE_ENDPOINT);
@@ -199,6 +209,7 @@ class CredentialIssuerMetadataServiceTest extends TestCase
             $this->didFactoryMock,
             $this->vciCertificateChainResolverMock,
             $this->keyAttestationVerifierMock,
+            $this->mdocSignerResolverMock,
         );
     }
 
@@ -425,7 +436,7 @@ class CredentialIssuerMetadataServiceTest extends TestCase
             $configuration[ClaimsEnum::CryptographicBindingMethodsSupported->value],
         );
         // The proof algorithms are what this deployment can verify, not what it signs with - so both
-        // configured algorithms, once each, rather than the active key's alone.
+        // configured algorithms rather than the active key's alone.
         $this->assertSame(
             [
                 VciProofTypeEnum::Jwt->value => [
@@ -973,6 +984,105 @@ class CredentialIssuerMetadataServiceTest extends TestCase
 
         $this->expectException(ConfigurationError::class);
         $this->expectExceptionMessage('No key attestation trust anchors.');
+
+        $this->sut()->getMetadata();
+    }
+
+
+    /**
+     * An mdoc is signed by the document signer, with a COSE algorithm, and holds a COSE Key, whatever the key proof
+     * named it by. The other format beside it is described as ever.
+     *
+     * @throws \JsonException
+     */
+    #[DataProvider('mdocProvider')]
+    public function testDescribesAnMdocByItsDocumentSignerAndCoseKeys(
+        CoseAlgorithmEnum $algorithm,
+        string $signingAlgorithms,
+        bool $isVciHaipEnabled,
+    ): void {
+        $this->isVciHaipEnabled = $isVciHaipEnabled;
+        $this->proofTypes = new VciCredentialProofTypes(['jwt' => null, 'attestation' => null]);
+        $this->credentialConfigurations = [
+            'Mdoc' => [
+                ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::MsoMdoc->value,
+                'doctype' => 'org.example.1.document',
+            ],
+            ...$this->credentialConfigurations(),
+        ];
+        $signerMock = $this->createMock(MdocSigner::class);
+        $signerMock->method('getAlgorithm')->willReturn($algorithm);
+        $this->mdocSignerResolverMock->expects($this->once())->method('resolveActive')->willReturn($signerMock);
+
+        /** @var array<string,array<string,mixed>> $configurations */
+        $configurations = $this->publishedMetadata()[ClaimsEnum::CredentialConfigurationsSupported->value];
+
+        $this->assertSame(
+            '{"format":"mso_mdoc","doctype":"org.example.1.document","credential_signing_alg_values_supported":' .
+            $signingAlgorithms . ',"cryptographic_binding_methods_supported":["cose_key"],' .
+            '"proof_types_supported":{"jwt":{"proof_signing_alg_values_supported":["ES256"]},' .
+            '"attestation":{"proof_signing_alg_values_supported":["ES256","RS256"]}}}',
+            json_encode($configurations['Mdoc'], JSON_THROW_ON_ERROR),
+        );
+        $other = $configurations[self::CONFIGURATION_ID];
+        $this->assertSame(['ES256'], $other[ClaimsEnum::CredentialSigningAlgValuesSupported->value]);
+        $this->assertContains('jwk', $other[ClaimsEnum::CryptographicBindingMethodsSupported->value]);
+        $this->assertSame(
+            '{"jwt":{"proof_signing_alg_values_supported":["ES256","RS256"]},' .
+            '"attestation":{"proof_signing_alg_values_supported":["ES256","RS256"]}}',
+            json_encode($other[ClaimsEnum::ProofTypesSupported->value], JSON_THROW_ON_ERROR),
+        );
+    }
+
+
+    public static function mdocProvider(): Iterator
+    {
+        yield 'ES256' => [CoseAlgorithmEnum::ES256, '[-7,-9]', false];
+        yield 'ES384, following HAIP' => [CoseAlgorithmEnum::ES384, '[-35,-51]', true];
+    }
+
+
+    /**
+     * The keys which sign JWTs, their certificates and the DID settings are no business of an mdoc.
+     */
+    public function testLooksAtNothingOnlyJwtsNeedWhileOnlyMdocsAreIssued(): void
+    {
+        $this->isAnyCredentialSignedAsJwt = false;
+        $this->credentialConfigurations = [
+            'Mdoc' => [ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::MsoMdoc->value],
+        ];
+        $signerMock = $this->createMock(MdocSigner::class);
+        $signerMock->method('getAlgorithm')->willReturn(CoseAlgorithmEnum::ES256);
+        $this->mdocSignerResolverMock->method('resolveActive')->willReturn($signerMock);
+        $this->vciCertificateChainResolverMock->expects($this->never())->method('resolveFor');
+        $this->didFactoryMock->expects($this->never())->method('build');
+
+        $this->assertArrayHasKey(
+            'Mdoc',
+            $this->sut()->getMetadata()[ClaimsEnum::CredentialConfigurationsSupported->value],
+        );
+    }
+
+
+    public function testPublishesNothingWhileTheDocumentSignerCanNotBeUsed(): void
+    {
+        $this->credentialConfigurations = [
+            ...$this->credentialConfigurations(),
+            'Mdoc' => [ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::MsoMdoc->value],
+        ];
+        $this->mdocSignerResolverMock->method('resolveActive')
+            ->willThrowException(new ConfigurationError('No document signer.'));
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('No document signer.');
+
+        $this->sut()->getMetadata();
+    }
+
+
+    public function testAsksForNoDocumentSignerWhileNoMdocIsIssued(): void
+    {
+        $this->mdocSignerResolverMock->expects($this->never())->method('resolveActive');
 
         $this->sut()->getMetadata();
     }

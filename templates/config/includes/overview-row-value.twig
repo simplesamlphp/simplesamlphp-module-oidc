@@ -156,6 +156,11 @@
                     {% endif %}
                 {% endif %}
 
+                {% if credentialConfiguration.doctype is not null %}
+                    <br>
+                    <small>{{ 'Document type (doctype)'|trans }}: <code>{{ credentialConfiguration.doctype }}</code></small>
+                {% endif %}
+
                 {% if credentialConfiguration.displayNames is not empty %}
                     <br>
                     <small>

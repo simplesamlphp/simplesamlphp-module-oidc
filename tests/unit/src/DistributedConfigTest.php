@@ -120,4 +120,50 @@ class DistributedConfigTest extends TestCase
             'vci' => [ModuleConfig::OPTION_VCI_SIGNATURE_KEY_PAIRS],
         ];
     }
+
+
+    /**
+     * The sample of an mdoc is spread over the options it needs, so that nothing else tells when one of its parts no
+     * longer goes with the others.
+     *
+     * @throws \Exception
+     */
+    public function testTheCommentedMdocSampleCanBeIssuedAsItStands(): void
+    {
+        $id = 'MembershipMdoc';
+        $source = (string)file_get_contents(dirname(__DIR__, 3) . '/config/module_oidc.php.dist');
+
+        foreach ([4 => 'ModuleConfig::OPTION_VCI_MDOC_\w+', 8 => "'" . $id . "'"] as $indentation => $key) {
+            $source = (string)preg_replace_callback(
+                '~^// {' . $indentation . '}' . $key . ' => \[$.*?^// {' . $indentation . '}\],$~ms',
+                static fn(array $matches): string => (string)preg_replace('~^//~m', '', $matches[0]),
+                $source,
+            );
+        }
+
+        $file = (string)tempnam(sys_get_temp_dir(), 'oidc');
+        file_put_contents($file, $source);
+
+        try {
+            require $file;
+        } finally {
+            unlink($file);
+        }
+
+        /** @var array<string,mixed> $config */
+        $this->assertCount(1, (array)$config[ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS]);
+        $moduleConfig = new ModuleConfig(
+            overrides: [...$config, ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => [$id => 'P1Y']],
+        );
+        $configuration = $moduleConfig->getVciCredentialConfiguration($id);
+
+        $this->assertIsArray($configuration);
+        $this->assertNull($moduleConfig->findFaultInVciCredentialConfiguration($id, $configuration));
+        $writes = $moduleConfig->getVciMdocWritesFor($id);
+        $this->assertCount(6, $writes);
+
+        foreach ($writes as $write) {
+            $this->assertTrue($write->isEffective(), implode(' ', $write->getLocation()));
+        }
+    }
 }

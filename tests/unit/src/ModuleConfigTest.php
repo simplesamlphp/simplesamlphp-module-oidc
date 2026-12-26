@@ -7,6 +7,7 @@ namespace SimpleSAML\Test\Module\oidc\unit;
 use DateInterval;
 use DateMalformedIntervalStringException;
 use Defuse\Crypto\Key;
+use Iterator;
 use Jose\Component\Core\JWK;
 use Memcached;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
@@ -34,6 +35,7 @@ use SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException;
 use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
 use SimpleSAML\Module\oidc\Utils\ResponseTypeGrantTypeCorrespondence;
 use SimpleSAML\Module\oidc\ValueAbstracts\IntrospectionUpstream;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocWrite;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements;
 use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum;
@@ -4501,7 +4503,7 @@ class ModuleConfigTest extends TestCase
     {
         $of = 'Verifiable Credential configuration [TestCredential]';
         $notAnObject = $of . ' is not an object of credential configuration parameters.';
-        $noFormat = $of . ' has no format this issuer issues (jwt_vc_json, dc+sd-jwt, vc+sd-jwt).';
+        $noFormat = $of . ' has no format this issuer issues (jwt_vc_json, dc+sd-jwt, vc+sd-jwt, mso_mdoc).';
         $noVct = $of . ' has no vct, which its format requires';
         $noType = $of . ' has no credential_definition.type, which its format requires';
         $sdJwtVc = [ClaimsEnum::Format->value => 'dc+sd-jwt', ClaimsEnum::Vct->value => 'urn:example:Test'];
@@ -4521,7 +4523,7 @@ class ModuleConfigTest extends TestCase
             'not an array' => ['dc+sd-jwt', $notAnObject],
             'a list' => [[[ClaimsEnum::Format->value => 'dc+sd-jwt']], $notAnObject],
             'no format' => [[], $noFormat],
-            'a format this issuer does not issue' => [[ClaimsEnum::Format->value => 'mso_mdoc'], $noFormat],
+            'a format this issuer does not issue' => [[ClaimsEnum::Format->value => 'ldp_vc'], $noFormat],
             'a format in a list' => [[ClaimsEnum::Format->value => ['dc+sd-jwt']], $noFormat],
             'a format of another letter case' => [[ClaimsEnum::Format->value => 'DC+SD-JWT'], $noFormat],
             'dc+sd-jwt without a vct' => [[ClaimsEnum::Format->value => 'dc+sd-jwt'], $noVct],
@@ -6907,8 +6909,7 @@ class ModuleConfigTest extends TestCase
                     ],
                 ],
                 [],
-                'No credential configuration issues SD-JWT VCs (format "dc+sd-jwt"), the credential format of ' .
-                'HAIP 1.0 this module issues.',
+                'No credential configuration has a credential format of HAIP 1.0 ("dc+sd-jwt", "mso_mdoc").',
             ],
             'a configuration under the DIIP binding policy' => [
                 [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => ['Pid' => 'diip_proof_bound']],
@@ -8586,5 +8587,410 @@ class ModuleConfigTest extends TestCase
         $sut = $this->sut(overrides: [ModuleConfig::OPTION_TIMESTAMP_VALIDATION_LEEWAY => 'PT4H']);
 
         $this->assertSame(4 * 3600, $sut->getMaxTimestampValidationLeewaySeconds());
+    }
+
+
+    protected const string MDOC_NAMESPACE = 'org.example.1';
+
+
+    /**
+     * One which can be issued, with what a case changes. A change to null takes the option out.
+     *
+     * @param array<string,mixed> $configuration
+     * @param array<string,mixed> $options
+     */
+    protected function sutWithMdocConfiguration(array $configuration = [], array $options = []): ModuleConfig
+    {
+        $claim = static fn(string ...$path): array => [ClaimsEnum::Path->value => [self::MDOC_NAMESPACE, ...$path]];
+
+        return $this->sut(overrides: array_filter([
+            ...$this->withCredentialConfigurations(['Mdoc' => array_filter([
+                ClaimsEnum::Format->value => 'mso_mdoc',
+                'doctype' => 'org.example.1.document',
+                ClaimsEnum::CredentialMetadata->value => [ClaimsEnum::Claims->value => [
+                    [...$claim('family_name'), ClaimsEnum::Mandatory->value => true],
+                    $claim('nationality'),
+                    $claim('place'),
+                    $claim('authority'),
+                ]],
+                ...$configuration,
+            ], static fn(mixed $value): bool => $value !== null)]),
+            ModuleConfig::OPTION_VCI_ENABLED => true,
+            ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['Mdoc' => 'P30D'],
+            ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => ['Mdoc' => [
+                ['sn' => [self::MDOC_NAMESPACE, 'family_name']],
+                ['c' => [self::MDOC_NAMESPACE, 'nationality']],
+                ['l' => [self::MDOC_NAMESPACE, 'place', 'locality']],
+            ]],
+            ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => ['Mdoc' => [self::MDOC_NAMESPACE => [
+                'nationality' => ['tstr'],
+                'place' => ['locality' => 'tstr'],
+            ]]],
+            ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => ['Mdoc' => [self::MDOC_NAMESPACE => [
+                'authority' => 'Example',
+            ]]],
+            ...$options,
+        ], static fn(mixed $value): bool => $value !== null));
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testAcceptsAnMdocConfigurationWhichCanBeIssuedAsItStands(): void
+    {
+        $sut = $this->sutWithMdocConfiguration();
+
+        $this->assertArrayHasKey('Mdoc', $sut->getVciScopes());
+        $this->assertSame(
+            [
+                [self::MDOC_NAMESPACE, 'family_name'],
+                [self::MDOC_NAMESPACE, 'nationality'],
+                [self::MDOC_NAMESPACE, 'place', 'locality'],
+                [self::MDOC_NAMESPACE, 'authority'],
+            ],
+            array_map(static fn(MdocWrite $write): array => $write->getLocation(), $sut->getVciMdocWritesFor('Mdoc')),
+        );
+    }
+
+
+    /**
+     * A jwt proof for an mdoc is signed with what becomes its device key. An attestation proof is signed by whoever
+     * attests the keys.
+     *
+     * @throws \Exception
+     */
+    public function testTakesKeyProofsSignedWithTheAlgorithmsOfTheFormat(): void
+    {
+        $sut = $this->sut();
+        $all = ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'EdDSA'];
+
+        $this->assertSame(['ES256', 'ES384', 'ES512'], $sut->getVciProofSigningAlgorithms(VciProofTypeEnum::Jwt, true));
+        $this->assertSame($all, $sut->getVciProofSigningAlgorithms(VciProofTypeEnum::Attestation, true));
+        $this->assertSame($all, $sut->getVciProofSigningAlgorithms(VciProofTypeEnum::Jwt, false));
+        $this->assertSame($all, $sut->getVciProofSigningAlgorithms(VciProofTypeEnum::Attestation, false));
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testTellsWhetherAnyCredentialIsSignedAsAJwt(): void
+    {
+        $mdoc = [ClaimsEnum::Format->value => 'mso_mdoc'];
+        $sdJwt = [ClaimsEnum::Format->value => 'dc+sd-jwt'];
+        $isAny = fn(array $configurations): bool => $this->sut(
+            overrides: $this->withCredentialConfigurations($configurations),
+        )->isAnyVciCredentialSignedAsJwt();
+
+        $this->assertFalse($isAny(['Mdoc' => $mdoc, 'Other' => $mdoc]));
+        $this->assertTrue($isAny(['Mdoc' => $mdoc, 'Other' => $sdJwt]));
+        $this->assertTrue($isAny(['Other' => $sdJwt]));
+    }
+
+
+    /**
+     * An mdoc needs a document signer and its trust anchors, and nothing of the key which signs JWTs. Beside a
+     * credential which is signed as a JWT is, that needs all it ever did.
+     *
+     * @param list<string> $formats
+     * @param list<string> $without
+     * @param list<string> $faults What each has in it.
+     * @throws \Exception
+     */
+    #[DataProvider('haipFormatsProvider')]
+    public function testHoldsEachFormatToWhatHaipWantsOfIt(array $formats, array $without, array $faults): void
+    {
+        $configurations = [];
+
+        foreach ($formats as $format) {
+            $configurations[$format] = ['format' => $format, 'scope' => $format];
+        }
+
+        $found = $this->sutMeetingHaip(
+            [
+                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => $configurations,
+                ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => [[]],
+                ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME => 'oidc_module.crt',
+                ...(in_array(ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME, $without, true) ?
+                [ModuleConfig::OPTION_VCI_SIGNATURE_KEY_PAIRS => [$this->vciSignatureKeyPairEntry()]] :
+                []),
+            ],
+            $without,
+        )->findVciHaipConfigurationFaults();
+
+        $this->assertCount(count($faults), $found);
+
+        foreach ($faults as $position => $fault) {
+            $this->assertStringContainsString($fault, $found[$position]);
+        }
+    }
+
+
+    public static function haipFormatsProvider(): Iterator
+    {
+        $jwtSigner = [
+            ModuleConfig::KEY_CERTIFICATE_CHAIN_FILENAME,
+            ModuleConfig::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME,
+            ModuleConfig::OPTION_VCI_ISSUER_IDENTIFIER_MODE,
+        ];
+        $jwtSignerFaults = [
+            'has no certificate chain',
+            'set "vci_issuer_trust_anchors_filename"',
+            'set "vci_issuer_identifier_mode" to "https"',
+        ];
+        $documentSigner = [
+            ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+            ModuleConfig::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
+        ];
+        $documentSignerFaults = ['set "vci_mdoc_signer_key_pairs"', 'set "vci_mdoc_trust_anchors_filename"'];
+
+        yield 'an mdoc' => [['mso_mdoc'], $jwtSigner, []];
+        yield 'an mdoc without its signer' => [['mso_mdoc'], $documentSigner, $documentSignerFaults];
+        yield 'an SD-JWT VC' => [['dc+sd-jwt'], $documentSigner, []];
+        yield 'an SD-JWT VC without its signer' => [['dc+sd-jwt'], $jwtSigner, $jwtSignerFaults];
+        yield 'both' => [['dc+sd-jwt', 'mso_mdoc'], [], []];
+        yield 'both, without a signer' => [
+            ['dc+sd-jwt', 'mso_mdoc'],
+            [...$jwtSigner, ...$documentSigner],
+            [$jwtSignerFaults[0], $jwtSignerFaults[1], ...$documentSignerFaults, $jwtSignerFaults[2]],
+        ];
+        yield 'an mdoc beside a format which is not one of HAIP' => [
+            ['mso_mdoc', 'jwt_vc_json'],
+            $jwtSigner,
+            $jwtSignerFaults,
+        ];
+        yield 'nothing' => [
+            [],
+            $jwtSigner,
+            ['No credential configuration has a credential format of HAIP 1.0', ...$jwtSignerFaults],
+        ];
+    }
+
+
+    /**
+     * What is configured for a configuration there is none of has no effect, also where nothing else is an mdoc.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('mdocOptionsWithoutAnMdocConfigurationProvider')]
+    public function testRefusesMdocOptionsWithoutAnMdocConfiguration(string $option, mixed $value, string $reason): void
+    {
+        $sut = $this->sut(overrides: [
+            ...$this->withCredentialConfigurations(['Other' => $this->issuableCredentialConfiguration()]),
+            ModuleConfig::OPTION_VCI_ENABLED => true,
+            $option => $value,
+        ]);
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage($reason);
+
+        $sut->getVciScopes();
+    }
+
+
+    public static function mdocOptionsWithoutAnMdocConfigurationProvider(): Iterator
+    {
+        $dataElements = [self::MDOC_NAMESPACE => ['a' => 'tstr']];
+
+        foreach (
+            [ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES, ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS] as $option
+        ) {
+            yield $option . ' for a configuration in another format' => [
+                $option,
+                ['Other' => $dataElements],
+                'Option "' . $option . '" has an entry for "Other", which is not a credential configuration with the ' .
+                'format "mso_mdoc"',
+            ];
+            yield $option . ' for a configuration there is none of' => [
+                $option,
+                ['Mdoc' => $dataElements],
+                'Option "' . $option . '" has an entry for "Mdoc"',
+            ];
+            yield $option . ' which is no map' => [$option, 'tstr', 'Option "' . $option . '" is not a map'];
+        }
+    }
+
+
+    /**
+     * The checks do not depend on there being any metadata of the claims, or any mandatory one.
+     *
+     * @param array<string,mixed> $configuration
+     * @param array<string,mixed> $options
+     * @throws \Exception
+     */
+    #[DataProvider('unusableMdocConfigurationProvider')]
+    public function testRefusesAnMdocConfigurationWhichCanNotBeIssuedAsItStands(
+        array $configuration,
+        array $options,
+        string $reason,
+    ): void {
+        $sut = $this->sutWithMdocConfiguration($configuration, $options);
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage($reason);
+
+        $sut->getVciScopes();
+    }
+
+
+    public static function unusableMdocConfigurationProvider(): Iterator
+    {
+        $of = 'Verifiable Credential configuration [Mdoc]';
+        $noDocType = $of . ' has no doctype, which its format requires';
+        $claims = static fn(array ...$claims): array => [
+            ClaimsEnum::CredentialMetadata->value => [ClaimsEnum::Claims->value => $claims],
+        ];
+        $path = static fn(string|int|null ...$path): array => [
+            ClaimsEnum::Path->value => [self::MDOC_NAMESPACE, ...$path],
+        ];
+        $mandatory = [ClaimsEnum::Mandatory->value => true];
+        $noClaims = [ClaimsEnum::CredentialMetadata->value => null];
+
+        yield 'no doctype' => [['doctype' => null], [], $noDocType];
+        yield 'an empty doctype' => [['doctype' => ''], [], $noDocType];
+        yield 'a doctype which is not UTF-8' => [['doctype' => "\xff"], [], $noDocType];
+        yield 'a vct' => [[ClaimsEnum::Vct->value => 'urn:example:Test'], [], $of . ' has vct, which names'];
+        yield 'a credential definition' => [
+            [ClaimsEnum::CredentialDefinition->value => [ClaimsEnum::Type->value => ['Test']]],
+            [],
+            $of . ' has credential_definition, which names',
+        ];
+        yield 'a claim which is no path into an mdoc' => [
+            $claims([ClaimsEnum::Path->value => ['family_name']]),
+            [],
+            'has no path which is a claims path pointer into an mdoc',
+        ];
+        yield 'nothing to write' => [
+            $noClaims,
+            [ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => null],
+            $of . ' puts nothing into its credentials',
+        ];
+        yield 'a mandatory claim nothing gives' => [
+            $claims([...$path('given_name'), ...$mandatory]),
+            [],
+            'The claim ["org.example.1","given_name"] of ' . $of . ' is described, but nothing can put it',
+        ];
+        yield 'an optional claim nothing gives' => [
+            $claims($path('given_name')),
+            [],
+            'The claim ["org.example.1","given_name"] of ' . $of . ' is described, but nothing can put it',
+        ];
+        yield 'every item of text' => [
+            $claims($path('family_name'), $path('authority', null)),
+            [],
+            'The claim ["org.example.1","authority",null] of ' . $of . ' is described, but nothing can put it',
+        ];
+        // It covers no write, and a data element of the issuer's beside it must not hide that.
+        yield 'one item of an attribute alone' => [
+            $claims($path('nationality', 0)),
+            [],
+            'The claim ["org.example.1","nationality",0] of ' . $of . ' is described, but nothing can put it',
+        ];
+        yield 'an optional claim around a mandatory one' => [
+            $claims($path('place'), [...$path('place', 'locality'), ...$mandatory]),
+            [],
+            'The claim ["org.example.1","place"] of ' . $of . ' is not marked mandatory, but what a mandatory claim',
+        ];
+        yield 'a mapping which can not be used' => [
+            [],
+            [ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => ['Mdoc' => [['sn' => ['sn']]]]],
+            'The attribute "sn" is mapped to what is not a path into an mdoc',
+        ];
+        yield 'types for another configuration' => [
+            [],
+            [ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => ['Mdoc ' => []]],
+            'Option "vci_mdoc_element_types" has an entry for "Mdoc ", which is not a credential configuration with',
+        ];
+        yield 'data elements for another configuration' => [
+            [],
+            [ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => ['Other' => []]],
+            'Option "vci_mdoc_issuer_data_elements" has an entry for "Other", which is not a credential configuration',
+        ];
+        yield 'types which are no map' => [
+            [],
+            [ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => 'tstr'],
+            'Option "vci_mdoc_element_types" is not a map of credential configuration ids',
+        ];
+        yield 'no lifetime' => [
+            [],
+            [ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => null],
+            $of . ' has no lifetime, and an mdoc states until when it is valid',
+        ];
+
+        foreach (['proofless', 'diip_proof_bound'] as $bindingPolicy) {
+            yield 'the binding policy ' . $bindingPolicy => [
+                [],
+                [ModuleConfig::OPTION_VCI_CREDENTIAL_BINDING_POLICIES => ['Mdoc' => $bindingPolicy]],
+                $of . ' has the binding policy "' . $bindingPolicy . '"',
+            ];
+        }
+
+        foreach ([true, false] as $isEnabled) {
+            yield 'a Status List pool, with Status Lists turned ' . ($isEnabled ? 'on' : 'off') => [
+                [],
+                [
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_ENABLED => $isEnabled,
+                    ModuleConfig::OPTION_VCI_STATUS_LIST_POOLS => ['first' => self::haipPool(['Mdoc'])],
+                ],
+                $of . ' is listed in a Status List pool',
+            ];
+        }
+    }
+
+
+    /**
+     * It is read for the configuration overview and the Status List jobs too, where no configuration is checked.
+     *
+     * @throws \Exception
+     */
+    public function testRefusesAStatusListPoolOfAnMdocConfiguration(): void
+    {
+        $sut = $this->sutWithMdocConfiguration([], [
+            ModuleConfig::OPTION_VCI_STATUS_LIST_POOLS => ['first' => self::haipPool(['Mdoc'])],
+        ]);
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage('Status List pool "first" lists the credential configuration "Mdoc", whose mdoc');
+
+        $sut->getVciStatusListPoolBag();
+    }
+
+
+    /**
+     * A wallet may ask for what there is not. It may not take text for an array.
+     *
+     * @throws \Exception
+     */
+    #[DataProvider('mdocClaimPathProvider')]
+    public function testTellsWhetherAClaimPathIsInTheShapeOfAnMdoc(array $path, bool $isInShape): void
+    {
+        $sut = $this->sutWithMdocConfiguration([], [
+            ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => ['Mdoc' => [
+                ['sn' => [self::MDOC_NAMESPACE, 'family_name']],
+                ['uid' => [self::MDOC_NAMESPACE, 'not_described']],
+            ]],
+        ]);
+        $fine = [self::MDOC_NAMESPACE, 'family_name'];
+
+        $this->assertSame(
+            $isInShape,
+            $sut->areVciMdocClaimPathsInShape('Mdoc', [$fine, [self::MDOC_NAMESPACE, ...$path]]),
+        );
+        $this->assertTrue($sut->areVciMdocClaimPathsInShape('Mdoc', [$fine]));
+    }
+
+
+    public static function mdocClaimPathProvider(): Iterator
+    {
+        yield 'text' => [['family_name'], true];
+        yield 'every item of text without a type' => [['family_name', null], false];
+        yield 'an item of a configured value' => [['authority', 0], false];
+        yield 'every item of an array nothing writes' => [['nationality', null], true];
+        yield 'a member of an array nothing writes' => [['nationality', 'a'], false];
+        yield 'a member a map does not have' => [['place', 'country'], true];
+        yield 'every item of a map' => [['place', null], false];
+        yield 'something in what is not known' => [['portrait', null], true];
+        yield 'something in what is mapped but not described' => [['not_described', 0], true];
     }
 }

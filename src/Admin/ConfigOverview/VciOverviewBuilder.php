@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use SimpleSAML\Locale\Translate;
 use SimpleSAML\Module\oidc\Codebooks\ApiScopesEnum;
 use SimpleSAML\Module\oidc\Codebooks\ConfigOverviewValueTypeEnum;
+use SimpleSAML\Module\oidc\Codebooks\MdocDerivedDateEnum;
 use SimpleSAML\Module\oidc\Codebooks\StatusListKeyProfileEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciCredentialBindingPolicyEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciIssuerIdentifierModeEnum;
@@ -21,12 +22,16 @@ use SimpleSAML\Module\oidc\StatusList\Values\StatusListPool;
 use SimpleSAML\Module\oidc\StatusList\Values\StatusListPoolBag;
 use SimpleSAML\Module\oidc\Utils\DateIntervalFormatter;
 use SimpleSAML\Module\oidc\Utils\Routes;
+use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocIssuingPlace;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerProfile;
 use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocDataset;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
+use SimpleSAML\OpenID\Cbor\Values\CborValueInterface;
 use SimpleSAML\OpenID\Codebooks\AddressPinningModeEnum;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
@@ -73,6 +78,8 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         protected readonly MdocSignerResolver $mdocSignerResolver,
         protected readonly MdocSignerProfile $mdocSignerProfile,
         protected readonly KeyAttestationVerifier $keyAttestationVerifier,
+        protected readonly MdocIssuingPlace $mdocIssuingPlace,
+        protected readonly AttributeClaimMapper $attributeClaimMapper,
     ) {
         parent::__construct($moduleConfig, $routes, $dateIntervalFormatter, $logger);
     }
@@ -911,8 +918,8 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 ConfigOverviewValueTypeEnum::SignatureKeyPairs,
                 ModuleConfig::OPTION_VCI_SIGNATURE_KEY_PAIRS,
                 Translate::noop(
-                    'Used to sign issued credentials, their Status List Tokens and the nonces wallets ' .
-                    'prove possession against. Only the first pair, marked as the default, signs; the ' .
+                    'Used to sign issued credentials, but for mdoc ones, their Status List Tokens and the ' .
+                    'nonces wallets prove possession against. Only the first pair, marked as the default, signs; the ' .
                     'others are published so that what they signed stays verifiable. These keys should ' .
                     'not be the same as the protocol (Connect) signing keys.',
                 ),
@@ -1123,6 +1130,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
 
         $signers = [];
         $deviations = [];
+        $isForDrivingLicences = $this->isAnyDrivingLicenceIssued();
 
         foreach ($positions as $position) {
             $name = '#' . ($position + 1);
@@ -1139,7 +1147,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 continue;
             }
 
-            $deviations[$name] = $this->mdocSignerProfile->findDeviations($chain);
+            $deviations[$name] = $this->mdocSignerProfile->findDeviations($chain, $isForDrivingLicences);
         }
 
         $warning = match (true) {
@@ -1179,6 +1187,30 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
         }
 
         return $rows;
+    }
+
+
+    protected function isAnyDrivingLicenceIssued(): bool
+    {
+        try {
+            $configurations = $this->moduleConfig->getVciCredentialConfigurationsSupported();
+        } catch (Throwable) {
+            // Reported on its own row.
+            return false;
+        }
+
+        /** @psalm-suppress MixedAssignment */
+        foreach ($configurations as $configuration) {
+            if (
+                is_array($configuration) &&
+                ($configuration[ClaimsEnum::Doctype->value] ?? null) ===
+                MdocIssuingPlace::DOCUMENT_TYPE_OF_DRIVING_LICENCES
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
 
@@ -1416,6 +1448,8 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 ) : null,
                 $attributeMapError,
             ),
+            $this->buildMdocElementTypesRow(),
+            $this->buildMdocIssuerDataElementsRow(),
             $this->buildSecretCountRow(
                 Translate::noop('JSON-LD Context Documents'),
                 $jsonLdContextCount,
@@ -1425,6 +1459,143 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                     'context. The document URL is listed with its configuration above.',
                 ) : null,
                 $jsonLdContextError,
+            ),
+            ...$this->buildMdocIssuingPlaceRows(),
+        );
+    }
+
+
+    protected function buildMdocElementTypesRow(): Row
+    {
+        $label = Translate::noop('mdoc Data Element Types');
+
+        return $this->guardRow(
+            $label,
+            ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES,
+            function () use ($label): Row {
+                $elementTypes = $this->moduleConfig->getVciMdocElementTypes();
+
+                return new Row(
+                    $label,
+                    $elementTypes === [] ? Translate::noop('None configured') : $elementTypes,
+                    $elementTypes === [] ? ConfigOverviewValueTypeEnum::Text : ConfigOverviewValueTypeEnum::Json,
+                    ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES,
+                    Translate::noop(
+                        'The types of the data elements of mdoc credentials, per credential configuration, by ' .
+                        'namespace and data element. One which is not listed is text.',
+                    ),
+                );
+            },
+        );
+    }
+
+
+    protected function buildMdocIssuerDataElementsRow(): Row
+    {
+        $label = Translate::noop('mdoc Data Elements of the Issuer');
+
+        return $this->guardRow(
+            $label,
+            ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS,
+            function () use ($label): Row {
+                $dataElements = $this->moduleConfig->getVciMdocIssuerDataElements();
+
+                // As they are written in the configuration, since a case of the enum has no JSON.
+                array_walk_recursive(
+                    $dataElements,
+                    static function (mixed &$value): void {
+                        if ($value instanceof MdocDerivedDateEnum) {
+                            $value = 'MdocDerivedDateEnum::' . $value->name;
+                        }
+                    },
+                );
+
+                return new Row(
+                    $label,
+                    $dataElements === [] ? Translate::noop('None configured') : $dataElements,
+                    $dataElements === [] ? ConfigOverviewValueTypeEnum::Text : ConfigOverviewValueTypeEnum::Json,
+                    ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS,
+                    Translate::noop(
+                        'What this issuer itself puts into mdoc credentials, per credential configuration, by ' .
+                        'namespace and data element: the same value for every user, or a date of the credential.',
+                    ),
+                );
+            },
+        );
+    }
+
+
+    /**
+     * The configured data elements which say that an mdoc is issued elsewhere than the certificate of its signer does,
+     * in a row which is there only while there are any (MdocIssuingPlace). What is made of an attribute is not known
+     * before there is a user. What can not be read, or used, is reported on the rows of its own.
+     *
+     * @return list<\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row>
+     */
+    protected function buildMdocIssuingPlaceRows(): array
+    {
+        try {
+            $ids = $this->moduleConfig->getVciCredentialConfigurationIdsSupported();
+        } catch (Throwable) {
+            return [];
+        }
+
+        $mismatches = [];
+
+        foreach ($ids as $id) {
+            try {
+                $mismatches[$id] = $this->findMdocIssuingPlaceMismatches($id);
+            } catch (Throwable) {
+                // The other configurations are told all the same.
+                continue;
+            }
+        }
+
+        $mismatches = array_filter($mismatches);
+
+        return $mismatches === [] ? [] : [new Row(
+            Translate::noop('mdoc Issuing Place'),
+            $mismatches,
+            ConfigOverviewValueTypeEnum::StringMap,
+            null,
+            Translate::noop(
+                'The data elements above whose country is not the one in the certificate of the first document ' .
+                'signer, or whose jurisdiction is not its state or province, per credential configuration. ' .
+                'Verifiers compare them.',
+            ),
+            Translate::noop(
+                'Mobile driving licences which say something else than the certificate are not issued. Other ' .
+                'credentials are, with a warning in the log.',
+            ),
+        )];
+    }
+
+
+    /**
+     * @return list<string>
+     * @throws \Throwable
+     */
+    protected function findMdocIssuingPlaceMismatches(string $credentialConfigurationId): array
+    {
+        if (!$this->moduleConfig->isVciMdocConfiguration($credentialConfigurationId)) {
+            return [];
+        }
+
+        $configured = [];
+
+        foreach ($this->moduleConfig->getVciMdocWritesFor($credentialConfigurationId) as $write) {
+            $source = $write->getSource();
+
+            if ($source instanceof CborValueInterface) {
+                $configured[] = [$write, $source];
+            }
+        }
+
+        return $configured === [] ? [] : array_map(
+            $this->attributeClaimMapper->describePath(...),
+            $this->mdocIssuingPlace->findMismatches(
+                (new MdocDataset($configured))->toMapValue(),
+                $this->mdocSignerResolver->resolveActive()->getCertificateChain()->getLeaf(),
             ),
         );
     }
@@ -2363,6 +2534,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
      *     format: ?string,
      *     fault: ?string,
      *     vct: ?string,
+     *     doctype: ?string,
      *     isVctAUri: bool,
      *     scope: ?string,
      *     displayNames: string[],
@@ -2404,6 +2576,10 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
             $vct :
             null;
 
+            $isMdoc = $format === CredentialFormatIdentifiersEnum::MsoMdoc->value;
+            /** @var mixed $docType */
+            $docType = $configuration[ClaimsEnum::Doctype->value] ?? null;
+
             $configurations[] = [
                 'id' => $id,
                 'format' => $format,
@@ -2411,14 +2587,17 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 // can not be granted under included), so the overview does not mirror the checks.
                 'fault' => $this->moduleConfig->findFaultInVciCredentialConfiguration($id, $configuration),
                 'vct' => $vct,
+                'doctype' => $isMdoc && is_string($docType) && $docType !== '' ? $docType : null,
                 'isVctAUri' => $vct === null || preg_match(ModuleConfig::URI_PATTERN, $vct) === 1,
                 'scope' => is_string($scope) ? $scope : null,
                 'displayNames' => $this->buildDisplayNames($configuration),
-                'claimPaths' => $this->buildClaimPaths($validClaimPaths),
+                'claimPaths' => $this->buildClaimPaths($validClaimPaths, $isMdoc),
                 // One which can not be read is reported on its own row.
-                'attributeMappings' => $isAttributeMapReadable ?
-                    $this->buildAttributeMappings($this->moduleConfig->getVciAttributeClaimMappingsFor($id)) :
-                    [],
+                'attributeMappings' => match (true) {
+                    !$isAttributeMapReadable => [],
+                    $isMdoc => $this->buildMdocAttributeMappings($id),
+                    default => $this->buildAttributeMappings($this->moduleConfig->getVciAttributeClaimMappingsFor($id)),
+                },
                 'jsonLdContextUrl' => in_array($id, $idsWithJsonLdContext, true) ?
                     $this->routes->urlCredentialJsonLdContext($id) :
                     null,
@@ -2575,11 +2754,12 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
 
 
     /**
-     * Claim paths declared by a credential configuration, rendered in dotted form.
+     * Claim paths declared by a credential configuration, rendered in dotted form, or as JSON for an mdoc, whose
+     * namespaces have dots of their own.
      *
      * @return string[]
      */
-    protected function buildClaimPaths(array $validClaimPaths): array
+    protected function buildClaimPaths(array $validClaimPaths, bool $isMdoc): array
     {
         $paths = [];
 
@@ -2589,7 +2769,7 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
                 continue;
             }
 
-            $paths[] = $this->renderClaimPath($path);
+            $paths[] = $isMdoc ? $this->attributeClaimMapper->describePath($path) : $this->renderClaimPath($path);
         }
 
         return $paths;
@@ -2652,6 +2832,46 @@ class VciOverviewBuilder extends AbstractOverviewBuilder
             },
             $attributeClaimMappings,
         );
+    }
+
+
+    /**
+     * As buildAttributeMappings(), for a configuration in the ISO mdoc format. None when what it writes can not be
+     * read, which is the fault the configuration is shown with.
+     *
+     * @return list<array{
+     *     attribute: string,
+     *     path: string,
+     *     ineffectiveReason: ?string,
+     *     isEffective: bool,
+     *     hasIgnoredPairs: bool
+     * }>
+     */
+    protected function buildMdocAttributeMappings(string $credentialConfigurationId): array
+    {
+        try {
+            $writes = $this->moduleConfig->getVciMdocWritesFor($credentialConfigurationId);
+        } catch (Throwable) {
+            return [];
+        }
+
+        $mappings = [];
+
+        foreach ($writes as $write) {
+            $source = $write->getSource();
+
+            if (is_string($source)) {
+                $mappings[] = [
+                    'attribute' => $source,
+                    'path' => $this->attributeClaimMapper->describePath($write->getLocation()),
+                    'ineffectiveReason' => $write->isEffective() ? null : self::REASON_NOT_DECLARED,
+                    'isEffective' => $write->isEffective(),
+                    'hasIgnoredPairs' => $write->hasOtherPairs(),
+                ];
+            }
+        }
+
+        return $mappings;
     }
 
 

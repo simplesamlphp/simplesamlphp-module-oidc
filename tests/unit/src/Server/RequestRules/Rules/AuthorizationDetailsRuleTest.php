@@ -764,4 +764,74 @@ class AuthorizationDetailsRuleTest extends TestCase
 
         $this->fail('Expected the rule to refuse the request, but it returned instead.');
     }
+
+
+    /**
+     * The format of the credential configuration decides what a path is, and in an mdoc its data elements have shapes.
+     *
+     * @param list<array<mixed>> $paths
+     * @param ?list<array<mixed>> $pathsAskedAbout Those the configuration is asked about, or null when it is not.
+     */
+    #[DataProvider('pathsByFormatProvider')]
+    public function testHoldsTheClaimsToTheFormatOfTheCredential(
+        string $format,
+        array $paths,
+        ?array $pathsAskedAbout,
+        bool $areInShape,
+        ?string $expectedHint,
+    ): void {
+        $asked = [];
+        $this->moduleConfigStub->method('getVciCredentialConfiguration')->willReturnMap([
+            [self::CONFIGURATION_ID, ['format' => $format]],
+        ]);
+        $this->moduleConfigStub->method('areVciMdocClaimPathsInShape')->willReturnCallback(
+            static function (string $id, array $paths) use (&$asked, $areInShape): bool {
+                $asked[] = [$id, $paths];
+
+                return $areInShape;
+            },
+        );
+        $details = [[
+            ...self::validDetail(),
+            'claims' => array_map(static fn(array $path): array => ['path' => $path], $paths),
+        ]];
+
+        if ($expectedHint === null) {
+            $this->assertSame($details, $this->check(self::encode($details))?->getValue());
+        } else {
+            $this->assertRefusedWith($expectedHint, self::encode($details));
+        }
+
+        $this->assertSame($pathsAskedAbout === null ? [] : [[self::CONFIGURATION_ID, $pathsAskedAbout]], $asked);
+    }
+
+
+    public static function pathsByFormatProvider(): array
+    {
+        $paths = [['org.example.1', 'name'], ['org.example.1', 'place', -1]];
+
+        return [
+            'an mdoc' => ['mso_mdoc', $paths, $paths, true, null],
+            'an mdoc, in another shape' => [
+                'mso_mdoc',
+                $paths,
+                $paths,
+                false,
+                'A claims description of an authorization detail has a path which is not in the shape of its data ' .
+                'element: an array is read by null or a non-negative integer, a map by its keys, and a single value ' .
+                'has nothing in it.',
+            ],
+            'an mdoc, with no path into one' => [
+                'mso_mdoc',
+                [['name']],
+                null,
+                true,
+                'A claims description of an authorization detail has no path which is a claims path pointer into an ' .
+                'mdoc: a non-empty array of a namespace, the identifier of a data element, and after them strings, ' .
+                'nulls and integers.',
+            ],
+            'another format' => ['dc+sd-jwt', [['name']], null, false, null],
+            'another format, with a path into an mdoc' => ['dc+sd-jwt', $paths, null, true, self::NO_PATH],
+        ];
+    }
 }

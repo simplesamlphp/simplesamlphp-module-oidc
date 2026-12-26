@@ -27,6 +27,12 @@ enum VciCredentialBindingPolicyEnum: string
     public const string BINDING_METHOD_JWK = 'jwk';
 
     /**
+     * What OpenID4VCI calls a credential bound to a key given as a COSE Key, which is how an mdoc holds its device key,
+     * however a key proof names it (Appendix A.2.2).
+     */
+    public const string BINDING_METHOD_COSE_KEY = 'cose_key';
+
+    /**
      * The DID methods the DIIP profile names for a holder, spelled the way the DID Specification
      * Registries spell a method - which is also the spelling `cryptographic_binding_methods_supported`
      * uses, and what {@see \SimpleSAML\OpenID\Did::supportedMethods()} returns.

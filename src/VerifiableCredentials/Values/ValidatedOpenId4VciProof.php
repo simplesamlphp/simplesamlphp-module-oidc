@@ -28,6 +28,8 @@ class ValidatedOpenId4VciProof
      * with, or of the attested key: the key the credential is bound to, however the proof named it.
      * @param ?array<array-key,mixed> $confirmationJwk The key the credential's `cnf` names by value in place of the
      * verification method the proof named, as HAIP 1.0 section 6.1 has it, or null to name it as the proof did.
+     * @param ?array<array-key,mixed> $publicJwk The key the proof was verified with, or the attested key, however the
+     * proof named it.
      */
     public function __construct(
         protected readonly ParsedJws $proof,
@@ -36,6 +38,7 @@ class ValidatedOpenId4VciProof
         protected readonly ?array $holderJwk,
         protected readonly string $keyThumbprint,
         protected readonly ?array $confirmationJwk = null,
+        protected readonly ?array $publicJwk = null,
     ) {
     }
 
@@ -64,6 +67,18 @@ class ValidatedOpenId4VciProof
     public function getHolderJwk(): ?array
     {
         return $this->holderJwk;
+    }
+
+
+    /**
+     * The key the credential is bound to, also where the proof named it by a verification method, for a format which
+     * puts the key itself into a credential. What the others name it by is getConfirmation().
+     *
+     * @return ?array<array-key,mixed>
+     */
+    public function getPublicJwk(): ?array
+    {
+        return $this->publicJwk;
     }
 
 

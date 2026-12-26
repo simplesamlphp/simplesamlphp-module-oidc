@@ -18,6 +18,7 @@ use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
+use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Codebooks\ParamsEnum;
 
@@ -214,13 +215,49 @@ class AuthorizationDetailsRule extends AbstractRule
         }
 
         if (array_key_exists(ClaimsEnum::Claims->value, $authorizationDetail)) {
-            return $this->claimsDescriptionValidator->findFaultInClaimsDescriptions(
+            return $this->findFaultInClaims(
+                $credentialConfigurationId,
                 $authorizationDetail[ClaimsEnum::Claims->value],
-                'an authorization detail',
             );
         }
 
         return null;
+    }
+
+
+    /**
+     * Whether a claim is one the credentials can have is not judged here: one which is not is left out, or the
+     * request for the credential is refused when the wallet marked it mandatory.
+     */
+    protected function findFaultInClaims(string $credentialConfigurationId, mixed $claims): ?string
+    {
+        /** @psalm-suppress MixedAssignment */
+        $format = $this->moduleConfig->getVciCredentialConfiguration(
+            $credentialConfigurationId,
+        )[ClaimsEnum::Format->value] ?? null;
+        $fault = $this->claimsDescriptionValidator->findFaultInClaimsDescriptions(
+            $claims,
+            'an authorization detail',
+            is_string($format) ? $format : null,
+        );
+
+        if ($fault !== null || $format !== CredentialFormatIdentifiersEnum::MsoMdoc->value || ! is_array($claims)) {
+            return $fault;
+        }
+
+        $claimPaths = [];
+
+        /** @psalm-suppress MixedAssignment */
+        foreach ($claims as $claimsDescription) {
+            /** @psalm-suppress MixedAssignment */
+            $claimPath = is_array($claimsDescription) ? $claimsDescription[ClaimsEnum::Path->value] ?? null : null;
+            $claimPaths[] = is_array($claimPath) ? array_values($claimPath) : [];
+        }
+
+        return $this->moduleConfig->areVciMdocClaimPathsInShape($credentialConfigurationId, $claimPaths) ?
+        null :
+        'A claims description of an authorization detail has a path which is not in the shape of its data element: ' .
+        'an array is read by null or a non-negative integer, a map by its keys, and a single value has nothing in it.';
     }
 
 

@@ -119,4 +119,85 @@ class ClaimsDescriptionValidatorTest extends TestCase
         $this->assertFalse($sut->isNonEmptyJsonArray(['path' => ['a']]));
         $this->assertFalse($sut->isNonEmptyJsonArray('path'));
     }
+
+
+    /**
+     * @param list<array<mixed>> $paths
+     */
+    #[DataProvider('mdocPathsProvider')]
+    public function testReadsThePathsIntoAnMdoc(array $paths, ?string $fault): void
+    {
+        $actualFault = (new ClaimsDescriptionValidator())->findFaultInClaimsDescriptions(
+            array_map(static fn(array $path): array => ['path' => $path], $paths),
+            self::OF,
+            'mso_mdoc',
+        );
+
+        if ($fault === null) {
+            $this->assertNull($actualFault);
+        } else {
+            $this->assertStringContainsString($fault, (string)$actualFault);
+        }
+    }
+
+
+    public static function mdocPathsProvider(): array
+    {
+        $noPointer = 'has no path which is a claims path pointer into an mdoc: a non-empty array of a namespace, the ' .
+        'identifier of a data element, and after them strings, nulls and integers.';
+        $contradiction = 'contradict each other';
+        $element = ['org.example.1', 'name'];
+
+        return [
+            'data elements' => [[$element, ['org.example.1', 'age'], ['org.example.2', 'name']], null],
+            'a namespace alone' => [[['org.example.1']], $noPointer],
+            'an index for a data element' => [[['org.example.1', 0]], $noPointer],
+            'an empty identifier' => [[['org.example.1', '']], $noPointer],
+            'a fraction' => [[[...$element, 1.5]], $noPointer],
+            'a negative key' => [[[...$element, -1]], null],
+            'a data element and a member of it' => [[$element, [...$element, 'first']], null],
+            'every kind of key of a map' => [
+                [[...$element, 'first'], [...$element, '0'], [...$element, 0], [...$element, -1]],
+                null,
+            ],
+            'every item and an index' => [[[...$element, null], [...$element, 0]], $contradiction],
+            'an index and every item' => [[[...$element, 0], [...$element, null]], $contradiction],
+            'every item and a member' => [[[...$element, null], [...$element, 'first']], $contradiction],
+            'every item and a negative key' => [[[...$element, null], [...$element, -1]], $contradiction],
+            'the same twice' => [[[...$element, -1], [...$element, -1]], 'address the same claim'],
+        ];
+    }
+
+
+    /**
+     * The format decides: what is fine in a map of an mdoc is not in a JSON-based credential, and the other way round.
+     */
+    public function testHoldsOtherFormatsToThePathsOfJson(): void
+    {
+        $validator = new ClaimsDescriptionValidator();
+        $keys = [['path' => ['a', 'b', 'c']], ['path' => ['a', 'b', 0]]];
+        $claim = [['path' => ['given_name']]];
+
+        foreach ([null, 'dc+sd-jwt', 'vc+sd-jwt', 'jwt_vc_json'] as $format) {
+            $this->assertStringContainsString(
+                'contradict each other',
+                (string)$validator->findFaultInClaimsDescriptions($keys, self::OF, $format),
+            );
+            $this->assertNull($validator->findFaultInClaimsDescriptions($claim, self::OF, $format));
+        }
+
+        $this->assertNull($validator->findFaultInClaimsDescriptions($keys, self::OF, 'mso_mdoc'));
+        $this->assertNotNull($validator->findFaultInClaimsDescriptions($claim, self::OF, 'mso_mdoc'));
+    }
+
+
+    public function testTellsAPathIntoAnMdoc(): void
+    {
+        $validator = new ClaimsDescriptionValidator();
+
+        $this->assertTrue($validator->isMdocClaimsPathPointer(['org.example.1', 'name', null, 'a', -1]));
+        $this->assertFalse($validator->isMdocClaimsPathPointer(['name']));
+        $this->assertFalse($validator->isMdocClaimsPathPointer('name'));
+        $this->assertFalse($validator->isMdocClaimsPathPointer(null));
+    }
 }

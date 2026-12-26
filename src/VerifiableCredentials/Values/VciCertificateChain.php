@@ -67,6 +67,21 @@ class VciCertificateChain
 
 
     /**
+     * The moment the chain starts validating, as a Unix timestamp: the latest start of validity in the validated path,
+     * which may be the trust anchor's rather than the leaf's, for a trust anchor which was renewed since.
+     *
+     * @throws \SimpleSAML\OpenID\Exceptions\X509Exception
+     */
+    public function getLatestNotBefore(): int
+    {
+        return max(array_map(
+            static fn(Certificate $certificate): int => $certificate->getNotBefore(),
+            $this->validatedPath->getCertificates(),
+        ));
+    }
+
+
+    /**
      * The moment the chain stops validating, as a Unix timestamp: the earliest end of validity in the validated
      * path, which may be an intermediate's or the trust anchor's rather than the leaf's.
      *

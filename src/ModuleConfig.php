@@ -8,6 +8,7 @@ use DateInterval;
 use DateTimeImmutable;
 use Defuse\Crypto\Exception\CryptoException;
 use Defuse\Crypto\Key;
+use InvalidArgumentException;
 use SensitiveParameter;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
@@ -32,9 +33,11 @@ use SimpleSAML\Module\oidc\VerifiableCredentials\AttributeClaimMapper;
 use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsDescriptionValidator;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocWritePlanner;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\AttributeClaimMapping;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocWrite;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCredentialProofTypes;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciIssuerIdentifier;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciKeyAttestationRequirements;
@@ -207,6 +210,24 @@ class ModuleConfig
         CredentialFormatIdentifiersEnum::JwtVcJson->value,
         CredentialFormatIdentifiersEnum::DcSdJwt->value,
         CredentialFormatIdentifiersEnum::VcSdJwt->value,
+        CredentialFormatIdentifiersEnum::MsoMdoc->value,
+    ];
+
+    /**
+     * The credential formats of HAIP 1.0 (section 4), one of which a deployment which follows it issues.
+     */
+    final public const array VCI_HAIP_CREDENTIAL_FORMATS = [
+        CredentialFormatIdentifiersEnum::DcSdJwt->value,
+        CredentialFormatIdentifiersEnum::MsoMdoc->value,
+    ];
+
+    /**
+     * The algorithms of the keys an mdoc credential can be bound to: elliptic curve keys on P-256, P-384 and P-521.
+     */
+    final public const array VCI_MDOC_DEVICE_KEY_ALGORITHMS = [
+        SignatureAlgorithmEnum::ES256->value,
+        SignatureAlgorithmEnum::ES384->value,
+        SignatureAlgorithmEnum::ES512->value,
     ];
 
     /**
@@ -474,6 +495,10 @@ class ModuleConfig
 
     final public const string OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME = 'vci_mdoc_trust_anchors_filename';
 
+    final public const string OPTION_VCI_MDOC_ELEMENT_TYPES = 'vci_mdoc_element_types';
+
+    final public const string OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS = 'vci_mdoc_issuer_data_elements';
+
     final public const string OPTION_VCI_ISSUER_IDENTIFIER_MODE = 'vci_issuer_identifier_mode';
 
     final public const string OPTION_VCI_ISSUER_DID_IDENTIFIER = 'vci_issuer_did_identifier';
@@ -636,6 +661,7 @@ class ModuleConfig
         protected readonly IssuerWrittenClaims $issuerWrittenClaims = new IssuerWrittenClaims(),
         protected readonly CredentialClaimFinder $credentialClaimFinder = new CredentialClaimFinder(),
         protected readonly LockStoreResolver $lockStoreResolver = new LockStoreResolver(),
+        protected readonly MdocWritePlanner $mdocWritePlanner = new MdocWritePlanner(),
     ) {
         $this->moduleConfig = Configuration::loadFromArray(
             array_merge(Configuration::getConfig($fileName)->toArray(), $overrides),
@@ -2642,25 +2668,11 @@ class ModuleConfig
             );
         }
 
-        // SD-JWT VC or mdoc (HAIP 1.0 section 4), and SD-JWT VC is the one of the two this module issues.
-        $isSdJwtVcIssued = false;
-
-        /** @psalm-suppress MixedAssignment */
-        foreach ($this->getVciCredentialConfigurationsSupported() as $configuration) {
-            if (
-                is_array($configuration) &&
-                ($configuration[ClaimsEnum::Format->value] ?? null) === CredentialFormatIdentifiersEnum::DcSdJwt->value
-            ) {
-                $isSdJwtVcIssued = true;
-                break;
-            }
-        }
-
-        if (!$isSdJwtVcIssued) {
+        // SD-JWT VC or mdoc (HAIP 1.0 section 4).
+        if (array_intersect($this->getVciCredentialFormats(), self::VCI_HAIP_CREDENTIAL_FORMATS) === []) {
             $faults[] = sprintf(
-                'No credential configuration issues SD-JWT VCs (format "%s"), the credential format of HAIP 1.0 ' .
-                'this module issues.',
-                CredentialFormatIdentifiersEnum::DcSdJwt->value,
+                'No credential configuration has a credential format of HAIP 1.0 ("%s").',
+                implode('", "', self::VCI_HAIP_CREDENTIAL_FORMATS),
             );
         }
 
@@ -2684,29 +2696,56 @@ class ModuleConfig
             );
         }
 
-        // The issuer's certificate and its chain in x5c (HAIP 1.0 section 6.1.1), validated against the anchors. The
-        // chain of the key which signs, found by its key ID, as VciCertificateChainResolver finds it; the key pairs
-        // are not loaded for that while no key pair has a chain.
-        $certificateChainFilenames = $this->getVciSignatureCertificateChainFilenames();
+        // Where only mdocs are issued, the key which signs JWTs signs no credential, and no Status List Token either,
+        // since no pool can list an mdoc.
+        $isMdocIssued = in_array(
+            CredentialFormatIdentifiersEnum::MsoMdoc->value,
+            $this->getVciCredentialFormats(),
+            true,
+        );
+        $isJwtKeyUsed = !$isMdocIssued || $this->isAnyVciCredentialSignedAsJwt();
 
-        if (
-            $certificateChainFilenames === [] ||
-            !array_key_exists(
-                $this->getActiveVciSignatureKeyPair()->getKeyPair()->getKeyId(),
-                $certificateChainFilenames,
-            )
-        ) {
+        if ($isJwtKeyUsed) {
+            // The issuer's certificate and its chain in x5c (HAIP 1.0 section 6.1.1), validated against the anchors.
+            // The chain of the key which signs, found by its key ID, as VciCertificateChainResolver finds it; the key
+            // pairs are not loaded for that while no key pair has a chain.
+            $certificateChainFilenames = $this->getVciSignatureCertificateChainFilenames();
+
+            if (
+                $certificateChainFilenames === [] ||
+                !array_key_exists(
+                    $this->getActiveVciSignatureKeyPair()->getKeyPair()->getKeyId(),
+                    $certificateChainFilenames,
+                )
+            ) {
+                $faults[] = sprintf(
+                    'The key pair which signs credentials, the first under "%s", has no certificate chain: set ' .
+                    'its "%s".',
+                    self::OPTION_VCI_SIGNATURE_KEY_PAIRS,
+                    self::KEY_CERTIFICATE_CHAIN_FILENAME,
+                );
+            }
+
+            if ($this->getVciIssuerTrustAnchorsFilename() === null) {
+                $faults[] = sprintf(
+                    'No trust anchors are configured for the certificate chain of the signing key: set "%s".',
+                    self::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME,
+                );
+            }
+        }
+
+        // The same of a document signer, whose certificates an mdoc has in x5chain.
+        if ($isMdocIssued && $this->getVciMdocSignerKeyPairs() === []) {
             $faults[] = sprintf(
-                'The key pair which signs credentials, the first under "%s", has no certificate chain: set its "%s".',
-                self::OPTION_VCI_SIGNATURE_KEY_PAIRS,
-                self::KEY_CERTIFICATE_CHAIN_FILENAME,
+                'No document signer is configured for mdoc credentials: set "%s".',
+                self::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
             );
         }
 
-        if ($this->getVciIssuerTrustAnchorsFilename() === null) {
+        if ($isMdocIssued && $this->getVciMdocTrustAnchorsFilename() === null) {
             $faults[] = sprintf(
-                'No trust anchors are configured for the certificate chain of the signing key: set "%s".',
-                self::OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME,
+                'No trust anchors are configured for the certificate chains of the document signers: set "%s".',
+                self::OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME,
             );
         }
 
@@ -2732,10 +2771,11 @@ class ModuleConfig
             );
         }
 
-        // The issuer named by the Credential Issuer URL, which its certificate can name (D32 (b) of the HAIP plan).
+        // The issuer named by the Credential Issuer URL, which its certificate can name (D32 (b) of the HAIP plan). An
+        // mdoc names no issuer but by its signer's certificate.
         $issuerIdentifierMode = $this->getVciIssuerIdentifierMode();
 
-        if ($issuerIdentifierMode !== VciIssuerIdentifierModeEnum::Https) {
+        if ($isJwtKeyUsed && $issuerIdentifierMode !== VciIssuerIdentifierModeEnum::Https) {
             $faults[] = sprintf(
                 'Credentials are issued under the "%s" issuer identifier mode: set "%s" to "%s".',
                 $issuerIdentifierMode->value,
@@ -3171,6 +3211,18 @@ class ModuleConfig
         $supportedIds = $this->getVciCredentialConfigurationIdsSupported();
 
         foreach ($poolBag->getAllCredentialConfigurationIds() as $credentialConfigurationId) {
+            if ($this->isVciMdocConfiguration($credentialConfigurationId)) {
+                throw new ConfigurationError(
+                    sprintf(
+                        'Status List pool "%s" lists the credential configuration "%s", whose mdoc credentials are ' .
+                        'issued without a status.',
+                        (string)$poolBag->getForCredentialConfigurationId($credentialConfigurationId)?->getId(),
+                        $credentialConfigurationId,
+                    ),
+                    self::DEFAULT_FILE_NAME,
+                );
+            }
+
             if (in_array($credentialConfigurationId, $supportedIds, true)) {
                 continue;
             }
@@ -3743,6 +3795,26 @@ class ModuleConfig
     public function getVciCredentialProofTypesFor(string $credentialConfigurationId): VciCredentialProofTypes
     {
         return $this->getVciCredentialProofTypes()[$credentialConfigurationId] ?? VciCredentialProofTypes::jwtOnly();
+    }
+
+
+    /**
+     * The algorithms a key proof of the type may be signed with, advertised as its
+     * `proof_signing_alg_values_supported` and held to (OpenId4VciProofValidator). For a `jwt` proof they are those of
+     * a key attestation and a trust chain it carries too (OpenID4VCI 1.0 Appendix F.1).
+     *
+     * A `jwt` proof is signed with the key the credential is bound to, so for an mdoc only with an algorithm of a key
+     * which can be one's device key. An attestation proof is signed by the attester, whose key is another.
+     *
+     * @return list<string>
+     */
+    public function getVciProofSigningAlgorithms(VciProofTypeEnum $proofType, bool $isForMdoc): array
+    {
+        $algorithms = array_values($this->getSupportedAlgorithms()->getSignatureAlgorithmBag()->getAllNamesUnique());
+
+        return $isForMdoc && $proofType === VciProofTypeEnum::Jwt ?
+        array_values(array_intersect($algorithms, self::VCI_MDOC_DEVICE_KEY_ALGORITHMS)) :
+        $algorithms;
     }
 
 
@@ -4474,6 +4546,11 @@ class ModuleConfig
                 throw new ConfigurationError($fault, self::DEFAULT_FILE_NAME);
             }
         }
+
+        // Read here too, since otherwise only a configuration in the ISO mdoc format reads them: without one, an entry
+        // for another configuration would have no effect, and nothing would tell.
+        $this->getVciMdocElementTypes();
+        $this->getVciMdocIssuerDataElements();
     }
 
 
@@ -4490,7 +4567,8 @@ class ModuleConfig
      * at the top level, where the pre-final drafts had them, are refused: OpenID4VCI 1.0 has them in
      * `credential_metadata`, and a wallet ignores them anywhere else. Its attribute mapping has to be one which can
      * be used (AttributeClaimMapper::findFault()), and a claim marked `mandatory` one which is in every credential
-     * (findFaultInVciCredentialClaims()).
+     * (findFaultInVciCredentialClaims()). What `mso_mdoc` requires beside its `doctype` is told by
+     * findFaultInVciMdocCredentialConfiguration().
      *
      * Whether a `vct` is a collision-resistant name is not judged here: a URI (URI_PATTERN) is the usual form of
      * one, not the only one, so the configuration overview and the Credential Endpoint's log only warn about a
@@ -4554,7 +4632,24 @@ class ModuleConfig
             ').';
         }
 
-        if ($format === CredentialFormatIdentifiersEnum::DcSdJwt->value) {
+        $isMdoc = $format === CredentialFormatIdentifiersEnum::MsoMdoc->value;
+
+        if ($isMdoc) {
+            /** @psalm-suppress MixedAssignment */
+            $docType = $configuration[ClaimsEnum::Doctype->value] ?? null;
+
+            if (! is_string($docType) || $docType === '' || ! mb_check_encoding($docType, 'UTF-8')) {
+                return $of . ' has no doctype, which its format requires: a non-empty string naming the type of its ' .
+                'credentials.';
+            }
+
+            foreach ([ClaimsEnum::Vct->value, ClaimsEnum::CredentialDefinition->value] as $member) {
+                if (array_key_exists($member, $configuration)) {
+                    return $of . ' has ' . $member . ', which names the type of a credential of another format; its ' .
+                    'format has doctype for it.';
+                }
+            }
+        } elseif ($format === CredentialFormatIdentifiersEnum::DcSdJwt->value) {
             /** @psalm-suppress MixedAssignment */
             $vct = $configuration[ClaimsEnum::Vct->value] ?? null;
 
@@ -4581,8 +4676,326 @@ class ModuleConfig
             }
         }
 
-        return $this->findFaultInVciCredentialMetadata($configuration, $of) ??
-        $this->findFaultInVciCredentialClaims($credentialConfigurationId, $configuration, $format, $of);
+        return $this->findFaultInVciCredentialMetadata($configuration, $format, $of) ??
+        ($isMdoc ?
+        $this->findFaultInVciMdocCredentialConfiguration($credentialConfigurationId, $configuration, $of) :
+        $this->findFaultInVciCredentialClaims($credentialConfigurationId, $configuration, $format, $of));
+    }
+
+
+    /**
+     * Why mdoc credentials can not be issued under a credential configuration, or null when they can: what is
+     * written into them can not be used (MdocWritePlanner::plan()), or is nothing; a claim the configuration
+     * describes, mandatory or not, is none it can put into a credential, or one it can not leave out for a wallet
+     * which does not ask for it, though it is not marked mandatory; the credentials have no lifetime, which an mdoc
+     * has to state; they are not bound to a key by a proof of it under the policy which takes any; or they are to
+     * have a status, which an mdoc has none of here.
+     */
+    protected function findFaultInVciMdocCredentialConfiguration(
+        string $credentialConfigurationId,
+        array $configuration,
+        string $of,
+    ): ?string {
+        try {
+            $writes = $this->planVciMdocWrites($credentialConfigurationId, $configuration);
+            $ttl = $this->getVciCredentialTtlFor($credentialConfigurationId);
+            $bindingPolicy = $this->getVciCredentialBindingPolicyFor($credentialConfigurationId);
+        } catch (Throwable $throwable) {
+            return $of . ' can not be used. ' . $throwable->getMessage();
+        }
+
+        if (array_filter($writes, static fn(MdocWrite $write): bool => $write->isEffective()) === []) {
+            return sprintf(
+                '%s puts nothing into its credentials: it neither describes a claim an attribute is mapped to (%s), ' .
+                'nor has a data element of the issuer (%s).',
+                $of,
+                self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP,
+                self::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS,
+            );
+        }
+
+        $fault = $this->findFaultInVciMdocClaims($configuration, $writes, $of);
+
+        if ($fault !== null) {
+            return $fault;
+        }
+
+        if ($ttl === null) {
+            return sprintf(
+                '%s has no lifetime, and an mdoc states until when it is valid: set one under "%s".',
+                $of,
+                self::OPTION_VCI_CREDENTIAL_TTLS,
+            );
+        }
+
+        if ($bindingPolicy !== VciCredentialBindingPolicyEnum::ProofBound) {
+            return sprintf(
+                '%s has the binding policy "%s", but an mdoc is bound to a key by a proof of it, however the proof ' .
+                'names the key: leave it out of "%s", or set "%s".',
+                $of,
+                $bindingPolicy->value,
+                self::OPTION_VCI_CREDENTIAL_BINDING_POLICIES,
+                VciCredentialBindingPolicyEnum::ProofBound->value,
+            );
+        }
+
+        if ($this->isInAnyConfiguredVciStatusListPool($credentialConfigurationId)) {
+            return sprintf(
+                '%s is listed in a Status List pool, but mdoc credentials are issued without a status: take it out ' .
+                'of "%s".',
+                $of,
+                self::OPTION_VCI_STATUS_LIST_POOLS,
+            );
+        }
+
+        return null;
+    }
+
+
+    /**
+     * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocWrite> $writes
+     */
+    protected function findFaultInVciMdocClaims(array $configuration, array $writes, string $of): ?string
+    {
+        $mandatoryClaimPaths = $this->mandatoryVciClaimPathsOf($configuration);
+        $optionalClaimPaths = $this->optionalVciClaimPathsOf($configuration);
+
+        foreach ([...$mandatoryClaimPaths, ...$optionalClaimPaths] as $claimPath) {
+            if (! $this->mdocWritePlanner->canGive($writes, $claimPath)) {
+                return sprintf(
+                    'The claim %s of %s is described, but nothing can put it into a credential. Map an attribute to ' .
+                    'it or to a member of it (%s), give it a value (%s) or another type (%s), or do not describe it.',
+                    $this->attributeClaimMapper->describePath($claimPath),
+                    $of,
+                    self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP,
+                    self::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS,
+                    self::OPTION_VCI_MDOC_ELEMENT_TYPES,
+                );
+            }
+        }
+
+        // What a mandatory claim reaches is written whatever the wallet asks for, and is never cut.
+        $alwaysKeptWrites = [];
+
+        foreach ($writes as $write) {
+            foreach ($mandatoryClaimPaths as $claimPath) {
+                if ($this->mdocWritePlanner->canGive([$write], $claimPath)) {
+                    $alwaysKeptWrites[] = $write;
+                    break;
+                }
+            }
+        }
+
+        foreach ($optionalClaimPaths as $claimPath) {
+            if ($this->mdocWritePlanner->canGive($alwaysKeptWrites, $claimPath)) {
+                return sprintf(
+                    'The claim %s of %s is not marked mandatory, but what a mandatory claim needs gives it too, so ' .
+                    'it can not be left out for a wallet which does not ask for it. Mark it mandatory, or do not ' .
+                    'describe it.',
+                    $this->attributeClaimMapper->describePath($claimPath),
+                    $of,
+                );
+            }
+        }
+
+        return null;
+    }
+
+
+    /**
+     * What a credential configuration in the ISO mdoc format puts into its credentials.
+     *
+     * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocWrite>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocWritesFor(string $credentialConfigurationId): array
+    {
+        return $this->planVciMdocWrites(
+            $credentialConfigurationId,
+            $this->vciConfigurationOf($credentialConfigurationId),
+        );
+    }
+
+
+    /**
+     * Whether claims path pointers into the credentials of a configuration in the ISO mdoc format are in the shape of
+     * the data elements they lead into, as far as that is configured.
+     *
+     * @param list<list<mixed>> $claimPaths
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function areVciMdocClaimPathsInShape(string $credentialConfigurationId, array $claimPaths): bool
+    {
+        // Read first, so that a type which can not be read is refused as the configuration's fault.
+        $writes = $this->getVciMdocWritesFor($credentialConfigurationId);
+
+        return $this->mdocWritePlanner->areInShape(
+            $this->getVciMdocElementTypes()[$credentialConfigurationId] ?? [],
+            $writes,
+            $claimPaths,
+        );
+    }
+
+
+    /**
+     * @return list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\MdocWrite>
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function planVciMdocWrites(string $credentialConfigurationId, array $configuration): array
+    {
+        $attributeMaps = $this->getOptionalArrayOption(
+            self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP,
+            'a map of credential configuration ids to their attribute mappings',
+        );
+        $elementTypes = $this->getVciMdocElementTypes();
+        $issuerDataElements = $this->getVciMdocIssuerDataElements();
+
+        try {
+            return $this->mdocWritePlanner->plan(
+                $attributeMaps[$credentialConfigurationId] ?? [],
+                [...$this->mandatoryVciClaimPathsOf($configuration), ...$this->optionalVciClaimPathsOf($configuration)],
+                $elementTypes[$credentialConfigurationId] ?? [],
+                $issuerDataElements[$credentialConfigurationId] ?? [],
+            );
+        } catch (InvalidArgumentException $invalidArgumentException) {
+            throw new ConfigurationError(
+                sprintf(
+                    'What is written into the credentials of "%s" ("%s", "%s" and "%s") can not be used: %s',
+                    $credentialConfigurationId,
+                    self::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP,
+                    self::OPTION_VCI_MDOC_ELEMENT_TYPES,
+                    self::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS,
+                    $invalidArgumentException->getMessage(),
+                ),
+                self::DEFAULT_FILE_NAME,
+            );
+        }
+    }
+
+
+    /**
+     * The types of the data elements of mdoc credentials, by credential configuration, namespace and data element, as
+     * configured.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocElementTypes(): array
+    {
+        return $this->getVciMdocOption(self::OPTION_VCI_MDOC_ELEMENT_TYPES);
+    }
+
+
+    /**
+     * What the issuer itself puts into mdoc credentials, by credential configuration, namespace and data element, as
+     * configured.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function getVciMdocIssuerDataElements(): array
+    {
+        return $this->getVciMdocOption(self::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS);
+    }
+
+
+    /**
+     * An option with something for each credential configuration in the ISO mdoc format. Not among the credential
+     * configurations themselves, which are published as they are. An entry for anything else is refused, since it
+     * would have no effect and nothing would tell.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function getVciMdocOption(string $option): array
+    {
+        $configured = $this->getOptionalArrayOption(
+            $option,
+            'a map of credential configuration ids to what it sets for each',
+        );
+
+        foreach (array_keys($configured) as $credentialConfigurationId) {
+            if (! $this->isVciMdocConfiguration((string)$credentialConfigurationId)) {
+                throw new ConfigurationError(
+                    sprintf(
+                        'Option "%s" has an entry for "%s", which is not a credential configuration with the format ' .
+                        '"%s" declared under "%s".',
+                        $option,
+                        (string)$credentialConfigurationId,
+                        CredentialFormatIdentifiersEnum::MsoMdoc->value,
+                        self::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED,
+                    ),
+                    self::DEFAULT_FILE_NAME,
+                );
+            }
+        }
+
+        return $configured;
+    }
+
+
+    /**
+     * The formats of the credential configurations, each once.
+     *
+     * @return list<mixed> As configured, so not only those this issuer issues.
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function getVciCredentialFormats(): array
+    {
+        return array_values(array_unique(array_map(
+            static fn(mixed $configuration): mixed =>
+            is_array($configuration) ? $configuration[ClaimsEnum::Format->value] ?? null : null,
+            $this->getVciCredentialConfigurationsSupported(),
+        ), SORT_REGULAR));
+    }
+
+
+    /**
+     * Whether any credential is signed as a JWT is, with the active key of OPTION_VCI_SIGNATURE_KEY_PAIRS: those of
+     * every format but the ISO mdoc one, whose credentials the document signers of OPTION_VCI_MDOC_SIGNER_KEY_PAIRS
+     * sign.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function isAnyVciCredentialSignedAsJwt(): bool
+    {
+        return array_filter(
+            $this->getVciCredentialFormats(),
+            static fn(mixed $format): bool => $format !== CredentialFormatIdentifiersEnum::MsoMdoc->value,
+        ) !== [];
+    }
+
+
+    /**
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    public function isVciMdocConfiguration(string $credentialConfigurationId): bool
+    {
+        return ($this->vciConfigurationOf($credentialConfigurationId)[ClaimsEnum::Format->value] ?? null) ===
+        CredentialFormatIdentifiersEnum::MsoMdoc->value;
+    }
+
+
+    /**
+     * Whether any pool lists the credential configuration, also while Status Lists are turned off, and whether or not
+     * the pools can be used: turning them on must not be what makes the configuration fail.
+     */
+    protected function isInAnyConfiguredVciStatusListPool(string $credentialConfigurationId): bool
+    {
+        /** @var mixed $pools */
+        $pools = $this->config()->getOptionalValue(self::OPTION_VCI_STATUS_LIST_POOLS, []);
+
+        /** @psalm-suppress MixedAssignment */
+        foreach (is_array($pools) ? $pools : [] as $pool) {
+            /** @psalm-suppress MixedAssignment */
+            $listed = is_array($pool) ? $pool[StatusListPool::KEY_CREDENTIAL_CONFIGURATIONS] ?? null : null;
+
+            /** @psalm-suppress MixedAssignment */
+            foreach (is_array($listed) ? $listed : [] as $listedId) {
+                if ((is_string($listedId) || is_int($listedId)) && (string)$listedId === $credentialConfigurationId) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
 
@@ -4590,7 +5003,7 @@ class ModuleConfig
      * Why the `credential_metadata` of a credential configuration can not be published, or null when it can or there
      * is none.
      */
-    protected function findFaultInVciCredentialMetadata(array $configuration, string $of): ?string
+    protected function findFaultInVciCredentialMetadata(array $configuration, string $format, string $of): ?string
     {
         if (! array_key_exists(ClaimsEnum::CredentialMetadata->value, $configuration)) {
             return null;
@@ -4617,7 +5030,11 @@ class ModuleConfig
 
         /** @psalm-suppress MixedAssignment */
         $claimsDescriptions = $credentialMetadata[ClaimsEnum::Claims->value];
-        $fault = $this->claimsDescriptionValidator->findFaultInClaimsDescriptions($claimsDescriptions, $of);
+        $fault = $this->claimsDescriptionValidator->findFaultInClaimsDescriptions(
+            $claimsDescriptions,
+            $of,
+            $format,
+        );
 
         if ($fault !== null || ! is_array($claimsDescriptions)) {
             return $fault;

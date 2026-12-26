@@ -58,9 +58,12 @@ use SimpleSAML\Module\oidc\VerifiableCredentials\ClaimsSelector;
 use SimpleSAML\Module\oidc\VerifiableCredentials\CredentialClaimFinder;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\MdocCredentialFormatIssuer;
 use SimpleSAML\Module\oidc\VerifiableCredentials\IssuerWrittenClaims;
 use SimpleSAML\Module\oidc\VerifiableCredentials\OpenId4VciProofValidator;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialIssuance;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuedCredentials;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\IssuerClaimConditions;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\ValidatedOpenId4VciProof;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain;
@@ -167,6 +170,8 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     protected MockObject $vciCertificateChainResolverMock;
 
     protected MockObject $credentialOfferLinkerMock;
+
+    protected MockObject $mdocCredentialFormatIssuerMock;
 
     protected MockObject $credentialOfferRepositoryMock;
 
@@ -398,6 +403,9 @@ class CredentialIssuerCredentialControllerTest extends TestCase
         $this->offerLookupFailure = null;
         $this->linkFailure = null;
         $this->offerEvents = [];
+        $this->mdocCredentialFormatIssuerMock = $this->createMock(MdocCredentialFormatIssuer::class);
+        $this->mdocCredentialFormatIssuerMock->method('getFormats')
+            ->willReturn([CredentialFormatIdentifiersEnum::MsoMdoc->value]);
         $this->credentialOfferLinkerMock = $this->createMock(CredentialOfferLinker::class);
         $this->credentialOfferLinkerMock->method('link')->willReturnCallback(
             function (string $offerId, array $credentialIds): int {
@@ -934,6 +942,26 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     }
 
 
+    protected function jwtCredentialFormatIssuer(): JwtCredentialFormatIssuer
+    {
+        return new JwtCredentialFormatIssuer(
+            $this->moduleConfigMock,
+            $this->verifiableCredentials ?? $this->verifiableCredentialsMock,
+            $this->loggerServiceMock,
+            $this->vciIssuerIdentityResolverMock,
+            $this->vciIssuerIdentityRepositoryMock,
+            $this->vciContextResolverMock,
+            $this->credentialStatusIssuerMock,
+            $this->helpers,
+            new AttributeClaimMapper(),
+            new IssuerWrittenClaims(),
+            new CredentialClaimFinder(),
+            new ClaimsSelector(),
+            $this->vciCertificateChainResolverMock,
+        );
+    }
+
+
     protected function sut(): CredentialIssuerCredentialController
     {
         return new CredentialIssuerCredentialController(
@@ -948,22 +976,9 @@ class CredentialIssuerCredentialControllerTest extends TestCase
             $this->openId4VciProofValidatorMock,
             $this->helpers,
             $this->errorResponderMock,
-            // The real ones: what the endpoint answers and signs is what these tests are about.
-            new CredentialFormatIssuers(new JwtCredentialFormatIssuer(
-                $this->moduleConfigMock,
-                $this->verifiableCredentials ?? $this->verifiableCredentialsMock,
-                $this->loggerServiceMock,
-                $this->vciIssuerIdentityResolverMock,
-                $this->vciIssuerIdentityRepositoryMock,
-                $this->vciContextResolverMock,
-                $this->credentialStatusIssuerMock,
-                $this->helpers,
-                new AttributeClaimMapper(),
-                new IssuerWrittenClaims(),
-                new CredentialClaimFinder(),
-                new ClaimsSelector(),
-                $this->vciCertificateChainResolverMock,
-            )),
+            // The real one for the formats signed as a JWT is: what the endpoint answers and signs is what these tests
+            // are about.
+            new CredentialFormatIssuers($this->jwtCredentialFormatIssuer(), $this->mdocCredentialFormatIssuerMock),
             $this->credentialOfferLinkerMock,
             $this->credentialOfferRepositoryMock,
             new ClaimsSelector(),
@@ -3552,7 +3567,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
                 ],
             ],
             'a format alone' => [[ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::JwtVcJson->value]],
-            'a format this issuer does not issue' => [[ClaimsEnum::Format->value => 'mso_mdoc']],
+            'a format this issuer does not issue' => [[ClaimsEnum::Format->value => 'ldp_vc']],
             'a credential configuration id of null' => [[ClaimsEnum::CredentialConfigurationId->value => null]],
             'an empty credential configuration id' => [[ClaimsEnum::CredentialConfigurationId->value => '']],
             'a credential configuration id which is a list' => [
@@ -3714,12 +3729,72 @@ class CredentialIssuerCredentialControllerTest extends TestCase
      */
     public function testFailsWhenTheResolvedFormatHasNoIssuanceBranch(): void
     {
-        $this->credentialConfiguration = [ClaimsEnum::Format->value => 'mso_mdoc'];
+        $this->credentialConfiguration = [ClaimsEnum::Format->value => 'ldp_vc'];
         $this->validatedProofs = [$this->validatedProof()];
 
         $this->expectException(OpenIdException::class);
 
         $this->dispatch();
+    }
+
+
+    /**
+     * An mdoc has an issuer of its own, which is given all there is to issue it for, and what it issues is handed out
+     * as it is. Its key proofs are validated as those for an mdoc.
+     *
+     * @throws \JsonException
+     */
+    public function testHasAnMdocIssuedByTheIssuerOfItsFormat(): void
+    {
+        $order = [];
+        $this->credentialConfiguration = [
+            ClaimsEnum::Format->value => 'mso_mdoc',
+            ClaimsEnum::Doctype->value => 'org.example.1.document',
+        ];
+        $this->userClaims = ['sn' => ['Dent']];
+        $this->validatedProofs = [$this->validatedProof(), $this->validatedProof()];
+        $this->mdocCredentialFormatIssuerMock->expects($this->once())->method('assertUsable')
+            ->with(self::CONFIGURATION_ID, $this->credentialConfiguration)
+            ->willReturnCallback(function () use (&$order): void {
+                $order[] = $this->proofValidationArguments === [] ? 'usable' : 'too late';
+            });
+        $this->mdocCredentialFormatIssuerMock->expects($this->once())->method('issue')->willReturnCallback(
+            function (CredentialIssuance $issuance) use (&$order): IssuedCredentials {
+                $order[] = 'issue';
+                $this->assertSame(self::CONFIGURATION_ID, $issuance->getCredentialConfigurationId());
+                $this->assertSame($this->credentialConfiguration, $issuance->getCredentialConfiguration());
+                $this->assertSame('mso_mdoc', $issuance->getFormat());
+                $this->assertSame($this->userClaims, $issuance->getUserAttributes());
+                $this->assertSame($this->validatedProofs, $issuance->getValidatedProofs());
+
+                return new IssuedCredentials(['one', 'two']);
+            },
+        );
+        $this->mdocCredentialFormatIssuerMock->expects($this->once())->method('afterIssuance');
+
+        $response = $this->dispatch([
+            ClaimsEnum::CredentialConfigurationId->value => self::CONFIGURATION_ID,
+            'proofs' => ['jwt' => ['jwt1', 'jwt2']],
+            // Not what a request is asked for by, so it changes nothing.
+            'doctype' => 'org.example.1.other',
+        ]);
+
+        $this->assertSame([], $this->errorResponses);
+        $this->assertSame(['usable', 'issue'], $order);
+        $this->assertTrue($this->proofValidationArguments[4] ?? null);
+        $this->assertSame([], $this->signedPayloads);
+        $this->assertSame(
+            ['credentials' => [['credential' => 'one'], ['credential' => 'two']]],
+            json_decode((string)$response->getContent(), true, 512, JSON_THROW_ON_ERROR),
+        );
+    }
+
+
+    public function testValidatesTheKeyProofsForAnotherFormatAsNotForAnMdoc(): void
+    {
+        $this->issue();
+
+        $this->assertFalse($this->proofValidationArguments[4] ?? null);
     }
 
 
@@ -4349,7 +4424,7 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     public static function everyIssuerClaimProvider(): array
     {
         $cases = [];
-        foreach (ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS as $format) {
+        foreach (self::everyFormatProvider() as [$format]) {
             foreach ([true, false] as $isBound) {
                 foreach (
                     [
@@ -4873,12 +4948,17 @@ class CredentialIssuerCredentialControllerTest extends TestCase
     }
 
 
+    /**
+     * Those signed as a JWT is. The claims of an mdoc are MdocCredentialFormatIssuerTest's subject.
+     */
     public static function everyFormatProvider(): array
     {
-        return array_combine(
+        $formats = array_diff(
             ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS,
-            array_map(fn(string $format): array => [$format], ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS),
+            [CredentialFormatIdentifiersEnum::MsoMdoc->value],
         );
+
+        return array_combine($formats, array_map(static fn(string $format): array => [$format], $formats));
     }
 
 

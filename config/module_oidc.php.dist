@@ -1283,8 +1283,8 @@ $config = [
      * not set, OpenID Verifiable Credential capabilities will be disabled.
      *
      * The module is a Credential Issuer of OpenID4VCI 1.0, with the OP as its
-     * Authorization Server, and of the HAIP 1.0 profile for dc+sd-jwt
-     * credentials with OPTION_VCI_HAIP on (below). What is
+     * Authorization Server, and of the HAIP 1.0 profile for dc+sd-jwt and
+     * mso_mdoc credentials with OPTION_VCI_HAIP on (below). What is
      * supported, and which requirements depend on the options below, is
      * described in the module documentation, under "Note on OpenID for
      * Verifiable Credential Issuance (OpenID4VCI) support" (docs/1-oidc.md).
@@ -1309,8 +1309,9 @@ $config = [
      * OPTION_VCI_ALLOW_ANONYMOUS_PRE_AUTHORIZED_ACCESS says), with RSA keys of
      * 2048 bits at least, as for Request Objects and key proofs. An issuance
      * code lives 60 seconds, and a pushed issuance request 5 minutes, at most,
-     * and credentials name the holder's key in cnf.jwk. The authorization
-     * endpoint allows no CORS, and redirects with 303, for every request.
+     * and credentials name the holder's key in cnf.jwk, or in the DeviceKey of
+     * an mdoc. The authorization endpoint allows no CORS, and redirects with
+     * 303, for every request.
      * With it on, nothing is issued while the rest of the configuration does
      * not meet the profile, which needs: OPTION_VCI_REQUIRE_DPOP on; a
      * protocol cache kept across requests (OPTION_PROTOCOL_CACHE_ADAPTER, not
@@ -1318,11 +1319,14 @@ $config = [
      * and OPTION_VCI_ALLOW_ANONYMOUS_PRE_AUTHORIZED_ACCESS off;
      * OPTION_TIMESTAMP_VALIDATION_LEEWAY from 10 to 60 seconds; RSA key pairs
      * of 2048 bits at least among the protocol and VCI key pairs; a scope in
-     * every credential configuration, and a dc+sd-jwt one among them; none
-     * under the diip_proof_bound binding policy; a certificate chain on the
-     * key pair which signs, and OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME; the
-     * https OPTION_VCI_ISSUER_IDENTIFIER_MODE; and, while status lists are on,
-     * the x509 key profile for every pool. The configuration overview lists
+     * every credential configuration, and a dc+sd-jwt or an mso_mdoc one among
+     * them; none under the diip_proof_bound binding policy; while status lists
+     * are on, the x509 key profile for every pool; unless every configuration
+     * is an mso_mdoc one, a certificate chain on the key pair which signs,
+     * OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME, and the https
+     * OPTION_VCI_ISSUER_IDENTIFIER_MODE; and, if any is,
+     * OPTION_VCI_MDOC_SIGNER_KEY_PAIRS and
+     * OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME. The configuration overview lists
      * what is missing. See "HAIP 1.0" in the configuration documentation
      * (docs/3-oidc-configuration.md).
      */
@@ -1337,6 +1341,8 @@ $config = [
      * is what every credential configuration advertises, and what issued
      * credentials, their Status List Tokens and issued nonces are signed with.
      * Choosing a different key per credential configuration is not supported.
+     * Only mso_mdoc credentials are signed with another key, that of a document
+     * signer (OPTION_VCI_MDOC_SIGNER_KEY_PAIRS).
      *
      * To roll a key over, append the new entry and deploy it, so that wallets
      * and verifiers can pick it up from the published JWKS. Then move it to the
@@ -1365,15 +1371,17 @@ $config = [
      * (KEY_CERTIFICATE_CHAIN_FILENAME): a PEM file holding the certificate of
      * the key, then the certificate of each CA up the chain, without the trust
      * anchor. What the key signs then carries the chain in its `x5c` header:
-     * credentials of every format, under any issuer identifier mode, and Status
-     * List Tokens under the X509 key profile (HAIP 1.0 sections 6.1 and 6.1.1).
+     * credentials of every format but mso_mdoc, under any issuer identifier
+     * mode, and Status List Tokens under the X509 key profile (HAIP 1.0
+     * sections 6.1 and 6.1.1).
      * The certificate has to hold the entry's public key and must not be
      * self-signed. The chain is validated against
      * OPTION_VCI_ISSUER_TRUST_ANCHORS_FILENAME whenever something is signed, so
      * a chain which does not validate, an expired one included, stops issuance
-     * and the Credential Issuer metadata until it is renewed. Give each entry a
-     * key ID of its own when any entry has a chain. A renewed certificate for
-     * the same key needs only a new chain file.
+     * (but for mso_mdoc credentials) and the Credential Issuer metadata (unless
+     * every credential configuration is an mso_mdoc one) until it is renewed.
+     * Give each entry a key ID of its own when any entry has a chain. A renewed
+     * certificate for the same key needs only a new chain file.
      */
     ModuleConfig::OPTION_VCI_SIGNATURE_KEY_PAIRS => [
         [
@@ -1414,8 +1422,13 @@ $config = [
      * Do not use a key of OPTION_VCI_SIGNATURE_KEY_PAIRS here. The chains are
      * validated against OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME alone, whenever
      * something is signed, so an expired one stops the issuance of mdoc
-     * credentials. The configuration overview says what else verifiers may
-     * refuse in a certificate.
+     * credentials, and the Credential Issuer metadata with them, as a missing
+     * one does while there is an mso_mdoc credential configuration. No
+     * credential is valid for longer than its certificates are. The country in
+     * the subject of the certificate has to be the `issuing_country` of the
+     * credentials, if they state one, and its state or province their
+     * `issuing_jurisdiction`. The configuration overview says what else
+     * verifiers may refuse in a certificate.
      */
 //    ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => [
 //        [
@@ -1558,17 +1571,19 @@ $config = [
      *
      * While issuance is enabled, every configuration is also checked to be
      * issuable as it stands: its `format` is one this issuer issues
-     * ('jwt_vc_json', 'dc+sd-jwt', 'vc+sd-jwt'), with what the format requires
-     * (a `vct` for 'dc+sd-jwt', a `credential_definition` with a `type` for
-     * the other two), and its `credential_metadata`, if it has one, holds one
-     * `display` object with a `name` for each language, and `claims`
-     * descriptions as OpenID4VCI 1.0 Appendix B has them (each `path` a claims
-     * path pointer, no claim described twice). A `path` is where the claim is
-     * in the credential, which for a claim about the user is inside
-     * `credentialSubject` in 'jwt_vc_json' and 'vc+sd-jwt'. `claims` and
-     * `display` belong in `credential_metadata`, not at the top level of the
-     * configuration. A configuration which is not issuable, or breaks a rule of
-     * the paragraph above, is refused, and with it the whole scope list and the Credential
+     * ('jwt_vc_json', 'dc+sd-jwt', 'vc+sd-jwt', 'mso_mdoc'), with what the
+     * format requires (a `vct` for 'dc+sd-jwt', a `doctype` for 'mso_mdoc', a
+     * `credential_definition` with a `type` for the other two), and its
+     * `credential_metadata`, if it has one, holds one `display` object with a
+     * `name` for each language, and `claims` descriptions as OpenID4VCI 1.0
+     * Appendix B has them (each `path` a claims path pointer, no claim
+     * described twice). A `path` is where the claim is in the credential, which
+     * for a claim about the user is inside `credentialSubject` in 'jwt_vc_json'
+     * and 'vc+sd-jwt'. In 'mso_mdoc' it starts with the namespace and the
+     * identifier of a data element. `claims` and `display` belong in
+     * `credential_metadata`, not at the top level of the configuration. A
+     * configuration which is not issuable, or breaks a rule of the paragraph
+     * above, is refused, and with it the whole scope list and the Credential
      * Issuer metadata, so discovery, registration, authorization, credential
      * offers and issuance fail until it is corrected; the configuration
      * overview names the fault.
@@ -1586,10 +1601,28 @@ $config = [
      * when the wallet selects claims and does not select that one. So it can't
      * be:
      * - one the issuer writes itself, or one inside or around it, also where
-     *   the issuer never writes that part;
-     * - one inside or around a mandatory claim which the same attribute gives;
+     *   the issuer never writes that part (in 'mso_mdoc' it can be, since the
+     *   issuer writes only what OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS says);
+     * - one inside or around a mandatory claim which the same attribute gives,
+     *   or in 'mso_mdoc' the same data element of the issuer;
      * - an element of a list whose other element is mandatory.
      * Mark such a claim `mandatory` too, or do not describe it.
+     *
+     * An 'mso_mdoc' configuration needs more than its entry here:
+     * - a document signer and its trust anchors
+     *   (OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+     *   OPTION_VCI_MDOC_TRUST_ANCHORS_FILENAME);
+     * - a lifetime (OPTION_VCI_CREDENTIAL_TTLS);
+     * - at least one described claim an attribute is mapped to
+     *   (OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP), or one data
+     *   element of the issuer (OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS), and
+     *   something which gives every claim it describes, mandatory or not;
+     * - the types of the data elements which are not text
+     *   (OPTION_VCI_MDOC_ELEMENT_TYPES).
+     * It can not be under another binding policy than the default one, or in a
+     * Status List pool: its credentials have no status, so they can not be
+     * revoked or suspended. A namespace is best named after a domain of its
+     * owner, in reverse, such as 'org.example.membership.1'.
      */
     ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
         // Sample for 'jwt_vc_json' format with notes about required and
@@ -1947,6 +1980,39 @@ $config = [
                 ],
             ],
         ],
+
+        // Sample for 'mso_mdoc' format, with the options which go with it
+        // below.
+//        'MembershipMdoc' => [
+//            ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::MsoMdoc->value,
+//            ClaimsEnum::Scope->value => 'MembershipMdoc',
+//            // REQUIRED
+//            ClaimsEnum::Doctype->value => 'org.example.membership.1.card',
+//            ClaimsEnum::CredentialMetadata->value => [
+//                ClaimsEnum::Display->value => [
+//                    [
+//                        ClaimsEnum::Name->value => 'Membership Card',
+//                        ClaimsEnum::Locale->value => 'en-US',
+//                    ],
+//                ],
+//                ClaimsEnum::Claims->value => [
+//                    [
+//                        ClaimsEnum::Path->value => ['org.example.membership.1', 'family_name'],
+//                        ClaimsEnum::Mandatory->value => true,
+//                    ],
+//                    [ClaimsEnum::Path->value => ['org.example.membership.1', 'birth_date']],
+//                    // Every element of a list.
+//                    [ClaimsEnum::Path->value => ['org.example.membership.1', 'groups', null]],
+//                    // A member of a map.
+//                    [ClaimsEnum::Path->value => ['org.example.membership.1', 'home', 'locality']],
+//                    // Given by the issuer (OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS).
+//                    [
+//                        ClaimsEnum::Path->value => ['org.example.membership.1', 'issuing_country'],
+//                        ClaimsEnum::Mandatory->value => true,
+//                    ],
+//                ],
+//            ],
+//        ],
     ],
 
     /**
@@ -1960,6 +2026,11 @@ $config = [
      * Claims about the user are inside `credentialSubject` in 'jwt_vc_json' and
      * 'vc+sd-jwt'. In 'vc+sd-jwt' a path here, though not one in `claims`, may
      * leave that name out; in 'jwt_vc_json' such a path has no effect.
+     *
+     * In 'mso_mdoc' a path is the namespace, the identifier of the data element
+     * and, for one which is a map, the names which lead to the member. What the
+     * attribute is written as is the type of the data element
+     * (OPTION_VCI_MDOC_ELEMENT_TYPES), not what the next paragraph says.
      *
      * An attribute with one value is written as a string, and one with more as
      * an array of strings. If the configuration describes elements of the claim
@@ -1977,7 +2048,9 @@ $config = [
      *   'dc+sd-jwt';
      * - goes to the same claim as another entry, or inside it, if both have an
      *   effect. To make one claim of two attributes, merge them with an
-     *   authentication processing filter.
+     *   authentication processing filter. In 'mso_mdoc' also if they have none,
+     *   and a data element of the issuer counts as an entry
+     *   (OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS).
      *
      * This is an array of arrays, with the following format:
      *  [
@@ -2015,7 +2088,74 @@ $config = [
             ['mail' => [ClaimsEnum::Credential_Subject->value, 'mail']],
             ['eduPersonScopedAffiliation' => [ClaimsEnum::Credential_Subject->value, 'eduPersonScopedAffiliation']],
         ],
+//        'MembershipMdoc' => [
+//            ['sn' => ['org.example.membership.1', 'family_name']],
+//            ['schacDateOfBirth' => ['org.example.membership.1', 'birth_date']],
+//            ['isMemberOf' => ['org.example.membership.1', 'groups']],
+//            ['l' => ['org.example.membership.1', 'home', 'locality']],
+//        ],
     ],
+
+    /**
+     * (optional) The types of the data elements of 'mso_mdoc' credentials, per
+     * credential configuration ID, by namespace and identifier. One which is
+     * not listed is text ('tstr'). A type is one of:
+     *
+     *  - 'tstr': text;
+     *  - 'int': an integer, in decimal digits with an optional sign;
+     *  - 'bool': 'true' or 'false';
+     *  - 'bstr': bytes, such as a portrait, in base64url without padding;
+     *  - 'full-date': a date, as YYYY-MM-DD;
+     *  - 'tdate': a date and time, as in RFC 3339 with an offset and no
+     *    fraction of a second, such as '2026-12-26T10:00:00Z';
+     *  - a list with the type of the items, for an array, such as ['tstr'];
+     *  - the types of the members by their names, for a map, such as
+     *    ['locality' => 'tstr', 'country' => 'tstr'].
+     *
+     * An attribute is a list of strings. It gives an array one item for each of
+     * its values, and a single type its only value; to fill a map, map an
+     * attribute to each member. An attribute with more than one value for a
+     * single type, or with a value which is not in the form given above, is
+     * left out of the credential, and the log says which; if a mandatory claim
+     * needs it, the credential is refused.
+     *
+     * This is a top-level option rather than something inside the credential
+     * configurations, because those are published verbatim as Credential
+     * Issuer metadata.
+     */
+//    ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => [
+//        'MembershipMdoc' => [
+//            'org.example.membership.1' => [
+//                'birth_date' => 'full-date',
+//                'groups' => ['tstr'],
+//                'home' => ['locality' => 'tstr'],
+//                'issue_date' => 'full-date',
+//            ],
+//        ],
+//    ],
+
+    /**
+     * (optional) The data elements this issuer itself puts into 'mso_mdoc'
+     * credentials, per credential configuration ID, by namespace and
+     * identifier. When a wallet selects claims, one it does not select is left
+     * out, unless a claim marked `mandatory` needs it. So describe one which
+     * has to be in every credential as a mandatory claim. Each is one of:
+     *
+     *  - a value which is the same for every user, in the form the type of the
+     *    data element (OPTION_VCI_MDOC_ELEMENT_TYPES) gives; an integer and a
+     *    boolean can also be ones of PHP;
+     *  - MdocDerivedDateEnum::ValidFrom or MdocDerivedDateEnum::ValidUntil: the
+     *    moment the credential itself is valid from or until. The data element
+     *    has to have the type 'full-date' or 'tdate'.
+     */
+//    ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => [
+//        'MembershipMdoc' => [
+//            'org.example.membership.1' => [
+//                'issuing_country' => 'HR',
+//                'issue_date' => \SimpleSAML\Module\oidc\Codebooks\MdocDerivedDateEnum::ValidFrom,
+//            ],
+//        ],
+//    ],
 
     /**
      * (optional) JSON-LD context documents for vc+sd-jwt credential
@@ -2171,7 +2311,10 @@ $config = [
     /**
      * (optional) How long an issued credential stays valid, per credential
      * configuration. Configurations which are not listed here issue
-     * credentials which never expire, which is the default.
+     * credentials which never expire, which is the default. One with the format
+     * 'mso_mdoc' has to be listed, since an mdoc states until when it is valid;
+     * the end of the validity of its signer's certificates can shorten what is
+     * set here.
      *
      * Think before enabling this for a configuration that is already in use:
      * credentials issued from now on will stop working on their own, while
@@ -2200,7 +2343,9 @@ $config = [
      * instant, and times stated to the second would let verifiers link them
      * (RFC 9901, section 10.1). Weeks, days, hours, minutes and seconds only,
      * since a month or a year has no fixed length to round on. 'PT0S' turns
-     * the rounding off. Default is 'P1D' (1 day).
+     * the rounding off. Default is 'P1D' (1 day). An mdoc states when it was
+     * signed, and from and until when it is valid, all rounded the same way but
+     * kept within the validity of its signer's certificates.
      */
 //    ModuleConfig::OPTION_VCI_TIME_CLAIM_GRANULARITY => 'P1D',
 
@@ -2237,6 +2382,10 @@ $config = [
      *
      * The configuration advertises did:jwk and did:web as its binding methods
      * rather than everything this deployment can resolve.
+     *
+     * A configuration with the format 'mso_mdoc' can only be proof-bound: an
+     * mdoc is bound to the key itself, however the proof names it, and
+     * advertises `cose_key` as its one binding method.
      *
      * VciCredentialBindingPolicyEnum::Proofless issues credentials which are
      * not bound to any wallet key, to a subject identifier derived from the
@@ -2292,6 +2441,10 @@ $config = [
      *    possession (Appendix F.3), one credential per key it attests, at most
      *    the batch size. It carries the keys as keys, so a configuration under
      *    the 'diip_proof_bound' binding policy can not take it.
+     *
+     * The key an 'mso_mdoc' credential is bound to has to be an EC key on the
+     * curve P-256, P-384 or P-521, so for 'jwt' such a configuration publishes
+     * ES256, ES384 and ES512 only.
      *
      * 'key_attestations_required' may name 'key_storage' and
      * 'user_authentication', each with the values it accepts (Appendix D.2, or
@@ -2535,7 +2688,8 @@ $config = [
      * a lifetime to keep it to a single list.
      *
      * Credentials of a configuration which is in no pool are issued without a
-     * `status` claim, and can not be revoked or suspended.
+     * `status` claim, and can not be revoked or suspended. One with the format
+     * 'mso_mdoc' can not be in a pool.
      *
      * These settings are deliberately kept here rather than inside
      * OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED, because those are published

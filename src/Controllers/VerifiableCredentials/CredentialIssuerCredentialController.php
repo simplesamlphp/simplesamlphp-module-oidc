@@ -33,6 +33,7 @@ use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialIssuance;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Values\CredentialOfferRecord;
 use SimpleSAML\OpenID\Codebooks\AccessTokenTypesEnum;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
+use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
 use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\OpenID\Exceptions\X509TrustStoreException;
 use Symfony\Component\HttpFoundation\Request;
@@ -550,6 +551,7 @@ class CredentialIssuerCredentialController
                 $this->moduleConfig->getVciCredentialBindingPolicyFor($resolvedCredentialIdentifier),
                 $accessToken,
                 $this->moduleConfig->getVciCredentialProofTypesFor($resolvedCredentialIdentifier),
+                $credentialFormatId === CredentialFormatIdentifiersEnum::MsoMdoc->value,
             );
         } catch (ConfigurationError | X509TrustStoreException $exception) {
             // What the proofs are validated under can not be used: the binding policy or the proof types of the

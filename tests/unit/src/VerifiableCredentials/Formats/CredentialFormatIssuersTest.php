@@ -11,6 +11,7 @@ use ReflectionClass;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\CredentialFormatIssuers;
 use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\JwtCredentialFormatIssuer;
+use SimpleSAML\Module\oidc\VerifiableCredentials\Formats\MdocCredentialFormatIssuer;
 use SimpleSAML\OpenID\Exceptions\OpenIdException;
 
 #[CoversClass(CredentialFormatIssuers::class)]
@@ -18,12 +19,22 @@ class CredentialFormatIssuersTest extends TestCase
 {
     protected JwtCredentialFormatIssuer $jwtCredentialFormatIssuer;
 
+    protected MdocCredentialFormatIssuer $mdocCredentialFormatIssuer;
+
 
     protected function setUp(): void
     {
-        // The formats it lists are constant, so it needs none of what it issues with.
+        // The formats they list are constant, so they need none of what they issue with.
         $this->jwtCredentialFormatIssuer =
         (new ReflectionClass(JwtCredentialFormatIssuer::class))->newInstanceWithoutConstructor();
+        $this->mdocCredentialFormatIssuer =
+        (new ReflectionClass(MdocCredentialFormatIssuer::class))->newInstanceWithoutConstructor();
+    }
+
+
+    protected function sut(): CredentialFormatIssuers
+    {
+        return new CredentialFormatIssuers($this->jwtCredentialFormatIssuer, $this->mdocCredentialFormatIssuer);
     }
 
 
@@ -36,14 +47,14 @@ class CredentialFormatIssuersTest extends TestCase
         $this->assertNotSame([], ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS);
 
         foreach (ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS as $format) {
-            $issuer = (new CredentialFormatIssuers($this->jwtCredentialFormatIssuer))->getFor($format);
+            $issuer = $this->sut()->getFor($format);
 
             $this->assertContains($format, $issuer->getFormats());
         }
 
         $this->assertEqualsCanonicalizing(
             ModuleConfig::VCI_ISSUABLE_CREDENTIAL_FORMATS,
-            $this->jwtCredentialFormatIssuer->getFormats(),
+            [...$this->jwtCredentialFormatIssuer->getFormats(), ...$this->mdocCredentialFormatIssuer->getFormats()],
         );
     }
 
@@ -54,7 +65,7 @@ class CredentialFormatIssuersTest extends TestCase
         $this->expectException(OpenIdException::class);
         $this->expectExceptionMessage('Invalid credential format ID.');
 
-        (new CredentialFormatIssuers($this->jwtCredentialFormatIssuer))->getFor($format);
+        $this->sut()->getFor($format);
     }
 
 

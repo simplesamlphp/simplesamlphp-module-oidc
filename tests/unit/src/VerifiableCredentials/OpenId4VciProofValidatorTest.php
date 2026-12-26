@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace SimpleSAML\Test\Module\oidc\unit\VerifiableCredentials;
 
 use Exception;
+use Iterator;
 use Jose\Component\Core\JWK;
 use Jose\Component\KeyManagement\JWKFactory;
 use JsonException;
@@ -37,6 +38,7 @@ use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmBag;
 use SimpleSAML\OpenID\Algorithms\SignatureAlgorithmEnum;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\VerificationRelationshipEnum;
+use SimpleSAML\OpenID\Cose;
 use SimpleSAML\OpenID\Did;
 use SimpleSAML\OpenID\Did\DidDocument;
 use SimpleSAML\OpenID\Did\DidJwkResolver;
@@ -177,14 +179,13 @@ class OpenId4VciProofValidatorTest extends TestCase
         $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
         // One advertised algorithm, so a proof signed with any other is unadvertised rather than merely
         // unusual.
-        $this->moduleConfigMock->method('getSupportedAlgorithms')->willReturn(
-            new SupportedAlgorithms(new SignatureAlgorithmBag(SignatureAlgorithmEnum::ES256)),
-        );
+        $this->moduleConfigMock->method('getVciProofSigningAlgorithms')->willReturn(['ES256']);
 
         $this->proofFactoryMock = $this->createMock(OpenId4VciProofFactory::class);
         $this->verifiableCredentialsMock->method('openId4VciProofFactory')->willReturn($this->proofFactoryMock);
         // The library's own helpers, so a key's representation is checked as it is in production.
         $this->verifiableCredentialsMock->method('helpers')->willReturn(new Helpers());
+        $this->verifiableCredentialsMock->method('cose')->willReturn(new Cose());
         // And its own serializers, so a JWT a proof carries in its header is read by the library's own parser.
         $this->verifiableCredentialsMock->method('jwsSerializerManagerDecorator')
             ->willReturn(self::realVerifiableCredentials()->jwsSerializerManagerDecorator());
@@ -952,11 +953,7 @@ class OpenId4VciProofValidatorTest extends TestCase
     {
         $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
         $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
-        $this->moduleConfigMock->method('getSupportedAlgorithms')->willReturn(
-            new SupportedAlgorithms(
-                new SignatureAlgorithmBag(SignatureAlgorithmEnum::ES256, SignatureAlgorithmEnum::RS256),
-            ),
-        );
+        $this->moduleConfigMock->method('getVciProofSigningAlgorithms')->willReturn(['ES256', 'RS256']);
         $this->moduleConfigMock->method('getVciHaipEnabled')->willReturn($isVciHaipEnabled);
     }
 
@@ -3821,5 +3818,306 @@ class OpenId4VciProofValidatorTest extends TestCase
             expectedMessageFragment: 'The key attestation must carry a nonce claim obtained from the Nonce Endpoint.',
             proofTypes: new VciCredentialProofTypes([$proofType->value => new VciKeyAttestationRequirements()]),
         );
+    }
+
+
+    /*****************************************************************************************************
+     * The device key of an mdoc.
+     ****************************************************************************************************/
+
+    /**
+     * An issuer which takes proofs and attestations signed with ES256, ES384 or RS256; for an mdoc, jwt proofs only
+     * with the first.
+     */
+    protected function issuanceOfMdocs(): void
+    {
+        $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $this->moduleConfigMock->method('getIssuer')->willReturn(self::ISSUER);
+        $this->moduleConfigMock->method('getVciProofSigningAlgorithms')->willReturnCallback(
+            static fn(VciProofTypeEnum $proofType, bool $isForMdoc): array =>
+            $isForMdoc && $proofType === VciProofTypeEnum::Jwt ? ['ES256'] : ['ES256', 'ES384', 'RS256'],
+        );
+    }
+
+
+    /**
+     * @param array<array-key,mixed> $requestData
+     */
+    protected function assertRefusedForAnMdoc(
+        string $expectedErrorCode,
+        string $expectedMessageFragment,
+        array $requestData,
+        ?VciCredentialProofTypes $proofTypes = null,
+    ): void {
+        try {
+            $this->sut()->validateRequest(
+                $requestData,
+                VciCredentialBindingPolicyEnum::ProofBound,
+                $this->accessTokenMock,
+                $proofTypes,
+                true,
+            );
+        } catch (CredentialRequestException $credentialRequestException) {
+            $this->assertSame($expectedErrorCode, $credentialRequestException->getErrorCode());
+            $this->assertStringContainsString(
+                $expectedMessageFragment,
+                $credentialRequestException->getMessage(),
+            );
+
+            return;
+        }
+
+        $this->fail('The request was expected to be refused.');
+    }
+
+
+    /**
+     * The key itself comes with every kind of proof, a verification method included, for whose key the others have
+     * no use.
+     *
+     * @throws \Throwable
+     */
+    #[DataProvider('proofOfADeviceKeyProvider')]
+    public function testGivesTheKeyOfEveryKindOfProof(string $kindOfProof, bool $isForMdoc): void
+    {
+        $this->issuanceOfMdocs();
+        $this->verifierAccepts();
+        $key = JWKFactory::createECKey('P-256');
+        $publicJwk = $key->toPublic()->all();
+        $proofTypes = null;
+
+        if ($kindOfProof === 'attestation') {
+            $request = ['proofs' => ['attestation' => [self::keyAttestationJwt([$publicJwk])]]];
+            $proofTypes = new VciCredentialProofTypes(['attestation' => null]);
+        } else {
+            $request = $this->requestWithRealProofs([
+                $kindOfProof === 'inline' ?
+                $this->realProof(['jwk' => $publicJwk], without: ['kid'], key: $key) :
+                $this->realProof(key: $key),
+            ]);
+        }
+
+        $validatedProof = $this->sut()->validateRequest(
+            $request,
+            VciCredentialBindingPolicyEnum::ProofBound,
+            $this->accessTokenMock,
+            $proofTypes,
+            $isForMdoc,
+        )[0];
+
+        $this->assertSame($publicJwk, $validatedProof?->getPublicJwk());
+        // What the other formats read stays as it was.
+        $this->assertSame($kindOfProof === 'kid' ? null : $publicJwk, $validatedProof?->getHolderJwk());
+    }
+
+
+    public static function proofOfADeviceKeyProvider(): Iterator
+    {
+        foreach (['inline', 'kid', 'attestation'] as $kindOfProof) {
+            yield $kindOfProof . ', for an mdoc' => [$kindOfProof, true];
+            yield $kindOfProof . ', for another format' => [$kindOfProof, false];
+        }
+    }
+
+
+    /**
+     * A key which can not be a device key, in each kind of proof. It is refused as an invalid proof before the nonce
+     * is looked at, so that a wallet is not sent for another nonce for a proof which stays refused. Of the key a jwt
+     * proof is signed with, the check of the signature refuses some of it already.
+     *
+     * @param array<string,mixed> $members Added to the key.
+     * @throws \Throwable
+     */
+    #[DataProvider('keyWhichIsNoDeviceKeyProvider')]
+    public function testRefusesAKeyAnMdocCanNotBeBoundTo(
+        string $kindOfProof,
+        array $members,
+        string $errorCode,
+        string $message,
+    ): void {
+        $this->issuanceOfMdocs();
+        $this->verifierAccepts();
+        $this->noncesRefused('nonce-value', self::KEY_ATTESTATION_NONCE);
+        $key = JWKFactory::createECKey('P-256');
+        $publicJwk = $key->toPublic()->all() + $members;
+        $proofTypes = null;
+
+        if ($kindOfProof === 'attestation') {
+            $request = ['proofs' => ['attestation' => [
+                self::keyAttestationJwt([self::PUBLIC_EC_JWK, $publicJwk]),
+            ]]];
+            $proofTypes = new VciCredentialProofTypes(['attestation' => null]);
+        } elseif ($kindOfProof === 'inline') {
+            $request = $this->requestWithRealProofs([
+                $this->realProof(['jwk' => $publicJwk], without: ['kid'], key: $key),
+            ]);
+        } else {
+            $proofJwt = $this->realProof(key: $key);
+            $this->resolvedKeys[self::HOLDER_DID_URL] = $publicJwk;
+            $request = $this->requestWithRealProofs([$proofJwt]);
+        }
+
+        $this->assertRefusedForAnMdoc($errorCode, $message, $request, $proofTypes);
+    }
+
+
+    public static function keyWhichIsNoDeviceKeyProvider(): Iterator
+    {
+        $noDeviceKey = 'it takes a key for signatures on the curve P-256, P-384 or P-521';
+        $notVerified = 'Key proof signature could not be verified.';
+
+        $messages = ['inline' => $notVerified, 'kid' => $notVerified, 'attestation' => $noDeviceKey];
+
+        foreach ($messages as $kind => $message) {
+            // Fine but for the nonce, which is what is told then.
+            yield $kind . ', which can be one' => [$kind, [], 'invalid_nonce', 'c_nonce'];
+            yield $kind . ', for encryption' => [$kind, ['use' => 'enc'], 'invalid_proof', $message];
+            yield $kind . ', of another algorithm' => [$kind, ['alg' => 'ES384'], 'invalid_proof', $message];
+            yield $kind . ', to derive keys with' => [$kind, ['key_ops' => ['deriveKey']], 'invalid_proof', $message];
+            yield $kind . ', for signatures, and to derive keys with' => [
+                $kind,
+                ['use' => 'sig', 'key_ops' => ['verify', 'deriveKey']],
+                'invalid_proof',
+                $noDeviceKey,
+            ];
+        }
+    }
+
+
+    /**
+     * An attester may attest keys of any type, but an mdoc is bound only to those which can be device keys. The other
+     * formats are bound to them as before.
+     *
+     * @throws \Throwable
+     */
+    public function testRefusesAnAttestedKeyOfATypeAnMdocCanNotBeBoundTo(): void
+    {
+        $this->issuanceOfMdocs();
+        $this->verifierAccepts();
+        $proofTypes = new VciCredentialProofTypes(['attestation' => null]);
+        $request = ['proofs' => ['attestation' => [self::keyAttestationJwt([self::rsaPublicKey(2048)])]]];
+
+        $this->assertCount(1, $this->validateWith($request, $proofTypes));
+        $this->assertRefusedForAnMdoc('invalid_proof', 'on the curve P-256, P-384 or P-521', $request, $proofTypes);
+    }
+
+
+    /**
+     * The algorithms are asked for the format: a jwt proof signed with one no device key signs with is refused for an
+     * mdoc, as not advertised.
+     *
+     * @throws \Throwable
+     */
+    public function testHoldsAProofForAnMdocToTheAlgorithmsAdvertisedForIt(): void
+    {
+        $this->issuanceOfMdocs();
+        $overrides = [
+            'getAlgorithm' => 'RS256',
+            'getKeyId' => null,
+            'getJsonWebKey' => self::rsaPublicKey(2048),
+        ];
+        $request = $this->requestWith($overrides);
+
+        $this->assertCount(1, $this->sut()->validateRequest(
+            $request,
+            VciCredentialBindingPolicyEnum::ProofBound,
+            $this->accessTokenMock,
+        ));
+        $this->assertRefusedForAnMdoc('invalid_proof', 'an algorithm this issuer does not advertise', $request);
+    }
+
+
+    /**
+     * An attestation proof is signed by whoever attests the keys, whose algorithm is not that of a device key.
+     *
+     * @throws \Throwable
+     */
+    public function testTakesAnAttestationForAnMdocSignedWithAnAlgorithmAJwtProofMayNotHave(): void
+    {
+        $this->issuanceOfMdocs();
+        $this->verifierAccepts();
+        $attestation = self::keyAttestationJwt([self::PUBLIC_EC_JWK], [], SignatureAlgorithmEnum::ES384);
+
+        $this->assertCount(1, $this->sut()->validateRequest(
+            ['proofs' => ['attestation' => [$attestation]]],
+            VciCredentialBindingPolicyEnum::ProofBound,
+            $this->accessTokenMock,
+            new VciCredentialProofTypes(['attestation' => null]),
+            true,
+        ));
+    }
+
+
+    /**
+     * The key of a proof for an mdoc is one of the curve of the proof's algorithm. What the signature check would say
+     * of it is another matter: the proof here passes it.
+     */
+    public function testRefusesAKeyOfAnotherCurveThanTheAlgorithmOfAProofForAnMdoc(): void
+    {
+        $this->issuanceOfMdocs();
+        $request = $this->requestWith([
+            'getAlgorithm' => 'ES256',
+            'getKeyId' => null,
+            'getJsonWebKey' => JWKFactory::createECKey('P-384')->toPublic()->all(),
+        ]);
+
+        $this->assertRefusedForAnMdoc('invalid_proof', 'is not one its algorithm can be used with.', $request);
+    }
+
+
+    /**
+     * What the attester says a key is for holds for the credential too, whatever the wallet left out of it in its
+     * proof. An attestation the configuration does not require is not verified, so nothing it says is taken.
+     *
+     * @param list<array<string,mixed>> $members What the attestation has the key of the proof with, for each time it
+     * attests it.
+     * @throws \Throwable
+     */
+    #[DataProvider('attestedKeyOfAProofProvider')]
+    public function testHoldsTheKeyOfAProofForAnMdocToWhatItsAttestationSaysOfIt(
+        array $members,
+        ?string $refusal,
+    ): void {
+        $this->issuanceOfMdocs();
+        $this->verifierAccepts();
+        $key = JWKFactory::createECKey('P-256');
+        $request = $this->requestWithRealProofs([$this->realProof(
+            ['key_attestation' => self::keyAttestationJwt([
+                self::OTHER_PUBLIC_EC_JWK + ['use' => 'enc'],
+                ...array_map(static fn(array $more): array => $key->toPublic()->all() + $more, $members),
+            ])],
+            key: $key,
+        )]);
+        $validate = fn(VciCredentialProofTypes $proofTypes, bool $isForMdoc): array => $this->sut()->validateRequest(
+            $request,
+            VciCredentialBindingPolicyEnum::ProofBound,
+            $this->accessTokenMock,
+            $proofTypes,
+            $isForMdoc,
+        );
+
+        $this->assertCount(1, $validate(self::jwtRequiringKeyAttestations(), false));
+        $this->assertCount(1, $validate(VciCredentialProofTypes::jwtOnly(), true));
+
+        if ($refusal === null) {
+            $this->assertCount(1, $validate(self::jwtRequiringKeyAttestations(), true));
+
+            return;
+        }
+
+        $this->assertRefusedForAnMdoc('invalid_proof', $refusal, $request, self::jwtRequiringKeyAttestations());
+    }
+
+
+    public static function attestedKeyOfAProofProvider(): Iterator
+    {
+        $notOnce = 'has to attest the key of the proof exactly once';
+
+        yield 'nothing of it' => [[[]], null];
+        yield 'that it is for signatures' => [[['use' => 'sig', 'kid' => 'one']], null];
+        yield 'that it is for encryption' => [[['use' => 'enc']], 'it takes a key for signatures'];
+        yield 'two things, the first of which fits' => [[['use' => 'sig'], ['use' => 'enc']], $notOnce];
+        yield 'two things, the second of which fits' => [[['use' => 'enc'], ['use' => 'sig']], $notOnce];
+        yield 'the same twice' => [[[], []], $notOnce];
     }
 }

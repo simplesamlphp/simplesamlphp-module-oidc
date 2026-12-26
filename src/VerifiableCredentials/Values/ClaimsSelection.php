@@ -102,7 +102,9 @@ class ClaimsSelection
             foreach ($nodes as $node) {
                 $edges = [$this->edgeOf($node, $component)];
 
-                if (is_int($component)) {
+                // An index is of one element of those `null` is of. A negative integer is none: in an mdoc it is the
+                // key of a map (OpenID4VCI 1.0 Appendix C.2).
+                if (is_int($component) && $component >= 0) {
                     $edges[] = $this->edgeOf($node, null);
                 }
 

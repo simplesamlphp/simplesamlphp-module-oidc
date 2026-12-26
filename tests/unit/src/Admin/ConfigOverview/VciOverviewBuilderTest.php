@@ -15,6 +15,7 @@ use SimpleSAML\Module\oidc\Admin\ConfigOverview\Section;
 use SimpleSAML\Module\oidc\Admin\ConfigOverview\VciOverviewBuilder;
 use SimpleSAML\Module\oidc\Codebooks\ApiScopesEnum;
 use SimpleSAML\Module\oidc\Codebooks\ConfigOverviewValueTypeEnum;
+use SimpleSAML\Module\oidc\Codebooks\MdocDerivedDateEnum;
 use SimpleSAML\Module\oidc\Codebooks\StatusListKeyProfileEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciCredentialBindingPolicyEnum;
 use SimpleSAML\Module\oidc\Codebooks\VciIssuerIdentifierModeEnum;
@@ -37,6 +38,7 @@ use SimpleSAML\OpenID\ValueAbstracts\SignatureKeyPairBag;
 use SimpleSAML\OpenID\X509;
 use SimpleSAML\OpenID\X509\Certificate;
 use SimpleSAML\Test\Module\oidc\unit\VerifiableCredentials\CertificateBuilder;
+use SpomkyLabs\Pki\X509\Certificate\Extension\ExtendedKeyUsageExtension;
 use stdClass;
 use Stringable;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
@@ -591,12 +593,12 @@ class VciOverviewBuilderTest extends TestCase
         $this->assertIsArray($configurations);
         $this->assertSame(
             'Verifiable Credential configuration [NoFormat] has no format this issuer issues (jwt_vc_json, ' .
-            'dc+sd-jwt, vc+sd-jwt).',
+            'dc+sd-jwt, vc+sd-jwt, mso_mdoc).',
             $configurations[0]['fault'],
         );
         $this->assertSame(
             'Verifiable Credential configuration [BogusFormat] has no format this issuer issues (jwt_vc_json, ' .
-            'dc+sd-jwt, vc+sd-jwt).',
+            'dc+sd-jwt, vc+sd-jwt, mso_mdoc).',
             $configurations[1]['fault'],
         );
 
@@ -3535,15 +3537,11 @@ class VciOverviewBuilderTest extends TestCase
 
     /**
      * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain|\Throwable> $chains What
-     * each configured signer resolves to.
-     * @return array{?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row,
-     * ?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row} The rows of the signers and of what deviates.
-     * @throws \Exception
+     * each configured signer resolves to, the first of them being the active one.
      */
-    protected function mdocSignerRows(array $chains): array
+    protected function mdocSignerResolver(array $chains): MdocSignerResolver
     {
-        $resolverMock = $this->createMock(MdocSignerResolver::class);
-        $resolverMock->method('resolve')->willReturnCallback(function (int $position) use ($chains): MdocSigner {
+        $resolve = function (int $position) use ($chains): MdocSigner {
             $chain = $chains[$position];
 
             return $chain instanceof Throwable ? throw $chain : new MdocSigner(
@@ -3551,10 +3549,65 @@ class VciOverviewBuilderTest extends TestCase
                 CoseAlgorithmEnum::ES256,
                 $chain,
             );
-        });
+        };
+        $resolverMock = $this->createMock(MdocSignerResolver::class);
+        $resolverMock->method('resolve')->willReturnCallback($resolve);
+        $resolverMock->method('resolveActive')->willReturnCallback(static fn(): MdocSigner => $resolve(0));
+
+        return $resolverMock;
+    }
+
+
+    /**
+     * What the overview is given of a deployment which issues an mdoc of a residence and its country.
+     *
+     * @return array<string,mixed>
+     */
+    protected static function mdocOverrides(string $docType = 'org.example.1.residence'): array
+    {
+        return [
+            ModuleConfig::OPTION_VCI_ENABLED => true,
+            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
+                'Residence' => [
+                    'format' => 'mso_mdoc',
+                    'doctype' => $docType,
+                    'credential_metadata' => ['claims' => [
+                        ['path' => ['org.example.1', 'nationality', null]],
+                        ['path' => ['org.example.1', 'place', 'locality']],
+                    ]],
+                ],
+            ],
+            ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => ['Residence' => 'P1D'],
+            ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => ['Residence' => [
+                ['c' => ['org.example.1', 'nationality']],
+                ['l' => ['org.example.1', 'place', 'locality']],
+                ['mail' => ['org.example.1', 'mail']],
+            ]],
+            ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => ['Residence' => ['org.example.1' => [
+                'nationality' => ['tstr'],
+                'place' => ['locality' => 'tstr'],
+                'issue_date' => 'full-date',
+            ]]],
+            ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => ['Residence' => ['org.example.1' => [
+                'issuing_country' => 'HR',
+                'issue_date' => MdocDerivedDateEnum::ValidFrom,
+            ]]],
+        ];
+    }
+
+
+    /**
+     * @param list<\SimpleSAML\Module\oidc\VerifiableCredentials\Values\VciCertificateChain|\Throwable> $chains What
+     * each configured signer resolves to.
+     * @return array{?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row,
+     * ?\SimpleSAML\Module\oidc\Admin\ConfigOverview\Row} The rows of the signers and of what deviates.
+     * @throws \Exception
+     */
+    protected function mdocSignerRows(array $chains, array $overrides = []): array
+    {
         $sections = $this->buildVciOverviewBuilder(
-            [ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => array_fill(0, count($chains), [])],
-            mdocSignerResolver: $resolverMock,
+            [ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS => array_fill(0, count($chains), []), ...$overrides],
+            mdocSignerResolver: $this->mdocSignerResolver($chains),
         )->build();
 
         return [
@@ -3633,6 +3686,218 @@ class VciOverviewBuilderTest extends TestCase
         $this->assertSame('N/A', $signers?->getValue());
         $this->assertStringContainsString('no mdoc credential can be issued', (string)$signers->getWarning());
         $this->assertNull($deviations);
+    }
+
+
+    /**
+     * Paths are shown as JSON, since a namespace has dots of its own.
+     *
+     * @throws \Exception
+     */
+    public function testShowsWhatAnMdocConfigurationIssues(): void
+    {
+        $sections = $this->buildVciOverviewBuilder(
+            self::mdocOverrides(),
+            mdocSignerResolver: $this->mdocSignerResolver([$this->certificateChain(leaf: 'CN=Signer,C=HR')]),
+        )->build();
+        $row = $this->findRowForOption($sections, ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED);
+        $configuration = $row?->getValue()[0] ?? null;
+
+        $this->assertIsArray($configuration);
+        $this->assertSame('mso_mdoc', $configuration['format']);
+        $this->assertNull($configuration['fault']);
+        $this->assertSame('org.example.1.residence', $configuration['doctype']);
+        $this->assertNull($configuration['vct']);
+        $this->assertSame(
+            ['["org.example.1","nationality",null]', '["org.example.1","place","locality"]'],
+            $configuration['claimPaths'],
+        );
+        $mapping = static fn(string $attribute, string $path, ?string $reason = null): array => [
+            'attribute' => $attribute,
+            'path' => $path,
+            'ineffectiveReason' => $reason,
+            'isEffective' => $reason === null,
+            'hasIgnoredPairs' => false,
+        ];
+        $this->assertSame(
+            [
+                $mapping('c', '["org.example.1","nationality"]'),
+                $mapping('l', '["org.example.1","place","locality"]'),
+                $mapping('mail', '["org.example.1","mail"]', 'notDeclared'),
+            ],
+            $configuration['attributeMappings'],
+        );
+        $this->assertStringContainsString('never reaches the credential', (string)$row?->getWarning());
+
+        $this->assertSame(
+            self::mdocOverrides()[ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES],
+            $this->findRowForOption($sections, ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES)?->getValue(),
+        );
+        $this->assertSame(
+            ['Residence' => ['org.example.1' => [
+                'issuing_country' => 'HR',
+                'issue_date' => 'MdocDerivedDateEnum::ValidFrom',
+            ]]],
+            $this->findRowForOption($sections, ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS)?->getValue(),
+        );
+        $this->assertNull($this->findRowByLabel($sections, 'mdoc Issuing Place'));
+    }
+
+
+    /**
+     * What can not be read is the fault of the configuration, and leaves the rest of the screen as it is.
+     *
+     * @throws \Exception
+     */
+    public function testShowsAnMdocConfigurationWhoseMappingCanNotBeUsed(): void
+    {
+        $sections = $this->buildVciOverviewBuilder(
+            [
+                ...self::mdocOverrides(),
+                ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => ['Residence' => ['org.example.1' => ['place' => 'x']]],
+            ],
+            mdocSignerResolver: $this->mdocSignerResolver([$this->certificateChain()]),
+        )->build();
+        $row = $this->findRowForOption($sections, ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED);
+        $configuration = $row?->getValue()[0] ?? null;
+
+        $this->assertIsArray($configuration);
+        $this->assertStringContainsString('can not be used', (string)$configuration['fault']);
+        $this->assertSame([], $configuration['attributeMappings']);
+        $this->assertNull($this->findRowByLabel($sections, 'mdoc Issuing Place'));
+    }
+
+
+    public function testShowsNoMdocDataElementsByDefault(): void
+    {
+        $sections = $this->buildVciOverviewBuilder([ModuleConfig::OPTION_VCI_ENABLED => true])->build();
+
+        foreach (
+            [ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES, ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS] as $option
+        ) {
+            $row = $this->findRowForOption($sections, $option);
+
+            $this->assertSame('None configured', $row?->getValue());
+            $this->assertNull($row->getWarning());
+        }
+
+        $this->assertNull($this->findRowByLabel($sections, 'mdoc Issuing Place'));
+    }
+
+
+    /**
+     * Verifiers compare the country with the certificate's, which here is the one of the signer which signs, not of
+     * the one after it.
+     *
+     * @throws \Exception
+     */
+    public function testWarnsOfAnIssuingPlaceWhichIsNotTheOneOfTheDocumentSigner(): void
+    {
+        $sections = $this->buildVciOverviewBuilder(
+            self::mdocOverrides(),
+            mdocSignerResolver: $this->mdocSignerResolver([
+                $this->certificateChain(leaf: 'CN=Signer,C=SI'),
+                $this->certificateChain(leaf: 'CN=Next Signer,C=HR'),
+            ]),
+        )->build();
+        $row = $this->findRowByLabel($sections, 'mdoc Issuing Place');
+
+        $this->assertSame(['Residence' => ['["org.example.1","issuing_country"]']], $row?->getValue());
+        $this->assertNotNull($row->getWarning());
+
+        // The signer has its own row for that.
+        $sections = $this->buildVciOverviewBuilder(
+            self::mdocOverrides(),
+            mdocSignerResolver: $this->mdocSignerResolver([new RuntimeException('expired')]),
+        )->build();
+        $this->assertNull($this->findRowByLabel($sections, 'mdoc Issuing Place'));
+    }
+
+
+    /**
+     * @throws \Exception
+     */
+    public function testWarnsOfAnIssuingPlaceBesideAnMdocConfigurationWhichCanNotBeUsed(): void
+    {
+        $overrides = self::mdocOverrides();
+        $configurations = $overrides[ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED];
+        $elementTypes = $overrides[ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES];
+        $broken = ['org.example.1' => ['place' => 'x']];
+        $sections = $this->buildVciOverviewBuilder(
+            [
+                ...$overrides,
+                ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED => [
+                    'Before' => $configurations['Residence'],
+                    ...$configurations,
+                    'After' => $configurations['Residence'],
+                ],
+                ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => [
+                    'Before' => $broken,
+                    ...$elementTypes,
+                    'After' => $broken,
+                ],
+            ],
+            mdocSignerResolver: $this->mdocSignerResolver([$this->certificateChain(leaf: 'CN=Signer,C=SI')]),
+        )->build();
+
+        $this->assertSame(
+            ['Residence' => ['["org.example.1","issuing_country"]']],
+            $this->findRowByLabel($sections, 'mdoc Issuing Place')?->getValue(),
+        );
+    }
+
+
+    /**
+     * An entry holds one attribute, and what is beside it is ignored, as for the other formats.
+     *
+     * @throws \Exception
+     */
+    public function testWarnsOfAnEntryWithFurtherAttributesInTheMappingOfAnMdoc(): void
+    {
+        $row = $this->findRowForOption(
+            $this->buildVciOverviewBuilder(
+                [
+                    ...self::mdocOverrides(),
+                    ModuleConfig::OPTION_VCI_USER_ATTRIBUTE_TO_CREDENTIAL_CLAIM_PATH_MAP => ['Residence' => [
+                        ['c' => ['org.example.1', 'nationality'], 'co' => ['org.example.1', 'country']],
+                        ['l' => ['org.example.1', 'place', 'locality']],
+                    ]],
+                ],
+                mdocSignerResolver: $this->mdocSignerResolver([$this->certificateChain()]),
+            )->build(),
+            ModuleConfig::OPTION_VCI_CREDENTIAL_CONFIGURATIONS_SUPPORTED,
+        );
+
+        $this->assertIsArray($row?->getValue());
+        $this->assertSame(
+            ['c' => true, 'l' => false],
+            array_column($row->getValue()[0]['attributeMappings'], 'hasIgnoredPairs', 'attribute'),
+        );
+        $this->assertStringContainsString('only the first pair', (string)$row->getWarning());
+    }
+
+
+    /**
+     * The purpose of a certificate mobile driving licences are signed with is only wanted where any is issued.
+     *
+     * @throws \Exception
+     */
+    public function testWantsThePurposeOfDrivingLicencesOnlyWhereAnyIsIssued(): void
+    {
+        $extensions = [ExtendedKeyUsageExtension::create(true, '1.2.3')];
+
+        foreach (['org.example.1.residence' => false, 'org.iso.18013.5.1.mDL' => true] as $docType => $isWanted) {
+            [, $deviations] = $this->mdocSignerRows(
+                [$this->certificateChain(moreExtensions: $extensions)],
+                self::mdocOverrides($docType),
+            );
+
+            $this->assertSame(
+                $isWanted,
+                str_contains((string)json_encode($deviations?->getValue()), '1.0.18013.5.1.2'),
+                $docType,
+            );
+        }
     }
 
 
@@ -4049,6 +4314,7 @@ class VciOverviewBuilderTest extends TestCase
         array $uris = ['https://op.example.org'],
         array $dnsNames = [],
         string $leaf = 'CN=Test Credential Issuer',
+        array $moreExtensions = [],
     ): VciCertificateChain {
         $rootKey = CertificateBuilder::ecKey();
         $intermediateKey = CertificateBuilder::ecKey();
@@ -4059,7 +4325,7 @@ class VciOverviewBuilderTest extends TestCase
                 CertificateBuilder::ecKey(),
                 'CN=Test Intermediate CA',
                 $intermediateKey,
-                CertificateBuilder::leafExtensions($uris, $dnsNames),
+                [...CertificateBuilder::leafExtensions($uris, $dnsNames), ...$moreExtensions],
             ),
             CertificateBuilder::certificate(
                 'CN=Test Intermediate CA',

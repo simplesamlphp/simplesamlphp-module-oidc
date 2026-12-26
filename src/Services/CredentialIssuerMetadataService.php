@@ -11,6 +11,7 @@ use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Utils\Routes;
 use SimpleSAML\Module\oidc\Utils\VciContextResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\KeyAttestationVerifier;
+use SimpleSAML\Module\oidc\VerifiableCredentials\MdocSignerResolver;
 use SimpleSAML\Module\oidc\VerifiableCredentials\VciCertificateChainResolver;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
 use SimpleSAML\OpenID\Codebooks\CredentialFormatIdentifiersEnum;
@@ -57,6 +58,7 @@ class CredentialIssuerMetadataService
         protected readonly DidFactory $didFactory,
         protected readonly VciCertificateChainResolver $vciCertificateChainResolver,
         protected readonly KeyAttestationVerifier $keyAttestationVerifier,
+        protected readonly MdocSignerResolver $mdocSignerResolver,
     ) {
     }
 
@@ -104,8 +106,10 @@ class CredentialIssuerMetadataService
         $isVciHaipEnabled = $this->moduleConfig->getVciHaipEnabled();
 
         // Nor while nothing could be signed: a certificate chain of the active key which can not be used (an expired
-        // one, say) fails the document as it fails issuance.
-        $this->vciCertificateChainResolver->resolveFor($signatureKeyPair);
+        // one, say) fails the document as it fails issuance. The key signs no mdoc, which has a document signer.
+        if ($this->moduleConfig->isAnyVciCredentialSignedAsJwt()) {
+            $this->vciCertificateChainResolver->resolveFor($signatureKeyPair);
+        }
 
         // Nor while a configuration takes key attestations which could not be verified: trust anchors which can not
         // be used fail the document as they fail the Credential Request.
@@ -117,17 +121,20 @@ class CredentialIssuerMetadataService
 
         $isAnyConfigurationProofBound = false;
 
-        // Every credential configuration advertises the one algorithm the active signing key uses,
-        // because that is the only one issuance will actually sign with. Advertising the algorithms of
-        // the other configured pairs would invite a wallet to ask for a credential this issuer would
+        // Every credential configuration advertises the one algorithm the active signing key uses (for an mdoc, that
+        // of the active document signer), because that is the only one issuance will actually sign with. Advertising
+        // the algorithms of the other configured pairs would invite a wallet to ask for a credential this issuer would
         // then sign with something else.
         /** @psalm-suppress MixedAssignment */
         foreach ($credentialConfigurationsSupported as $credentialConfigurationId => $credentialConfiguration) {
             $credentialConfigurationId = (string) $credentialConfigurationId;
             if (is_array($credentialConfiguration)) {
-                $credentialConfiguration[ClaimsEnum::CredentialSigningAlgValuesSupported->value] = [
-                    $signatureKeyPair->getSignatureAlgorithm()->value,
-                ];
+                $credentialFormatId = $credentialConfiguration[ClaimsEnum::Format->value] ?? null;
+                $isMdoc = $credentialFormatId === CredentialFormatIdentifiersEnum::MsoMdoc->value;
+
+                $credentialConfiguration[ClaimsEnum::CredentialSigningAlgValuesSupported->value] = $isMdoc ?
+                $this->mdocSigningAlgorithms() :
+                [$signatureKeyPair->getSignatureAlgorithm()->value];
 
                 $bindingPolicy = $this->moduleConfig->getVciCredentialBindingPolicyFor($credentialConfigurationId);
 
@@ -143,12 +150,14 @@ class CredentialIssuerMetadataService
                 // credentials publishes this document without its DID settings ever being read. Nor does
                 // one which follows HAIP, which binds a credential to the key itself however a proof names
                 // it, nor one which takes no jwt proof: an attestation proof carries its keys as keys, bound
-                // as a key sent inline is, and names no DID.
+                // as a key sent inline is, and names no DID. Nor does an mdoc, which holds the key itself, as a
+                // COSE Key.
                 $proofTypes = $bindingPolicy->requiresKeyProof() ?
                 $this->moduleConfig->getVciCredentialProofTypesFor($credentialConfigurationId) :
                 null;
                 $bindingMethods = match (true) {
                     $proofTypes === null => null,
+                    $isMdoc => [VciCredentialBindingPolicyEnum::BINDING_METHOD_COSE_KEY],
                     $isVciHaipEnabled => $bindingPolicy->bindingMethodsUnderHaip(),
                     !$proofTypes->offers(VciProofTypeEnum::Jwt) => [VciCredentialBindingPolicyEnum::BINDING_METHOD_JWK],
                     default => $bindingPolicy->bindingMethodsFrom($this->resolvableDidMethods()),
@@ -163,10 +172,8 @@ class CredentialIssuerMetadataService
                     // attestation, may be signed with (OpenId4VciProofValidator), and what it requires of key
                     // attestations.
                     $credentialConfiguration[ClaimsEnum::ProofTypesSupported->value] = $proofTypes->toMetadata(
-                        $this->moduleConfig
-                            ->getSupportedAlgorithms()
-                            ->getSignatureAlgorithmBag()
-                            ->getAllNamesUnique(),
+                        fn(VciProofTypeEnum $proofType): array =>
+                        $this->moduleConfig->getVciProofSigningAlgorithms($proofType, $isMdoc),
                     );
                 } else {
                     // Both fields go, not just one. OpenID4VCI requires `proof_types_supported` wherever
@@ -180,8 +187,6 @@ class CredentialIssuerMetadataService
                         $credentialConfiguration[ClaimsEnum::ProofTypesSupported->value],
                     );
                 }
-
-                $credentialFormatId = $credentialConfiguration[ClaimsEnum::Format->value] ?? null;
 
                 if ($credentialFormatId === CredentialFormatIdentifiersEnum::VcSdJwt->value) {
                     $atContext = $this->vciContextResolver->resolve(
@@ -244,6 +249,23 @@ class CredentialIssuerMetadataService
         }
 
         return $metadata;
+    }
+
+
+    /**
+     * The COSE identifiers of the algorithm the active document signer signs with: the one in the header of the
+     * credentials, and the one which names the curve of the key as well (RFC 9864), for a wallet which looks for that
+     * one. OpenID4VCI 1.0 Appendix A.2.2 allows either of them here.
+     *
+     * @return list<int>
+     * @throws \SimpleSAML\Error\ConfigurationError When the document signer can not be used, which fails the document
+     * as it fails issuance.
+     */
+    protected function mdocSigningAlgorithms(): array
+    {
+        $algorithm = $this->mdocSignerResolver->resolveActive()->getAlgorithm();
+
+        return [$algorithm->value, $algorithm->getFullySpecifiedIdentifier()];
     }
 
 

@@ -79,6 +79,9 @@ class ClaimsSelectionTest extends TestCase
         yield 'a member for every element' => [['a', 'b'], ['a', null], false];
         yield 'a name like the index' => [['a', '0'], ['a', 0], false];
         yield 'an index like the name' => [['a', 0], ['a', '0'], false];
+        // The key of a map in an mdoc, which is no element of an array.
+        yield 'a negative integer for every element' => [['a', -1], ['a', null], false];
+        yield 'the same negative integer' => [['a', -1], ['a', -1], true];
     }
 
 
