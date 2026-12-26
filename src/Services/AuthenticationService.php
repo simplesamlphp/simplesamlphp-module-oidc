@@ -32,7 +32,6 @@ use SimpleSAML\Module\oidc\Exceptions\OidcException;
 use SimpleSAML\Module\oidc\Factories\AuthSimpleFactory;
 use SimpleSAML\Module\oidc\Factories\Entities\UserEntityFactory;
 use SimpleSAML\Module\oidc\Factories\ProcessingChainFactory;
-use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Repositories\ClientRepository;
 use SimpleSAML\Module\oidc\Repositories\UserRepository;
@@ -40,6 +39,7 @@ use SimpleSAML\Module\oidc\Server\Associations\RelyingPartyAssociation;
 use SimpleSAML\Module\oidc\Server\RequestTypes\AuthorizationRequest;
 use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
+use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 
 class AuthenticationService
 {
@@ -66,7 +66,6 @@ class AuthenticationService
         private readonly ModuleConfig $moduleConfig,
         private readonly ProcessingChainFactory $processingChainFactory,
         private readonly StateService $stateService,
-        private readonly Helpers $helpers,
         private readonly RequestParamsResolver $requestParamsResolver,
         private readonly UserEntityFactory $userEntityFactory,
     ) {
@@ -89,8 +88,14 @@ class AuthenticationService
         ServerRequestInterface $request,
         OAuth2AuthorizationRequest $authorizationRequest,
     ): array {
-        // TODO mivanci v7 Fix: client has already been resolved up to this point, but we are again fetching it from DB.
-        $oidcClient = $this->helpers->client()->getFromRequest($request, $this->clientRepository);
+        // The client the request was validated for, which is the one the authorization code is issued to. It must not
+        // be read from the request again: the request can name another client as well, and that one must not decide
+        // which authentication source and which authentication processing filters apply.
+        $oidcClient = $authorizationRequest->getClient();
+        if (! $oidcClient instanceof ClientEntityInterface) {
+            throw new OidcException('Unexpected client entity type.');
+        }
+
         $authSimple = $this->authSimpleFactory->build($oidcClient);
 
         $this->authSourceId = $authSimple->getAuthSource()->getAuthId();
@@ -221,8 +226,13 @@ class AuthenticationService
                 fn(/** @param array-key $key */ $key) => $key !== 'secret',
                 ARRAY_FILTER_USE_KEY,
             ),
+            // Read as the request was validated: from the query of a GET, from the body of a POST. What the other one
+            // carries was not validated, and the filters must not see it.
             'AuthorizationRequestParameters' => array_filter(
-                $this->requestParamsResolver->getAll($request),
+                $this->requestParamsResolver->getAllBasedOnAllowedMethods(
+                    $request,
+                    [HttpMethodsEnum::GET, HttpMethodsEnum::POST],
+                ),
                 function (/** @param array-key $key */ $key) {
                     $authzParams = ['response_type', 'client_id', 'redirect_uri', 'scope', 'code_challenge_method'];
                     return in_array($key, $authzParams, true);
@@ -230,6 +240,11 @@ class AuthenticationService
                 ARRAY_FILTER_USE_KEY,
             ),
         ];
+
+        // Always the client the code is issued to. A client registered automatically (OpenID Federation) is identified
+        // by the issuer of its Request Object, and the client_id parameter can differ from it.
+        $state['Oidc']['AuthorizationRequestParameters']['client_id'] =
+        (string) $state['Oidc']['RelyingPartyMetadata']['id'];
 
         // Source and destination entity IDs, useful for e.g. F-ticks logging...
         $state['Source'] = ['entityid' => $state['Oidc']['OpenIdProviderMetadata']['issuer']];

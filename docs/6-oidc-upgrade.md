@@ -3,6 +3,44 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.7.0 to 6.7.1
+
+A security fix. An authorization request could name two clients, for example
+one in the `client_id` parameter and another one in an unsigned Request Object.
+The authorization code, or the tokens in the implicit flow, were issued to one
+of them, while the other one decided which authentication source the user
+logged in with, and was the client the authentication processing filters saw in
+`$state['Destination']` and `$state['Oidc']['RelyingPartyMetadata']`. A user
+could so log in to a client without the authentication source set for it, or
+without the filter rules for it, using an account in the authentication source
+of the other client. The client the response is issued to now decides both.
+
+All versions from 6.0.0 to 6.7.0 are affected. If any of your clients has its
+own authentication source, or an authentication processing filter treats some
+clients differently, upgrade as soon as you can. This is most urgent if two
+authentication sources can give different people the same user identifier
+(`ModuleConfig::OPTION_AUTH_USER_IDENTIFIER_ATTRIBUTE`): a user of one could
+then log in as a user of the other. No configuration change is required.
+
+The upgrade protects new logins only. If you suspect that someone used this
+before it, also deal with what such a login left behind:
+
+- Its tokens stay valid until they expire or are revoked, and a refresh token
+can still be exchanged for new ones.
+- End the session in the client's application itself. A logout from the OP may
+not reach it, since the login was recorded for the other client.
+- If two authentication sources share user identifiers, the login may have
+replaced the stored claims of another user. Those are written again when that
+user next logs in.
+
+If you have your own authentication processing filter which reads
+`$state['Oidc']['AuthorizationRequestParameters']`: its values come from the
+query of a GET or the body of a POST, and from the Request Object, which takes
+precedence. Parameters in the other part of the request are no longer included,
+and `client_id` is always the client the response is issued to. The other values
+are as the client sent them: the module does not validate each of them in every
+flow.
+
 ## Version 6.6 to 6.7
 
 `simplesamlphp/openid`, the library the module uses for OpenID Federation and

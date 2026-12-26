@@ -6,6 +6,7 @@ namespace SimpleSAML\Test\Module\oidc\unit\Services;
 
 use Laminas\Diactoros\ServerRequest;
 use Laminas\Diactoros\Uri;
+use League\OAuth2\Server\Entities\ClientEntityInterface as OAuth2ClientEntityInterface;
 use League\OAuth2\Server\RequestTypes\AuthorizationRequest as OAuth2AuthorizationRequest;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestDox;
@@ -34,6 +35,7 @@ use SimpleSAML\Module\oidc\Services\SessionService;
 use SimpleSAML\Module\oidc\Services\StateService;
 use SimpleSAML\Module\oidc\Utils\ClaimTranslatorExtractor;
 use SimpleSAML\Module\oidc\Utils\RequestParamsResolver;
+use SimpleSAML\OpenID\Codebooks\HttpMethodsEnum;
 use SimpleSAML\Session;
 
 /**
@@ -79,8 +81,6 @@ class AuthenticationServiceTest extends TestCase
     protected MockObject $stateServiceMock;
     protected MockObject $userEntityMock;
     protected MockObject $userRepositoryMock;
-    protected MockObject $helpersMock;
-    protected MockObject $clientHelperMock;
     protected MockObject $requestParamsResolverMock;
     protected MockObject $userEntityFactoryMock;
 
@@ -119,12 +119,9 @@ class AuthenticationServiceTest extends TestCase
         $this->serverRequestMock->method('getUri')->willReturn(new Uri(self::URI));
         $this->sessionServiceMock->method('getCurrentSession')->willReturn($this->sessionMock);
 
-        $this->helpersMock = $this->createMock(Helpers::class);
-        $this->clientHelperMock = $this->createMock(Helpers\Client::class);
-        $this->helpersMock->method('client')->willReturn($this->clientHelperMock);
-
         $this->requestParamsResolverMock = $this->createMock(RequestParamsResolver::class);
-        $this->requestParamsResolverMock->method('getAll')->with($this->serverRequestMock)
+        $this->requestParamsResolverMock->method('getAllBasedOnAllowedMethods')
+            ->with($this->serverRequestMock, [HttpMethodsEnum::GET, HttpMethodsEnum::POST])
             ->willReturn(self::AUTHZ_REQUEST_PARAMS);
 
         $this->userEntityFactoryMock = $this->createMock(UserEntityFactory::class);
@@ -148,7 +145,6 @@ class AuthenticationServiceTest extends TestCase
                      $this->moduleConfigMock,
                      $this->processingChainFactoryMock,
                      $this->stateServiceMock,
-                     $this->helpersMock,
                      $this->requestParamsResolverMock,
                      $this->userEntityFactoryMock,
                 ],
@@ -459,7 +455,6 @@ class AuthenticationServiceTest extends TestCase
                                      $this->moduleConfigMock,
                                      $this->processingChainFactoryMock,
                                      $this->stateServiceMock,
-                                     $this->helpersMock,
                                      $this->requestParamsResolverMock,
                                      $this->userEntityFactoryMock,
                                  ])
@@ -468,7 +463,7 @@ class AuthenticationServiceTest extends TestCase
 
         $this->moduleConfigMock->method('getAuthProcFilters')->willReturn([]);
         $this->authSimpleMock->expects($this->once())->method('isAuthenticated')->willReturn(true);
-        $this->clientHelperMock->method('getFromRequest')->willReturn($this->clientEntityMock);
+        $this->authorizationRequestMock->method('getClient')->willReturn($this->clientEntityMock);
         $authenticationServiceMock->method('prepareStateArray')->with(
             $this->authSimpleMock,
             $this->clientEntityMock,
@@ -485,6 +480,56 @@ class AuthenticationServiceTest extends TestCase
             ),
             self::STATE,
         );
+    }
+
+    /**
+     * The request itself can name another client than the one it was validated for.
+     */
+    public function testItProcessesRequestForTheClientItWasValidatedFor(): void
+    {
+        $otherClientMock = $this->createMock(ClientEntity::class);
+        $otherClientMock->method('toArray')->willReturn(['id' => 'otherclientid']);
+        $this->clientRepositoryMock->method('findById')->willReturn($otherClientMock);
+
+        $this->authorizationRequestMock->method('getClient')->willReturn($this->clientEntityMock);
+        $this->authSimpleMock->method('isAuthenticated')->willReturn(true);
+        $this->authSimpleMock->method('getAuthSource')->willReturn($this->authSourceMock);
+        $this->moduleConfigMock->method('getAuthProcFilters')->willReturn([]);
+
+        $this->authSimpleFactoryMock->expects($this->atLeastOnce())->method('build')->with($this->clientEntityMock);
+
+        $state = $this->mock()->processRequest($this->serverRequestMock, $this->authorizationRequestMock);
+
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Destination']['entityid']);
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Oidc']['RelyingPartyMetadata']['id']);
+    }
+
+    public function testStateNamesTheClientItIsPreparedForInTheRequestParameters(): void
+    {
+        $this->requestParamsResolverMock = $this->createMock(RequestParamsResolver::class);
+        $this->requestParamsResolverMock->method('getAllBasedOnAllowedMethods')
+            ->willReturn([...self::AUTHZ_REQUEST_PARAMS, 'client_id' => 'otherclientid']);
+        $this->authSimpleMock->method('getAuthSource')->willReturn($this->authSourceMock);
+
+        $state = $this->mock()->prepareStateArray(
+            $this->authSimpleMock,
+            $this->clientEntityMock,
+            $this->serverRequestMock,
+            $this->authorizationRequestMock,
+        );
+
+        $this->assertSame(self::AUTHZ_REQUEST_PARAMS, $state['Oidc']['AuthorizationRequestParameters']);
+    }
+
+    public function testItRefusesToProcessRequestWithoutAnOidcClient(): void
+    {
+        $this->authorizationRequestMock->method('getClient')
+            ->willReturn($this->createMock(OAuth2ClientEntityInterface::class));
+
+        $this->authSimpleFactoryMock->expects($this->never())->method('build');
+        $this->expectException(OidcException::class);
+
+        $this->mock()->processRequest($this->serverRequestMock, $this->authorizationRequestMock);
     }
 
     /**
@@ -550,7 +595,6 @@ class AuthenticationServiceTest extends TestCase
             $this->moduleConfigMock,
             $this->processingChainFactoryMock,
             $this->stateServiceMock,
-            $this->helpersMock,
             $this->requestParamsResolverMock,
             $this->userEntityFactoryMock,
         ) extends AuthenticationService {

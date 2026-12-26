@@ -364,7 +364,6 @@ class Container implements ContainerInterface
             $moduleConfig,
             $processingChainFactory,
             $stateService,
-            $helpers,
             $requestParamsResolver,
             $userEntityFactory,
         );
