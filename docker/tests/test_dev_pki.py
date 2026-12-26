@@ -1,4 +1,5 @@
-"""Tests of docker/dev-pki.py, docker/generate-dev-certs.sh and conformance-tests/with-op.py.
+"""Tests of docker/dev-pki.py, docker/generate-dev-certs.sh, conformance-tests/with-op.py and
+conformance-tests/vci-suite-config.py.
 
     python3 -m unittest discover docker/tests
 
@@ -8,6 +9,7 @@ in for it.
 
 import datetime
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -571,7 +573,8 @@ class CheckoutTestCase(PkiTestCase):
         os.makedirs(self.path("ssp"))
         os.makedirs(os.path.join(self.checkout, "conformance-tests"))
         for name in ("docker/dev-pki.py", "docker/generate-dev-certs.sh", "conformance-tests/with-op.py",
-                     "conformance-tests/vci-haip-config.py",
+                     "conformance-tests/vci-suite-config.py",
+                     "conformance-tests/conformance-vci-issuer.json",
                      "conformance-tests/conformance-vci-issuer-haip.template.json"):
             shutil.copy(os.path.join(ROOT, name), os.path.join(self.checkout, name))
 
@@ -581,6 +584,90 @@ class CheckoutTestCase(PkiTestCase):
         output = process.stdout.decode("utf-8", "replace")
         self.assertEqual(fails, process.returncode != 0, output)
         return output
+
+
+    def write_suite_configurations(self):
+        self.run_command(sys.executable, os.path.join(self.checkout, "conformance-tests", "vci-suite-config.py"))
+
+    def suite_configurations(self):
+        """What vci-suite-config.py has written, by the part of the name after "conformance-vci-issuer-"."""
+        found = {}
+        for name in os.listdir(os.path.join(self.checkout, "conformance-tests")):
+            match = re.fullmatch(r"conformance-vci-issuer-(.*)(?<!\.template)\.json", name)
+            if match is not None:
+                with open(os.path.join(self.checkout, "conformance-tests", name), encoding="utf-8") as file:
+                    found[match.group(1)] = json.load(file)
+        return found
+
+
+class SuiteConfigurationsTest(CheckoutTestCase):
+    SD_JWT_RUNS = {"haip", "haip-key-attestation", "haip-attestation"}
+    MDOC_RUNS = {"mdoc", "haip-mdoc"}
+
+    def setUp(self):
+        super().setUp()
+        self.run_command("bash", self.path("generate-dev-certs.sh"))
+        self.write_suite_configurations()
+
+    def read(self, *path):
+        with open(self.path(*path), encoding="ascii") as file:
+            return file.read()
+
+    def test_each_run_trusts_the_issuer_of_its_credentials(self):
+        configurations = self.suite_configurations()
+
+        self.assertEqual(self.SD_JWT_RUNS | self.MDOC_RUNS, set(configurations))
+        jwt_anchor = self.read("ssp", "oidc_module_vci_trust_anchors.pem")
+        for run, configuration in configurations.items():
+            mdoc = run in self.MDOC_RUNS
+            with self.subTest(run):
+                self.assertEqual(self.read("ssp", "mdoc", "active", ANCHORS) if mdoc else jwt_anchor,
+                                 configuration["credential"]["trust_anchor_pem"])
+                self.assertEqual(mdoc, configuration["vci"]["credential_configuration_id"].endswith("MsoMdoc"))
+                # The suite wants the anchor of Status List Tokens for every run of the HAIP plan.
+                self.assertEqual(jwt_anchor if run.startswith("haip") else None,
+                                 configuration["credential"].get("status_list_trust_anchor_pem"))
+
+    def test_an_mdoc_run_is_otherwise_the_run_of_its_plan(self):
+        configurations = self.suite_configurations()
+        with open(os.path.join(ROOT, "conformance-tests", "conformance-vci-issuer.json"), encoding="utf-8") as file:
+            issuer_configuration = json.load(file)
+
+        for run, base in (("mdoc", issuer_configuration), ("haip-mdoc", configurations["haip"])):
+            with self.subTest(run):
+                for name in ("alias", "client", "client2", "browser", "client_attestation", "override"):
+                    self.assertEqual(base.get(name), configurations[run].get(name), name)
+
+    def test_they_go_once_what_they_hold_is_replaced(self):
+        everything = self.SD_JWT_RUNS | self.MDOC_RUNS
+        for what, command, left in (
+                ("nothing", ["true"], everything),
+                ("the signer", [sys.executable, self.script, "mdoc", "--renew-signer"], everything),
+                ("the root of the signer", [sys.executable, self.script, "mdoc", "--force"], self.SD_JWT_RUNS),
+                ("the signing key's root", ["rm", self.path("ssp", "oidc_module_vci_trust_anchors.pem")], {"mdoc"}),
+                ("the wallet provider", ["rm", self.path("vci-pki", "wallet-provider-root-ca.key")], {"mdoc"}),
+                ("the key attester", ["rm", self.path("vci-pki", "key-attester.key")], {"mdoc"})):
+            with self.subTest(what):
+                self.write_suite_configurations()
+                self.run_command(*command)
+                output = self.run_command("bash", self.path("generate-dev-certs.sh"))
+                self.assertEqual(left, set(self.suite_configurations()))
+                self.assertEqual(len(everything - left), output.count("which no longer matches"))
+
+    def test_they_go_as_well_when_the_run_stops_once_the_root_of_the_signer_is_replaced(self):
+        with open(self.script, "a", encoding="utf-8") as file:
+            file.write('    if sys.argv[1] == "mdoc":\n        sys.exit("stopped")\n')
+
+        for what, command, arguments, left in (
+                ("no other root", ["true"], [], self.SD_JWT_RUNS | self.MDOC_RUNS),
+                ("a root is missing", ["rm", "-r", self.path("vci-pki", "mdoc")], [], self.SD_JWT_RUNS),
+                ("--force", ["true"], ["--force"], self.SD_JWT_RUNS)):
+            with self.subTest(what):
+                self.write_suite_configurations()
+                self.run_command(*command)
+                output = self.run_command("bash", self.path("generate-dev-certs.sh"), *arguments, fails=True)
+                self.assertIn("stopped", output)
+                self.assertEqual(left, set(self.suite_configurations()))
 
 
 class GenerateDevCertsTest(CheckoutTestCase):
@@ -604,6 +691,23 @@ class GenerateDevCertsTest(CheckoutTestCase):
         self.assertNotEqual(old, self.signer())
         for name in ("ssp/oidc_module_vci_ec_p256_01.key", "nginx-certs/default.key"):
             self.assertNotEqual(first[name], self.files()[name], name)
+
+    def test_the_wallets_of_an_earlier_version_get_the_scopes_of_this_one(self):
+        self.run_command("bash", self.path("generate-dev-certs.sh"))
+        first = self.files()
+        wallets = first["conformance-vci-haip.sql"]
+        scope = b',"PersonIdentificationDataMsoMdoc"]'
+        self.assertEqual(2, wallets.count(scope))
+        with open(self.path("conformance-vci-haip.sql"), "wb") as file:
+            file.write(wallets.replace(scope, b"]"))
+
+        self.run_command("bash", self.path("generate-dev-certs.sh"))
+
+        # The secrets are random.
+        self.assertEqual(re.sub(rb"'_[0-9a-f]{42}'", b"", wallets),
+                         re.sub(rb"'_[0-9a-f]{42}'", b"", self.files()["conformance-vci-haip.sql"]))
+        others = {**self.files(), "conformance-vci-haip.sql": wallets}
+        self.assertEqual(first, others)
 
     def test_an_unknown_option_is_refused(self):
         self.assertIn("Usage: generate-dev-certs.sh", self.run_command(
@@ -647,6 +751,7 @@ class WithOpTest(CheckoutTestCase):
         output = self.run_command(*self.command("--haip", "--", "sh", "-c", 'echo "in $1"; ls "$1"', "sh", "{configs}"),
                                   **self.environment())
         self.assertIn("conformance-vci-issuer-haip.json", output)
+        self.assertIn("conformance-vci-issuer-mdoc.json", output)
         self.assertFalse(os.path.exists(re.search("^in (.*)$", output, re.M).group(1)))
         self.assertTrue(any("--force-recreate oidc-op" in call for call in self.calls()))
 

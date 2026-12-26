@@ -58,7 +58,7 @@ vci_issuer_host='op.local.stack-dev.cirrusidentity.com'
 # attestation-based client authentication): a root CA, an issuing CA, and the attester's key and certificate,
 # which names the attester's identifier as a URI. conformance-vci-haip.sql registers the two wallets with that
 # root as their trust anchor, the issuing CA's key and the attester's identity, and
-# conformance-tests/vci-haip-config.py gives the suite the attester's key and chain. All of it stays in vci-pki/
+# conformance-tests/vci-suite-config.py gives the suite the attester's key and chain. All of it stays in vci-pki/
 # but the SQL and the key attestation trust anchors, which the image is built with.
 wallet_root_key="$vci_pki_dir/wallet-provider-root-ca.key"
 wallet_root_certificate="$vci_pki_dir/wallet-provider-root-ca.crt"
@@ -70,24 +70,34 @@ wallet_attester='https://wallet-provider.example.org'
 # The wallet provider's key attester, which signs the key attestations of the HAIP runs with credential
 # configurations requiring them (OpenID4VCI 1.0 Appendix D, HAIP 1.0 section 4.5.1): a key and certificate of its own
 # under the same issuing CA, so that no key signs both kinds of attestation. docker/ssp/module_oidc.php trusts the
-# wallet provider's root for key attestations, and conformance-tests/vci-haip-config.py gives the suite the key and
+# wallet provider's root for key attestations, and conformance-tests/vci-suite-config.py gives the suite the key and
 # its chain.
 key_attester_key="$vci_pki_dir/key-attester.key"
 key_attester_certificate="$vci_pki_dir/key-attester.crt"
 key_attestation_trust_anchors="$docker_dir/ssp/oidc_module_vci_key_attestation_trust_anchors.pem"
 haip_clients_sql="$docker_dir/conformance-vci-haip.sql"
-# The suite configurations conformance-tests/vci-haip-config.py writes from what this script issues, one for each run
-# of the HAIP plan.
+# The suite configurations conformance-tests/vci-suite-config.py writes from what this script issues: one for each run
+# of the HAIP plan, and those of the runs with mdoc credentials, one of the HAIP plan among them.
+suite_configurations_dir="$(dirname -- "$docker_dir")/conformance-tests"
 haip_suite_configurations=(
-    "$(dirname -- "$docker_dir")/conformance-tests/conformance-vci-issuer-haip.json"
-    "$(dirname -- "$docker_dir")/conformance-tests/conformance-vci-issuer-haip-key-attestation.json"
-    "$(dirname -- "$docker_dir")/conformance-tests/conformance-vci-issuer-haip-attestation.json"
+    "$suite_configurations_dir/conformance-vci-issuer-haip.json"
+    "$suite_configurations_dir/conformance-vci-issuer-haip-key-attestation.json"
+    "$suite_configurations_dir/conformance-vci-issuer-haip-attestation.json"
+    "$suite_configurations_dir/conformance-vci-issuer-haip-mdoc.json"
 )
+mdoc_suite_configurations=(
+    "$suite_configurations_dir/conformance-vci-issuer-mdoc.json"
+    "$suite_configurations_dir/conformance-vci-issuer-haip-mdoc.json"
+)
+# The root CA of the active mdoc document signer, which docker/dev-pki.py issues.
+mdoc_trust_anchors="$docker_dir/ssp/mdoc/active/oidc_module_vci_mdoc_trust_anchors.pem"
 # The wallets' client IDs, as conformance-tests/conformance-vci-issuer-haip.template.json names them, and the
 # suite alias their redirect URIs are under.
 haip_client_id='_7ff937efbab1adc7dc52218bf73fd657af340f28fe'
 haip_client2_id='_33c54116b858fb21ac5d743080d7619f201a84142b'
 haip_alias='simplesamlphp-module-oidc-vci-haip'
+# The scopes the wallets are registered with: those of every credential configuration of docker/ssp/module_oidc.php.
+haip_client_scopes='["ResearchAndScholarshipCredentialDcSdJwt","ResearchAndScholarshipCredentialDcSdJwtKeyAttested","ResearchAndScholarshipCredentialDcSdJwtAttestation","PersonIdentificationDataMsoMdoc"]'
 
 # docker-compose.yml publishes the OP as op.local.stack-dev.cirrusidentity.com
 # with CERT_NAME=default, so the certificate has to cover that name.
@@ -348,12 +358,25 @@ write_haip_clients_sql() {
                 name='VCI HAIP Conformance Wallet 2'
             fi
             echo 'INSERT INTO oidc_client (id, secret, name, description, auth_source, redirect_uri, scopes, is_enabled, is_confidential, registration_type, extra_metadata)'
-            echo "VALUES ('$id', '_$(openssl rand -hex 21)', '$name', 'A wallet of the OpenID4VCI issuer HAIP test plan, attested by its wallet provider', 'example-userpass', '$(haip_redirect_uris "$client")', '[\"ResearchAndScholarshipCredentialDcSdJwt\",\"ResearchAndScholarshipCredentialDcSdJwtKeyAttested\",\"ResearchAndScholarshipCredentialDcSdJwtAttestation\"]', 1, 1, 'manual', '$extra_metadata');"
+            echo "VALUES ('$id', '_$(openssl rand -hex 21)', '$name', 'A wallet of the OpenID4VCI issuer HAIP test plan, attested by its wallet provider', 'example-userpass', '$(haip_redirect_uris "$client")', '$haip_client_scopes', 1, 1, 'manual', '$extra_metadata');"
         done
     } > "$haip_clients_sql.tmp"
 
     chmod 644 "$haip_clients_sql.tmp"
     mv -f "$haip_clients_sql.tmp" "$haip_clients_sql"
+}
+
+# Succeeds if the wallets' SQL is one of an earlier version of this script, with other scopes.
+haip_clients_sql_is_outdated() {
+    [ -f "$haip_clients_sql" ] && ! grep -qF -- "'$haip_client_scopes'" "$haip_clients_sql"
+}
+
+retire_suite_configuration() {
+    if [ -f "$1" ]; then
+        rm -f "$1"
+        echo "Removed conformance-tests/${1##*/}, which no longer matches; write it again" \
+            'with conformance-tests/vci-suite-config.py.'
+    fi
 }
 
 # The suite configurations hold the attesters' keys and chains and the issuer's trust anchor. Once either PKI is
@@ -362,10 +385,24 @@ retire_haip_suite_configuration() {
     local suite_configuration
 
     for suite_configuration in "${haip_suite_configurations[@]}"; do
-        if [ -f "$suite_configuration" ]; then
-            rm -f "$suite_configuration"
-            echo "Removed conformance-tests/${suite_configuration##*/}, which no longer matches; write it again" \
-                'with conformance-tests/vci-haip-config.py.'
+        retire_suite_configuration "$suite_configuration"
+    done
+}
+
+# Those of the mdoc runs hold the document signer's root CA, which docker/dev-pki.py replaces on its own. They go if
+# it is another one than theirs, whichever run of this script replaced it.
+retire_outdated_mdoc_suite_configurations() {
+    local anchor suite_configuration
+
+    if [ ! -f "$mdoc_trust_anchors" ]; then
+        return
+    fi
+
+    # As the JSON string it is there, as in write_haip_clients_sql().
+    anchor="$(awk '{ printf "%s\\n", $0 }' "$mdoc_trust_anchors")"
+    for suite_configuration in "${mdoc_suite_configurations[@]}"; do
+        if [ -f "$suite_configuration" ] && ! grep -qF -- "$anchor" "$suite_configuration"; then
+            retire_suite_configuration "$suite_configuration"
         fi
     done
 }
@@ -375,6 +412,8 @@ mdoc_arguments=()
 if [ "$force" = true ]; then
     mdoc_arguments=(--force)
 fi
+# Once the script ends, also if it fails or is stopped after the root CA was replaced.
+trap retire_outdated_mdoc_suite_configurations EXIT
 python3 "$docker_dir/dev-pki.py" mdoc ${mdoc_arguments[@]+"${mdoc_arguments[@]}"}
 
 generated=false
@@ -412,7 +451,7 @@ if needs_generating "$wallet_root_key" || needs_generating "$wallet_root_certifi
     generated=true
 fi
 
-if needs_generating "$haip_clients_sql" || [ "$wallet_provider_issued" = true ]; then
+if needs_generating "$haip_clients_sql" || [ "$wallet_provider_issued" = true ] || haip_clients_sql_is_outdated; then
     write_haip_clients_sql
     generated=true
 fi

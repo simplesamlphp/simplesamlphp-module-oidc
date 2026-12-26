@@ -336,12 +336,13 @@ jobs:
         # anchors, which the OP image is built with, and the mdoc root CA, its
         # document signer and its CRL, which the OP serves.
         run: ./docker/generate-dev-certs.sh
-      - name: Write the HAIP conformance configuration
+      - name: Write the HAIP and mdoc conformance configurations
         working-directory: ./main
         # The suite configurations of the HAIP plan's runs hold what the step
         # above issued: the attesters' keys and certificate chains, and the
-        # trust anchor of the issuer's certificates.
-        run: python3 ./conformance-tests/vci-haip-config.py
+        # trust anchor of the issuer's certificates. Those of the runs with
+        # mdoc credentials hold the root CA of the mdoc document signer.
+        run: python3 ./conformance-tests/vci-suite-config.py
       - name: Start SSP docker
         working-directory: ./main
         # Must run after conformance suite since they share a docker network.
@@ -416,6 +417,22 @@ jobs:
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-skips.json "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=issuer_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=pre_authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" ./main/conformance-tests/conformance-vci-issuer.json || STATUS=$?
           kill $DRIVER || true
           exit $STATUS
+      - name: Run VCI issuer conformance tests (mdoc)
+        # The plan with credential_format=mdoc: the wallet-initiated authorization code flow for the PID
+        # credential of docker/ssp/module_oidc.php, whose attributes come from the login. An mdoc carries no
+        # status, so nothing is expected to fail; the suite skips the same two tests as for dc+sd-jwt.
+        run: |
+          ./conformance-suite/scripts/run-test-plan.py  --expected-skips-file ./main/conformance-tests/vci-issuer-skips.json "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=mdoc][vci_authorization_code_flow_variant=wallet_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" ./main/conformance-tests/conformance-vci-issuer-mdoc.json
+      - name: Run VCI issuer conformance tests (mdoc, pre-authorized code)
+        # And the pre-authorized code grant, where the attributes come from the credential offer API instead.
+        timeout-minutes: 15
+        run: |
+          python3 ./main/conformance-tests/vci-offer-driver.py --use-tx-code --credential-configuration-id PersonIdentificationDataMsoMdoc &
+          DRIVER=$!
+          STATUS=0
+          ./conformance-suite/scripts/run-test-plan.py  --expected-skips-file ./main/conformance-tests/vci-issuer-skips.json "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=mdoc][vci_authorization_code_flow_variant=issuer_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=pre_authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" ./main/conformance-tests/conformance-vci-issuer-mdoc.json || STATUS=$?
+          kill $DRIVER || true
+          exit $STATUS
       - name: Check where codes, access tokens, pushed requests and issuer states were stored
         working-directory: ./main
         # Before the restart below, which starts a new database: this covers every plan above.
@@ -470,6 +487,13 @@ jobs:
         timeout-minutes: 30
         run: |
           ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-haip-warnings.json --expected-skips-file ./main/conformance-tests/vci-issuer-haip-skips.json "oid4vci-1_0-issuer-haip-test-plan[credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=wallet_initiated]" ./main/conformance-tests/conformance-vci-issuer-haip-attestation.json
+      - name: Run VCI issuer HAIP conformance tests (mdoc)
+        # The plan with credential_format=mdoc, for the same PID credential as
+        # the issuer plan's mdoc runs above. It takes no key attestations, so
+        # the skips are those of the first run of this plan.
+        timeout-minutes: 30
+        run: |
+          ./conformance-suite/scripts/run-test-plan.py  --expected-failures-file ./main/conformance-tests/vci-issuer-haip-warnings.json --expected-skips-file "./main/conformance-tests/vci-issuer-haip-skips.json|./main/conformance-tests/vci-issuer-haip-unattested-skips.json" "oid4vci-1_0-issuer-haip-test-plan[credential_format=mdoc][vci_authorization_code_flow_variant=wallet_initiated]" ./main/conformance-tests/conformance-vci-issuer-haip-mdoc.json
       - name: Check where codes, access tokens, pushed requests and issuer states were stored (HAIP)
         working-directory: ./main
         # The HAIP plans, in the database the restart above started.

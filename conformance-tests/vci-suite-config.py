@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the suite configurations of the OpenID4VCI issuer HAIP test plan.
+"""Write the suite configurations of the OpenID4VCI issuer test plans which need generated keys or certificates.
 
 conformance-tests/conformance-vci-issuer-haip.template.json is the configuration of
 oid4vci-1_0-issuer-haip-test-plan but for what docker/generate-dev-certs.sh issues anew for each
@@ -8,10 +8,15 @@ provider's attester; the key and chain it signs key attestations with, as the wa
 attester; and the trust anchor of the issuer's certificates, which the suite validates the x5c
 chains of credentials and Status List Tokens against. This script fills them in from
 docker/vci-pki/ and docker/ssp/ and writes, into conformance-tests/, one configuration for each
-run of the plan (RUNS):
+run of the plan (RUNS).
+
+It also writes those of the runs with mdoc credentials, one of the HAIP plan and one of
+oid4vci-1_0-issuer-test-plan, whose other runs take conformance-tests/conformance-vci-issuer.json as
+it is (MDOC_RUN, MDOC_HAIP_RUN). They have the root CA of the mdoc document signer (its IACA) as the
+trust anchor of the credential.
 
     ./docker/generate-dev-certs.sh
-    python3 conformance-tests/vci-haip-config.py
+    python3 conformance-tests/vci-suite-config.py
 
 Run it again whenever generate-dev-certs.sh has issued new keys or certificates. It needs only the
 standard library.
@@ -42,6 +47,11 @@ RUNS = {
     "conformance-vci-issuer-haip-attestation.json": (
         "ResearchAndScholarshipCredentialDcSdJwtAttestation", "attestation"),
 }
+
+# The runs with credential_format=mdoc, and the credential configuration both select.
+MDOC_RUN = "conformance-vci-issuer-mdoc.json"
+MDOC_HAIP_RUN = "conformance-vci-issuer-haip-mdoc.json"
+MDOC_CREDENTIAL_CONFIGURATION_ID = "PersonIdentificationDataMsoMdoc"
 
 
 def read_pem(path, label):
@@ -137,6 +147,26 @@ def signing_jwk(pki, name, kid):
     return jwk
 
 
+def read_trust_anchor(path):
+    """The PEM file of a trust anchor. The suite takes one certificate as each."""
+    with open(path, encoding="ascii") as f:
+        text = f.read()
+    if text.count("-----BEGIN CERTIFICATE-----") != 1:
+        sys.exit("{}: expected exactly one certificate".format(path))
+    return text
+
+
+def mdoc_run(config, trust_anchor):
+    """The configuration of the same plan's run with mdoc credentials."""
+    config = json.loads(json.dumps(config))
+    config["vci"]["credential_configuration_id"] = MDOC_CREDENTIAL_CONFIGURATION_ID
+    # Beside it, the HAIP plan's has the trust anchor of Status List Tokens, which the suite wants for any format.
+    config.setdefault("credential", {})["trust_anchor_pem"] = trust_anchor
+    config["description"] += " This run selects the mdoc credential configuration {}.".format(
+        MDOC_CREDENTIAL_CONFIGURATION_ID)
+    return config
+
+
 def write_private(path, config):
     """Write the configuration so that only its owner can read it: it holds the attesters' private keys,
     which are kept so as the key files are."""
@@ -154,28 +184,33 @@ def main():
     parser.add_argument(
         "--template", default=os.path.join(ROOT, "conformance-tests", "conformance-vci-issuer-haip.template.json"))
     parser.add_argument(
+        "--issuer-config", default=os.path.join(ROOT, "conformance-tests", "conformance-vci-issuer.json"),
+        help="the configuration of the issuer plan without HAIP")
+    parser.add_argument(
         "--output-dir", default=os.path.join(ROOT, "conformance-tests"), help="where the configurations go")
     parser.add_argument("--pki", default=os.path.join(ROOT, "docker", "vci-pki"), help="where the wallet provider PKI is")
     parser.add_argument(
         "--issuer-trust-anchors", default=os.path.join(ROOT, "docker", "ssp", "oidc_module_vci_trust_anchors.pem"))
+    parser.add_argument(
+        "--mdoc-trust-anchors", default=os.path.join(
+            ROOT, "docker", "ssp", "mdoc", "active", "oidc_module_vci_mdoc_trust_anchors.pem"))
     args = parser.parse_args()
 
     with open(args.template, encoding="utf-8") as f:
         config = json.load(f)
+    with open(args.issuer_config, encoding="utf-8") as f:
+        issuer_config = json.load(f)
 
     attester = signing_jwk(args.pki, "wallet-attester", "wallet-attester")
     key_attester = signing_jwk(args.pki, "key-attester", "key-attester")
 
-    with open(args.issuer_trust_anchors, encoding="ascii") as f:
-        issuer_trust_anchors = f.read()
-    # The suite takes one certificate as each anchor.
-    if issuer_trust_anchors.count("-----BEGIN CERTIFICATE-----") != 1:
-        sys.exit("{}: expected exactly one certificate".format(args.issuer_trust_anchors))
+    issuer_trust_anchor = read_trust_anchor(args.issuer_trust_anchors)
+    mdoc_trust_anchor = read_trust_anchor(args.mdoc_trust_anchors)
 
     config["client_attestation"]["attester_jwks"] = {"keys": [attester]}
     config["client_attestation"]["key_attestation_jwks"] = {"keys": [key_attester]}
-    config["credential"]["trust_anchor_pem"] = issuer_trust_anchors
-    config["credential"]["status_list_trust_anchor_pem"] = issuer_trust_anchors
+    config["credential"]["trust_anchor_pem"] = issuer_trust_anchor
+    config["credential"]["status_list_trust_anchor_pem"] = issuer_trust_anchor
 
     for filename, selection in RUNS.items():
         run_config = json.loads(json.dumps(config))
@@ -187,6 +222,9 @@ def main():
                                            " attestations, and prefers the {} proof type.").format(
                 credential_configuration_id, proof_type)
         write_private(os.path.join(args.output_dir, filename), run_config)
+
+    write_private(os.path.join(args.output_dir, MDOC_RUN), mdoc_run(issuer_config, mdoc_trust_anchor))
+    write_private(os.path.join(args.output_dir, MDOC_HAIP_RUN), mdoc_run(config, mdoc_trust_anchor))
 
 
 if __name__ == "__main__":

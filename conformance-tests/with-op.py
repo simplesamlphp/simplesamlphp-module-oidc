@@ -6,8 +6,8 @@
 
 It builds the OP image, creates the OP container of docker/docker-compose.yml anew, with a fresh database, checks
 that the image holds the keys and certificates of this checkout, and runs the command. "{configs}" in an argument
-becomes the directory it writes the suite configurations of the HAIP plan to (vci-haip-config.py), which is there
-for as long as the command runs.
+becomes the directory it writes the suite configurations of the HAIP plan and of the runs with mdoc credentials to
+(vci-suite-config.py), which is there for as long as the command runs.
 
 Meanwhile docker/generate-dev-certs.sh waits, so that the OP, the suite and the CRLs keep to the same keys, and so
 does another run of this script, from this checkout or another one, which would take the OP away. The conformance suite has to be running (see
@@ -185,7 +185,7 @@ def main():
             op.start(not options.no_build, options.haip)
             op.wait_until_ready()
             op.check()
-            run([sys.executable, os.path.join(ROOT, "conformance-tests", "vci-haip-config.py"),
+            run([sys.executable, os.path.join(ROOT, "conformance-tests", "vci-suite-config.py"),
                  "--output-dir", configurations], check=True)
             command = [argument.replace("{configs}", configurations) for argument in options.command]
             # Ctrl-C reaches the command too: let it clean up, and then this does. A handler, unlike SIG_IGN, is not

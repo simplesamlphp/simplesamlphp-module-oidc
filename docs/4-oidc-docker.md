@@ -75,8 +75,8 @@ if you would rather use a locally trusted certificate.
 | `docker/vci-pki/mdoc/` | The roots, with their private keys. |
 
 The certificates follow the ISO/IEC 18013-5 profiles as the OpenID conformance
-suite checks them. The document signer is provisional: its extended key usage is
-a placeholder, so expect to issue another one. The configuration of the OP names
+suite checks them. The document signer is for tests only: its extended key usage
+is a placeholder. The configuration of the OP names
 it under `vci_mdoc_signer_key_pairs`, and its root under
 `vci_mdoc_trust_anchors_filename` (see
 [Document signers for mdoc credentials](3-oidc-configuration.md#document-signers-for-mdoc-credentials)).

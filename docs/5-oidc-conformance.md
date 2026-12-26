@@ -135,6 +135,22 @@ conformance-suite/scripts/run-test-plan.py \
   ${OIDC_MODULE_FOLDER}/conformance-tests/conformance-vci-issuer.json
 kill %1
 
+# OpenID4VCI issuer, mdoc credentials (see "mdoc credentials" below), with the suite
+# configuration written first
+python3 ${OIDC_MODULE_FOLDER}/conformance-tests/vci-suite-config.py
+conformance-suite/scripts/run-test-plan.py \
+  --expected-skips-file ${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-skips.json \
+  "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=mdoc][vci_authorization_code_flow_variant=wallet_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" \
+  ${OIDC_MODULE_FOLDER}/conformance-tests/conformance-vci-issuer-mdoc.json
+
+python3 ${OIDC_MODULE_FOLDER}/conformance-tests/vci-offer-driver.py --use-tx-code \
+  --credential-configuration-id PersonIdentificationDataMsoMdoc &
+conformance-suite/scripts/run-test-plan.py \
+  --expected-skips-file ${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-skips.json \
+  "oid4vci-1_0-issuer-test-plan[sender_constrain=dpop][client_auth_type=private_key_jwt][credential_format=mdoc][vci_authorization_code_flow_variant=issuer_initiated][authorization_request_type=simple][openid=plain_oauth][fapi_request_method=unsigned][vci_grant_type=pre_authorization_code][vci_credential_encryption=plain][fapi_profile=vci][fapi_response_mode=plain_response]" \
+  ${OIDC_MODULE_FOLDER}/conformance-tests/conformance-vci-issuer-mdoc.json
+kill %1
+
 # OpenID4VCI issuer HAIP (see "OpenID4VCI issuer HAIP plan" below): the OP container
 # created anew with OIDC_CONFORMANCE_VCI_HAIP=1 (=0 to go back to the default), and
 # the suite configurations written first. For a cache-only run, add
@@ -145,7 +161,7 @@ kill %1
 OIDC_CONFORMANCE_VCI_HAIP=1 OIDC_VERSION=@dev docker compose \
   -f ${OIDC_MODULE_FOLDER}/docker/docker-compose.yml \
   --project-directory ${OIDC_MODULE_FOLDER} up -d --no-build --force-recreate oidc-op
-python3 ${OIDC_MODULE_FOLDER}/conformance-tests/vci-haip-config.py
+python3 ${OIDC_MODULE_FOLDER}/conformance-tests/vci-suite-config.py
 conformance-suite/scripts/run-test-plan.py \
   --expected-failures-file ${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-warnings.json \
   --expected-skips-file "${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-skips.json|${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-unattested-skips.json" \
@@ -169,6 +185,13 @@ for run in key-attestation attestation; do
     "oid4vci-1_0-issuer-haip-test-plan[credential_format=sd_jwt_vc][vci_authorization_code_flow_variant=wallet_initiated]" \
     ${OIDC_MODULE_FOLDER}/conformance-tests/conformance-vci-issuer-haip-$run.json
 done
+
+# The same plan with mdoc credentials
+conformance-suite/scripts/run-test-plan.py \
+  --expected-failures-file ${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-warnings.json \
+  --expected-skips-file "${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-skips.json|${OIDC_MODULE_FOLDER}/conformance-tests/vci-issuer-haip-unattested-skips.json" \
+  "oid4vci-1_0-issuer-haip-test-plan[credential_format=mdoc][vci_authorization_code_flow_variant=wallet_initiated]" \
+  ${OIDC_MODULE_FOLDER}/conformance-tests/conformance-vci-issuer-haip-mdoc.json
 ```
 
 ### Keep one set of keys for a run
@@ -192,8 +215,8 @@ The script:
 1. builds the OP image and creates the OP container anew, with a fresh database;
 2. refuses to go on if the image holds other keys or certificates than the
    checkout, or if the OP does not serve a valid CRL;
-3. writes the suite configurations of the HAIP plan into a temporary directory,
-   which replaces `{configs}` in the command;
+3. writes the suite configurations of the HAIP plan and of the mdoc runs into a
+   temporary directory, which replaces `{configs}` in the command;
 4. runs the command, while the generator and other runs of the script, from any
    checkout, wait.
 
@@ -303,9 +326,10 @@ certification goes through the HAIP issuer plan, which CI runs as well (see
 [OpenID4VCI issuer HAIP plan](#openid4vci-issuer-haip-plan) below). A passing
 run is a test result, not a certification.
 
-The runs use the two clients seeded by `docker/conformance-vci.sql` and the suite
-configuration in `conformance-tests/conformance-vci-issuer.json`. CI runs the plan
-three times, over these flows:
+The runs use the two clients seeded by `docker/conformance-vci.sql`. CI runs the
+plan three times with `dc+sd-jwt` credentials and the suite configuration in
+`conformance-tests/conformance-vci-issuer.json`, over the flows below, and twice
+with [mdoc credentials](#mdoc-credentials):
 
 - `vci_grant_type=authorization_code`,
   `vci_authorization_code_flow_variant=wallet_initiated`,
@@ -331,10 +355,11 @@ OP's [credential offer API](8-api.md#credential-offer) and hands it to the
 waiting test. The OP mails the transaction code to the user, and the driver reads
 it from the Mailpit container of the Docker stack, which catches the OP's mail.
 
-All three runs share these variants:
+All runs share these variants, but for the first:
 
 - `credential_format=sd_jwt_vc`: the conformance image's `dc+sd-jwt` credential
-  configuration, `ResearchAndScholarshipCredentialDcSdJwt`.
+  configuration, `ResearchAndScholarshipCredentialDcSdJwt`. The mdoc runs have
+  `credential_format=mdoc`.
 - `client_auth_type=private_key_jwt`: the only one of the plan's client
   authentication methods this module supports.
 - `sender_constrain=dpop`: the plan offers only DPoP and mTLS, and the module
@@ -353,7 +378,8 @@ All three runs share these variants:
 
 Every test which runs passes, apart from the checks
 `conformance-tests/vci-issuer-warnings.json` records as expected failures. One
-applies to every run: the signature of the Status List Token. The conformance image turns Token Status
+applies to every run with `dc+sd-jwt` credentials: the signature of the Status
+List Token. The conformance image turns Token Status
 Lists on, so each credential carries a `status` claim, and the suite fetches the
 token it points at, parses it, reads the credential's status from it and checks
 its content type. In the batch test it also checks that the credentials of a
@@ -390,9 +416,46 @@ conformance image restricts TLS 1.2 to the four cipher suites RFC 9325 (BCP 195)
 section 4.2 recommends, in `docker/apache-override.cf`; Apache's default list
 also offers CBC suites, which the suite warns about.
 
-What the run leaves out:
+### mdoc credentials
 
-- Combinations of the variants beyond the three runs, such as
+With `credential_format=mdoc` the plan tests the image's `mso_mdoc` credential
+configuration, `PersonIdentificationDataMsoMdoc`: the Person Identification Data
+(PID) of the EUDI Wallet, with the document type and namespace
+`eu.europa.ec.eudi.pid.1`. CI runs it in the wallet-initiated flow and with a
+pre-authorized code. The user's attributes come from the login in the first run
+and from the [credential offer API](8-api.md#credential-offer) in the second. In
+both they have to fill every data element the PID Rulebook requires but the two
+the issuer itself gives, since the configuration marks each of them mandatory.
+
+Of each credential the suite checks:
+
+- the issuer's signature, the digests of the data elements, the document type,
+  and that the device key is the one the wallet proved;
+- when it was signed, and from and until when it is valid;
+- the document signer's certificate, its chain to the root CA, and its CRL, which
+  the OP container serves;
+- that the data elements the Rulebook requires are there, that it defines each one
+  which is, and that every value has the form it gives;
+- in the batch test, that the credentials hold the same data and are each bound to
+  another key; there and in the multiple-clients test, that their times do not
+  link them.
+
+Every test which runs passes, with no expected failure: the module puts no status
+into an mdoc, so there is no Status List Token to verify. The suite skips the same
+two tests as in the other runs.
+
+The root CA is created anew for each checkout, so
+`conformance-tests/vci-suite-config.py` writes the suite configuration,
+`conformance-vci-issuer-mdoc.json`, with it; run it after
+`docker/generate-dev-certs.sh`. The document signer is made for these tests only.
+The suite checks its certificate against the general profile of ISO/IEC 18013-5,
+and of the extended key usage only that there is a critical one, which here is a
+placeholder. So a passing run says nothing about the certificate a real PID
+provider needs.
+
+### What the runs leave out
+
+- Combinations of the variants beyond these runs, such as
   `authorization_details` in a wallet-initiated flow or an unsigned request
   with an offer.
 - The W3C credential formats (`jwt_vc_json`, `vc+sd-jwt`). The plan tests only
@@ -411,7 +474,8 @@ What the run leaves out:
 CI also runs `oid4vci-1_0-issuer-haip-test-plan`, the plan through which the
 OpenID Foundation certifies OpenID4VCI issuers, for `credential_format=sd_jwt_vc`
 in both its flows (`vci_authorization_code_flow_variant` `wallet_initiated` and
-`issuer_initiated`, the second with the offer driver, as above). The plan fixes
+`issuer_initiated`, the second with the offer driver, as above) and for
+`credential_format=mdoc` in the wallet-initiated one. The plan fixes
 its other variants: the authorization code grant, pushed and unsigned requests
 asking for the credential by its scope, DPoP, and wallets which authenticate
 with Wallet Attestations (`client_auth_type=client_attestation`). It runs the
@@ -440,14 +504,16 @@ and the attester by the URI its certificate names; the OP trusts the same root
 for key attestations (`docker/ssp/oidc_module_vci_key_attestation_trust_anchors.pem`).
 The suite needs the attesters' private keys and chains, and the trust anchor of
 the issuer's certificates, so its configurations are written by
-`conformance-tests/vci-haip-config.py` from
+`conformance-tests/vci-suite-config.py` from
 `conformance-tests/conformance-vci-issuer-haip.template.json`, one for each run;
 run it after `generate-dev-certs.sh`.
 
 The plan tests the credential configuration its configuration names. CI runs it
-four times: in both flows with `conformance-vci-issuer-haip.json`, whose
+five times: in both flows with `conformance-vci-issuer-haip.json`, whose
 configuration takes `jwt` proofs without key attestations, as most deployments'
-will; and in the wallet-initiated flow with
+will; in the wallet-initiated flow with `conformance-vci-issuer-haip-mdoc.json`,
+whose configuration is the PID one of the
+[mdoc runs above](#mdoc-credentials); and in that flow with
 `conformance-vci-issuer-haip-key-attestation.json`, whose configuration requires
 a key attestation in every `jwt` proof's `key_attestation` header, and with
 `conformance-vci-issuer-haip-attestation.json`, whose configuration takes
@@ -465,8 +531,10 @@ Every test which runs passes. The suite checks, among the rest:
   endpoints, and the refusal of each of its six faulty variants (a bad signature
   on either, an expired attestation, one without `sub`, a proof for another
   audience, a proof signed by another key);
-- the `x5c` chain of every credential and of the Status List Token, validated
-  against the issuer's trust anchor, and the holder's key in `cnf.jwk`;
+- the `x5c` chain of every `dc+sd-jwt` credential and of the Status List Token,
+  validated against the issuer's trust anchor, and the holder's key in `cnf.jwk`;
+- the certificate of the document signer of every mdoc credential, validated
+  against its root CA, and the holder's key as the device key;
 - the FAPI 2.0 provisions: pushed requests required and bound to their client,
   PKCE `S256` required, codes refused after 60 seconds and bound to their client
   and their DPoP key, `iss` in the authorization response, other response types
@@ -495,10 +563,9 @@ see `docker/ssp/modules/oidcconformance`), and the first of two visits with one
 
 What the run leaves out, beyond what the issuer plan above leaves out:
 
-- The `mso_mdoc` format (`credential_format=mso_mdoc`), which the module does
-  not issue. HAIP needs an issuer to issue one of its two credential profiles,
-  not both.
+- mdoc credentials in the issuer-initiated flow, which differs from the
+  wallet-initiated one only in how it starts.
 - Key attestations in the issuer-initiated flow, which takes the same proofs
-  as the wallet-initiated one.
+  as the wallet-initiated one, and for an mdoc credential.
 - The pre-authorized code grant and `authorization_details`, which the plan does
   not test under HAIP; the issuer plan above runs them.

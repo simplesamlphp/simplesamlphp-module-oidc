@@ -62,6 +62,11 @@ $researchAndScholarshipCredential = static fn(string $id): array => [
     ClaimsEnum::Vct->value => 'urn:example:ResearchAndScholarshipCredential',
 ];
 
+// The Person Identification Data (PID) of the EUDI Wallet as an mdoc, whose document type and namespace have the same
+// name. The suite knows it: it checks that the elements the PID Rulebook requires are there, and the value of each.
+$pid = 'eu.europa.ec.eudi.pid.1';
+$pidCredential = 'PersonIdentificationDataMsoMdoc';
+
 $config = [
     // The conformance suite is reached under two names, and the OP makes outbound requests to both.
     //
@@ -285,6 +290,61 @@ $config = [
             $researchAndScholarshipCredential('ResearchAndScholarshipCredentialDcSdJwtKeyAttested'),
         'ResearchAndScholarshipCredentialDcSdJwtAttestation' =>
             $researchAndScholarshipCredential('ResearchAndScholarshipCredentialDcSdJwtAttestation'),
+        // For the plans' runs with credential_format=mdoc. Every element the Rulebook requires is mandatory here, so a
+        // credential which would lack one is refused, whether the attributes come from the login or from an offer.
+        $pidCredential => [
+            ClaimsEnum::Format->value => CredentialFormatIdentifiersEnum::MsoMdoc->value,
+            ClaimsEnum::Scope->value => $pidCredential,
+            ClaimsEnum::Doctype->value => $pid,
+            ClaimsEnum::CredentialMetadata->value => [
+                ClaimsEnum::Display->value => [
+                    [
+                        ClaimsEnum::Name->value => 'Person Identification Data',
+                        ClaimsEnum::Locale->value => 'en-US',
+                    ],
+                ],
+                ClaimsEnum::Claims->value => array_map(
+                    static fn(string $element): array => [
+                        ClaimsEnum::Path->value => [$pid, $element],
+                        ClaimsEnum::Mandatory->value => true,
+                    ],
+                    [
+                        'family_name',
+                        'given_name',
+                        'birth_date',
+                        'place_of_birth',
+                        'nationality',
+                        'issuing_authority',
+                        'issuing_country',
+                    ],
+                ),
+            ],
+        ],
+    ],
+    // What is not text among the elements of the PID.
+    ModuleConfig::OPTION_VCI_MDOC_ELEMENT_TYPES => [
+        $pidCredential => [
+            $pid => [
+                'birth_date' => 'full-date',
+                'place_of_birth' => ['country' => 'tstr', 'locality' => 'tstr'],
+                'nationality' => ['tstr'],
+            ],
+        ],
+    ],
+    ModuleConfig::OPTION_VCI_MDOC_ISSUER_DATA_ELEMENTS => [
+        $pidCredential => [
+            $pid => [
+                'issuing_authority' => 'OIDC module development PID provider',
+                // The country the document signer's certificate names (COUNTRY in docker/dev-pki.py), which the suite
+                // compares it with.
+                'issuing_country' => 'HR',
+            ],
+        ],
+    ],
+    // An mdoc always expires. Shorter than what is left of the document signer's certificate when docker/dev-pki.py
+    // issues another one, so that the certificate does not end first.
+    ModuleConfig::OPTION_VCI_CREDENTIAL_TTLS => [
+        $pidCredential => 'P14D',
     ],
     // Key attestations (OpenID4VCI 1.0 Appendix D): every jwt proof carries one in its key_attestation header, or the
     // key attestation is the proof. The levels are those the suite's attestations state, which it copies from
@@ -338,15 +398,25 @@ $config = [
             ['displayName' => ['displayName']],
             ['mail' => ['mail']],
         ],
-    ),
+    ) + [
+        $pidCredential => [
+            ['sn' => [$pid, 'family_name']],
+            ['givenName' => [$pid, 'given_name']],
+            ['birthdate' => [$pid, 'birth_date']],
+            // Two members of a map, and every value of an attribute as an array.
+            ['birth_country' => [$pid, 'place_of_birth', 'country']],
+            ['birth_locality' => [$pid, 'place_of_birth', 'locality']],
+            ['nationality' => [$pid, 'nationality']],
+        ],
+    ],
 ];
 
 // HAIP 1.0, for the OpenID4VCI issuer HAIP test plan, when the container is started with
 // OIDC_CONFORMANCE_VCI_HAIP=1 (docker/docker-compose.yml). The rest of what a HAIP configuration needs is set above
 // already: DPoP required, a protocol cache kept across requests, no wallets which are not registered, a leeway
-// within 10 to 60 seconds, a scope for each dc+sd-jwt configuration, the signing key's certificate chain and trust
-// anchors, and an RSA protocol key of 3072 bits (docker/generate-dev-certs.sh). The plan's two wallets are seeded
-// by docker/conformance-vci-haip.sql whether or not this is on.
+// within 10 to 60 seconds, a scope for each credential configuration, the certificate chains and trust anchors of the
+// signing key and of the document signer, and an RSA protocol key of 3072 bits (docker/generate-dev-certs.sh). The
+// plan's two wallets are seeded by docker/conformance-vci-haip.sql whether or not this is on.
 if (getenv('OIDC_CONFORMANCE_VCI_HAIP') === '1') {
     $config[ModuleConfig::OPTION_VCI_HAIP] = true;
     // Pushed requests live two minutes (issuance ones at most five under HAIP). The plan's expired request_uri test

@@ -15,8 +15,8 @@ build
 .codex
 .idea
 .junie
-# The suite configurations of the HAIP plan, which hold the wallet provider's attesters' private keys
-# (conformance-tests/vci-haip-config.py writes them): the OP never needs them.
+# The suite configurations conformance-tests/vci-suite-config.py writes, those of the HAIP plan with the private keys of
+# the wallet provider's attesters: the OP never needs them.
 conformance-tests/conformance-vci-issuer-haip.json
 conformance-tests/conformance-vci-issuer-haip-key-attestation.json
 conformance-tests/conformance-vci-issuer-haip-attestation.json

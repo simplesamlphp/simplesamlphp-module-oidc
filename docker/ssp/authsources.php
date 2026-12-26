@@ -41,6 +41,10 @@ $config = array(
                 'region' => ['Île-de-France'],
                 'postal_code' => ['75008'],
                 'country' => ['France'],
+                // For the PID credential of docker/ssp/module_oidc.php, which takes ISO 3166-1 alpha-2 codes.
+                'birth_country' => ['FR'],
+                'birth_locality' => ['Paris'],
+                'nationality' => ['FR', 'CA'],
             ],
             'employee:employeepass' => [
                 'uid' => ['employee'],

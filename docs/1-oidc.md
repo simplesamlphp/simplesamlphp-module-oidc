@@ -564,15 +564,16 @@ CI also runs the OpenID Foundation's OpenID4VCI 1.0 issuer test plan
 (`oid4vci-1_0-issuer-test-plan`), which the suite labels alpha and outside its
 certification programme, over three flows: the wallet-initiated authorization
 code flow, the authorization code flow started by a Credential Offer, and the
-pre-authorized code flow, each issuing the `dc+sd-jwt` credential. See
+pre-authorized code flow, each issuing the `dc+sd-jwt` credential, and the first
+and the last also an mdoc (`mso_mdoc`). See
 [OpenID4VCI issuer plan](5-oidc-conformance.md#openid4vci-issuer-plan) for the
 variants and what the runs leave out.
 
 And CI runs the OpenID4VCI 1.0 issuer HAIP test plan
 (`oid4vci-1_0-issuer-haip-test-plan`), through which the foundation certifies
 issuers, against the conformance image with HAIP 1.0 on (`vci_haip`), in its
-wallet-initiated and offer-started flows, the wallets authenticating with Wallet
-Attestations. See
+wallet-initiated and offer-started flows, and with an mdoc in the first of them,
+the wallets authenticating with Wallet Attestations. See
 [OpenID4VCI issuer HAIP plan](5-oidc-conformance.md#openid4vci-issuer-haip-plan).
 
 Some specifications are not covered by these OpenID Connect certification

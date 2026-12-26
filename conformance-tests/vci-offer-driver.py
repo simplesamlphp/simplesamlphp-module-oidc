@@ -63,6 +63,9 @@ STUDENT_ATTRIBUTES = {
     "region": ["Île-de-France"],
     "postal_code": ["75008"],
     "country": ["France"],
+    "birth_country": ["FR"],
+    "birth_locality": ["Paris"],
+    "nationality": ["FR", "CA"],
 }
 
 # Both servers run with development certificates.

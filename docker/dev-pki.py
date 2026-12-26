@@ -10,7 +10,7 @@ docker/generate-dev-certs.sh runs both; see docs/4-oidc-docker.md.
 of an issuing authority), a document signer it issues, and the CRL the signer's certificate names. The two
 certificates and the CRL follow what the OpenID conformance suite checks of them
 (ValidateMdocTrustAnchorIacaCertificateProfile, ValidateMdocDsCertificateProfile and
-ValidateMdocDsCertificateCrl). The signer is PROVISIONAL: its extended key usage is a placeholder.
+ValidateMdocDsCertificateCrl). The signer is for tests only: its extended key usage is a placeholder.
 
 Every run issues a new CRL for each root which still has an unexpired signer, and removes what is of no more
 use. A run without an option leaves a signer with more than RENEWAL_DAYS to go in place; --renew-signer issues
@@ -62,9 +62,10 @@ RENEWAL_DAYS = 30
 # At most 90.
 CRL_DAYS = 60
 
-# A placeholder, under 2.999, the arc for examples (ITU-T X.660). Which key purpose the signer of a PID has to name is
-# not settled; that of an mDL's signer is 1.0.18013.5.1.2. An identifier under 2.25, made from a UUID, would not do:
-# pki-framework, which the module reads certificates with, does not read numbers that long.
+# A placeholder, under 2.999, the arc for examples (ITU-T X.660), since the suite wants one of every signer and looks at
+# which only for an mDL's: 1.0.18013.5.1.2. A real signer names that of its kind of document. An identifier under 2.25,
+# made from a UUID, would not do: pki-framework, which the module reads certificates with, does not read numbers that
+# long.
 SIGNER_KEY_PURPOSE = "2.999.18013.5.1"
 
 SIGNER_NAME = "oidc_module_vci_mdoc_ec_p256_01"
@@ -379,7 +380,7 @@ class MdocPki:
         ]) as authority:
             # The chain is the signer's certificate alone, since the root issued it; a trust anchor is never in it.
             write(os.path.join(staged, SIGNER_NAME + ".chain.pem"), authority.issue(
-                key, "OIDC module development mdoc document signer (provisional)",
+                key, "OIDC module development mdoc document signer",
                 ["-keyfile", root.key, "-cert", root.certificate], start, SIGNER_DAYS))
         write(os.path.join(staged, TRUST_ANCHORS_NAME), read(root.certificate))
         openssl("verify", "-x509_strict", "-CAfile", os.path.join(staged, TRUST_ANCHORS_NAME),

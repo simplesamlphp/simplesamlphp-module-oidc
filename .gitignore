@@ -20,7 +20,7 @@
 /docker/ssp/mdoc/
 /docker/vci-pki/
 /docker/conformance-vci-haip.sql*
-# The HAIP plan's suite configurations, written by conformance-tests/vci-haip-config.py.
+# The suite configurations of the HAIP plan, written by conformance-tests/vci-suite-config.py.
 /conformance-tests/conformance-vci-issuer-haip.json
 /conformance-tests/conformance-vci-issuer-haip-key-attestation.json
 /conformance-tests/conformance-vci-issuer-haip-attestation.json
