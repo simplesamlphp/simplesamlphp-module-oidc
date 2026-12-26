@@ -38,17 +38,20 @@ RUN sqlite3 /var/simplesamlphp/data/mydb.sq3  < /tmp/conformance.sql \
 # --build-arg OIDC_VERSION
 ARG OIDC_VERSION="@dev"
 
-# The module is added to SimpleSAMLphp's own lock by a partial update (module-setup.sh, at build and at every start),
-# which may also update the module's dependencies: a version the module requires past the base image's lock
-# (symfony/expression-language ^7.4.21 against 7.4.14, say) can not be installed otherwise.
-ENV STAGINGCOMPOSERREPOS=oidc \
-    COMPOSER_REQUIRE="simplesamlphp/simplesamlphp-module-oidc:$OIDC_VERSION" \
-    COMPOSER_WITH_ALL_DEPENDENCIES=1
 COPY --from=checkout /module /var/simplesamlphp/staging-modules/oidc
 
 RUN git config --global --add safe.directory '*'
-RUN /opt/simplesaml/staging-install.sh
-RUN /opt/simplesaml/module-setup.sh
+# The module is added to SimpleSAMLphp's own lock by a partial update (module-setup.sh), which may also update the
+# module's dependencies: a version the module requires past the base image's lock (symfony/expression-language ^7.4.21
+# against 7.4.14, say) can not be installed otherwise.
+# The variables are set for this step alone. The base image runs both scripts at every start as well, and with them in
+# the environment it would update the dependencies each time, and not start at all once one has a newer release than
+# the image: it runs them as www-data, which can not write to what this step, as root, leaves in Composer's cache.
+RUN export STAGINGCOMPOSERREPOS=oidc \
+        COMPOSER_REQUIRE="simplesamlphp/simplesamlphp-module-oidc:$OIDC_VERSION" \
+        COMPOSER_WITH_ALL_DEPENDENCIES=1 \
+    && /opt/simplesaml/staging-install.sh \
+    && /opt/simplesaml/module-setup.sh
 ADD docker/ssp/module_oidc.php /var/simplesamlphp/config/module_oidc.php
 ADD docker/ssp/authsources.php /var/simplesamlphp/config/authsources.php
 ADD docker/ssp/modules/oidcconformance /var/simplesamlphp/modules/oidcconformance

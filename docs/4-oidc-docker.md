@@ -247,6 +247,16 @@ image containing the OIDC module. You can remove `--build` to reuse an
 existing container. Run the commands below from the root of this
 repository.
 
+The checkout is mounted into the OP container, so a change to the module's code
+needs no new image. Its dependencies are installed when the image is built, and
+not again when a container starts: after a change to them in `composer.json`,
+build the image again. To get newer releases of them while nothing in the
+checkout has changed, build it without the cache:
+
+```bash
+docker compose -f docker/docker-compose.yml --project-directory . build --no-cache oidc-op
+```
+
 The containers join the conformance suite's Docker network,
 `conformance-suite_default`, so start the suite first (see
 [Conformance](5-oidc-conformance.md)). To run the OP without the suite,
