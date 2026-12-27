@@ -4,13 +4,17 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Test\Module\oidc\unit\Server\LogoutHandlers;
 
+use Error;
+use Generator;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\InvalidArgumentException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Handler\StreamHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Promise\PromiseInterface;
+use GuzzleHttp\Psr7\Exception\MalformedUriException;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\RequestOptions;
 use GuzzleHttp\Utils;
@@ -18,10 +22,12 @@ use League\OAuth2\Server\Exception\OAuthServerException;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use ReflectionProperty;
+use RuntimeException;
 use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Server\Associations\RelyingPartyAssociation;
@@ -32,6 +38,8 @@ use SimpleSAML\OpenID\Exceptions\DestinationPolicyException;
 use SimpleSAML\OpenID\Network\AddressPinner;
 use SimpleSAML\OpenID\Network\DestinationGuardMiddleware;
 use SimpleSAML\OpenID\Network\DestinationPolicy;
+use Throwable;
+use ValueError;
 
 #[CoversClass(BackChannelLogoutHandler::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -525,29 +533,213 @@ class BackChannelLogoutHandlerTest extends TestCase
 
 
     /**
-     * The requests are prepared as the pool draws them, so a logout token which cannot be built surfaces
-     * from the pool's promise rather than from any one request. It is reported as such, once the request
-     * was announced, and the client whose token it was gets no request.
+     * @return array<string,array{0: int}>
+     */
+    public static function positionProvider(): array
+    {
+        return [
+            'first' => [0],
+            'in the middle' => [2],
+            'last of the first group' => [4],
+            'first of the second group' => [5],
+            'last' => [6],
+        ];
+    }
+
+
+    /**
+     * The other clients of the group are told of the logout, those before it and those after it. A host with a port
+     * out of range is among what the registration of a client accepts.
      *
      * @throws \League\OAuth2\Server\Exception\OAuthServerException
      */
-    public function testLogsAPromiseErrorWhenALogoutTokenCannotBeBuilt(): void
+    #[DataProvider('positionProvider')]
+    public function testAUriWhichCanNotBeParsedFailsItsOwnRequestOnly(int $position): void
     {
-        $exception = OAuthServerException::serverError('The signing key is unreadable.');
-        $this->logoutTokenBuilderMock->method('forRelyingPartyAssociation')->willThrowException($exception);
-
-        $mockHandler = new MockHandler([
-            fn(): Response => $this->fail('A request was sent although its logout token could not be built.'),
-        ]);
-
-        $this->loggerServiceMock->expects($this->once())->method('notice')->with(
-            'Backchannel Logout (index 0) - preparing request to: ' .
-            $this->sampleRelyingPartyAssociation[0]->getBackChannelLogoutUri(),
+        $this->assertOnlyFailedRequest(
+            $position,
+            'https://example.org:99999/logout',
+            '/^Backchannel Logout \(index ' . $position . '\) - error, reason: 0 .+, exception type: ' .
+            preg_quote(MalformedUriException::class, '/') . '$/',
         );
-        $this->loggerServiceMock->expects($this->once())->method('error')
-            ->with('Back-channel Logout promise error: ' . $exception->getMessage());
+    }
 
-        $this->mocked()->handle($this->sampleRelyingPartyAssociation, HandlerStack::create($mockHandler));
+
+    /**
+     * Guzzle converts the host name before it takes failures of the request for a rejection.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    #[RequiresPhpExtension('intl')]
+    #[DataProvider('positionProvider')]
+    public function testAHostNameWhichCanNotBeConvertedFailsItsOwnRequestOnly(int $position): void
+    {
+        $this->moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $this->moduleConfigMock->method('getBackChannelLogoutHttpClientOptions')
+            ->willReturn([RequestOptions::IDN_CONVERSION => true]);
+
+        $this->assertOnlyFailedRequest(
+            $position,
+            'https://' . str_repeat('ž', 64) . '.example.org/logout',
+            '/^Backchannel Logout \(index ' . $position . '\) - error, reason: 0 IDN conversion failed.*, ' .
+            'exception type: ' . preg_quote(InvalidArgumentException::class, '/') . '$/',
+        );
+    }
+
+
+    /**
+     * @return array<string,array{0: int, 1: \Throwable}>
+     */
+    public static function tokenFailureProvider(): array
+    {
+        return [
+            'first, no key for the algorithm' => [0, OAuthServerException::serverError('No such key pair.')],
+            'in the middle, no key for the algorithm' => [2, OAuthServerException::serverError('No such key pair.')],
+            'last, no key for the algorithm' => [6, OAuthServerException::serverError('No such key pair.')],
+            // SignatureAlgorithmEnum::from() throws an Error, which is not an Exception.
+            'in the middle, unknown algorithm' => [2, new ValueError('"none" is not a valid backing value.')],
+        ];
+    }
+
+
+    /**
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    #[DataProvider('tokenFailureProvider')]
+    public function testALogoutTokenWhichCanNotBeBuiltFailsItsOwnRequestOnly(int $position, Throwable $failure): void
+    {
+        $this->assertOnlyFailedRequest(
+            $position,
+            "https://client$position.example.org/logout",
+            '/^Backchannel Logout \(index ' . $position . '\) - error, reason: ' .
+            preg_quote("{$failure->getCode()} {$failure->getMessage()}, exception type: " . $failure::class, '/') .
+            '$/',
+            $failure,
+        );
+    }
+
+
+    /**
+     * Guzzle makes a rejection of an Exception which the transport throws, and not of an Error.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    #[DataProvider('positionProvider')]
+    public function testAnErrorOfTheTransportFailsItsOwnRequestOnly(int $position): void
+    {
+        $this->assertOnlyFailedRequest(
+            $position,
+            "https://client$position.example.org/logout?rp=$position",
+            '/^Backchannel Logout \(index ' . $position . '\) - error, reason: 0 The transport fails\., ' .
+            'exception type: Error$/',
+            transportFailure: new Error('The transport fails.'),
+        );
+    }
+
+
+    /**
+     * An exception would end the user's logout half way.
+     */
+    public function testLogsAPromiseErrorWhenThePoolItselfFails(): void
+    {
+        $handler = new class (
+            $this->logoutTokenBuilderMock,
+            $this->loggerServiceMock,
+            $this->moduleConfigMock,
+            $this->destinationPolicy,
+        ) extends BackChannelLogoutHandler {
+            protected function logoutRequestsGenerator(Client $client, array $relyingPartyAssociations): Generator
+            {
+                yield from [];
+                throw new RuntimeException('The pool fails.');
+            }
+        };
+        $this->loggerServiceMock->expects($this->once())->method('error')
+            ->with('Back-channel Logout promise error: The pool fails.');
+
+        $handler->handle($this->sampleRelyingPartyAssociation, HandlerStack::create(new MockHandler()));
+    }
+
+
+    /**
+     * Log out of seven clients, of which the one at the position given can not be sent its request, and assert that
+     * the request of each of the others is completed, with its own token and at its own host, and that the failure is
+     * the only one reported, after the URI it is about. The requests are under way until they are waited for, as real
+     * transfers are.
+     *
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     */
+    protected function assertOnlyFailedRequest(
+        int $position,
+        string $uri,
+        string $errorPattern,
+        ?Throwable $tokenFailure = null,
+        ?Throwable $transportFailure = null,
+    ): void {
+        $this->destinationPolicy = new DestinationPolicy(
+            allowedHosts: array_map(fn(int $number): string => "client$number.example.org", range(0, 6)),
+        );
+        $this->logoutTokenBuilderMock->method('forRelyingPartyAssociation')->willReturnCallback(
+            fn(RelyingPartyAssociation $association): string =>
+                $tokenFailure instanceof Throwable && $association->getClientId() === "client$position" ?
+                throw $tokenFailure :
+                "token-of-{$association->getClientId()}",
+        );
+        $associations = array_map(
+            fn(int $number): RelyingPartyAssociation => $this->getSampleRelyingPartyAssociation(
+                "client$number",
+                backChannelLogoutUri: $number === $position ?
+                $uri :
+                "https://client$number.example.org/logout?rp=$number",
+            ),
+            range(0, 6),
+        );
+        $completed = [];
+        $handler = function (RequestInterface $request) use (
+            &$completed,
+            $position,
+            $transportFailure,
+        ): PromiseInterface {
+            if ($transportFailure instanceof Throwable && $request->getUri()->getQuery() === "rp=$position") {
+                throw $transportFailure;
+            }
+
+            $promise = new Promise(function () use (&$promise, &$completed, $request): void {
+                $completed[] = "{$request->getMethod()} {$request->getUri()} " .
+                    "{$request->getHeaderLine('Content-Type')} {$request->getBody()}";
+                /** @var \GuzzleHttp\Promise\Promise $promise */
+                $promise->resolve(new Response(200));
+            });
+            return $promise;
+        };
+        $log = [];
+        foreach (['notice', 'error'] as $level) {
+            $this->loggerServiceMock->method($level)->willReturnCallback(
+                function (string $message, array $context = []) use (&$log, $level): void {
+                    $log[] = [$level, $message, $context];
+                },
+            );
+        }
+
+        $this->mocked()->handle($associations, HandlerStack::create($handler));
+
+        // In whichever order the pool waits for them.
+        $this->assertEqualsCanonicalizing(
+            array_map(
+                fn(int $number): string => "POST https://client$number.example.org/logout?rp=$number " .
+                    "application/x-www-form-urlencoded logout_token=token-of-client$number",
+                array_values(array_diff(range(0, 6), [$position])),
+            ),
+            $completed,
+        );
+        $errors = array_filter($log, fn(array $entry): bool => $entry[0] === 'error');
+        $this->assertCount(1, $errors);
+        $this->assertMatchesRegularExpression($errorPattern, $errors[array_key_first($errors)][1]);
+        $this->assertContains(
+            ['notice', "Backchannel Logout (index $position) - preparing request to: $uri", []],
+            array_slice($log, 0, array_key_first($errors)),
+        );
+        $this->assertStringNotContainsString('token-of-', var_export($log, true));
     }
 
 

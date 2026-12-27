@@ -9,6 +9,8 @@ use GuzzleHttp\Client;
 use GuzzleHttp\Handler\StreamHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Pool;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\PromiseInterface;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use GuzzleHttp\RequestOptions;
@@ -250,7 +252,7 @@ class BackChannelLogoutHandler
      */
     protected function send(Client $client, array $relyingPartyAssociations): void
     {
-        $pool = new Pool($client, $this->logoutRequestsGenerator($relyingPartyAssociations), [
+        $pool = new Pool($client, $this->logoutRequestsGenerator($client, $relyingPartyAssociations), [
             'concurrency' => self::CONCURRENCY,
             'fulfilled' => function (Response $response, mixed $index) {
                 // A redirect which is not followed ends here, and an error response if 'http_errors' is off.
@@ -288,27 +290,47 @@ class BackChannelLogoutHandler
 
 
     /**
+     * Yields, for each client, a function which builds its request and sends it. The pool ends with the first
+     * exception thrown while it draws the requests, and the clients which are left would not be told of the logout.
+     * So whatever fails for one client, be it its logout token, its URI or what Guzzle does before it hands the
+     * request over, is made a rejection of that client's request.
+     *
      * @param array<int,\SimpleSAML\Module\oidc\Server\Associations\Interfaces\RelyingPartyAssociationInterface>
      *   $relyingPartyAssociations Each with a back-channel logout URI.
-     * @return \Generator<int,\GuzzleHttp\Psr7\Request>
-     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @return \Generator<int,\Closure(array<string,mixed>):\GuzzleHttp\Promise\PromiseInterface>
      */
-    protected function logoutRequestsGenerator(array $relyingPartyAssociations): Generator
+    protected function logoutRequestsGenerator(Client $client, array $relyingPartyAssociations): Generator
     {
         foreach ($relyingPartyAssociations as $index => $association) {
-            $uri = (string)$association->getBackChannelLogoutUri();
-            $this->loggerService->notice("Backchannel Logout (index $index) - preparing request to: $uri");
-
-            $query = http_build_query(
-                ['logout_token' => $this->logoutTokenBuilder->forRelyingPartyAssociation($association)],
-            );
-
-            yield $index => new Request(
-                'POST',
-                $uri,
-                ['Content-Type' => 'application/x-www-form-urlencoded'],
-                $query,
-            );
+            yield $index => function (array $options) use ($client, $association, $index): PromiseInterface {
+                try {
+                    return $client->sendAsync($this->logoutRequest($association, $index), $options);
+                } catch (Throwable $exception) {
+                    return Create::rejectionFor($exception);
+                }
+            };
         }
+    }
+
+
+    /**
+     * @throws \League\OAuth2\Server\Exception\OAuthServerException
+     * @throws \Exception
+     */
+    protected function logoutRequest(RelyingPartyAssociationInterface $association, int $index): Request
+    {
+        $uri = (string)$association->getBackChannelLogoutUri();
+        $this->loggerService->notice("Backchannel Logout (index $index) - preparing request to: $uri");
+
+        $query = http_build_query(
+            ['logout_token' => $this->logoutTokenBuilder->forRelyingPartyAssociation($association)],
+        );
+
+        return new Request(
+            'POST',
+            $uri,
+            ['Content-Type' => 'application/x-www-form-urlencoded'],
+            $query,
+        );
     }
 }
