@@ -179,6 +179,7 @@ class AuthenticationServiceTest extends TestCase
         $this->authSimpleMock->method('getAttributes')->willReturn(self::AUTH_DATA['Attributes']);
         $this->authSimpleMock->method('getAuthDataArray')->willReturn(self::AUTH_DATA);
         $this->clientEntityMock->method('getAuthSourceId')->willReturn(self::AUTH_SOURCE);
+        $this->clientEntityMock->method('getIdentifier')->willReturn(self::CLIENT_ENTITY['id']);
         $this->clientEntityMock->method('toArray')->willReturn(self::CLIENT_ENTITY);
         $this->moduleConfigMock->method('getUserIdentifierAttributes')->willReturn([self::USER_ID_ATTR]);
         $this->opMetadataService->method('getMetadata')->willReturn(self::OIDC_OP_METADATA);
@@ -660,6 +661,93 @@ class AuthenticationServiceTest extends TestCase
                 $this->authorizationRequestMock,
             ),
         );
+    }
+
+
+    /**
+     * The request itself can name another client than the one it was validated for.
+     *
+     * @throws \Throwable
+     */
+    public function testItProcessesRequestForTheClientItWasValidatedFor(): void
+    {
+        $otherClientMock = $this->createMock(ClientEntity::class);
+        $otherClientMock->method('getIdentifier')->willReturn('otherclientid');
+        $otherClientMock->method('toArray')->willReturn(['id' => 'otherclientid']);
+        $this->clientRepositoryMock->method('findById')->willReturn($otherClientMock);
+        $this->clientRepositoryMock->method('findOnPrimary')->willReturn($otherClientMock);
+        $this->clientRepositoryMock->method('getClientEntity')->willReturn($otherClientMock);
+
+        $this->authorizationRequestMock->method('getClient')->willReturn($this->clientEntityMock);
+        $this->authSimpleMock->method('isAuthenticated')->willReturn(true);
+        $this->authSimpleMock->method('getAuthSource')->willReturn($this->authSourceMock);
+        $this->moduleConfigMock->method('getAuthProcFilters')->willReturn([]);
+
+        $this->authSimpleFactoryMock->expects($this->atLeastOnce())->method('build')->with($this->clientEntityMock);
+
+        $state = $this->mock()->processRequest($this->serverRequestMock, $this->authorizationRequestMock);
+
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Destination']['entityid']);
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Oidc']['RelyingPartyMetadata']['id']);
+    }
+
+
+    /**
+     * A client registered automatically (OpenID Federation) goes by the issuer of its Request Object, whatever the
+     * client_id parameter says, or without one.
+     *
+     * @throws \SimpleSAML\Error\AuthSource
+     */
+    #[DataProvider('otherClientIdParameters')]
+    public function testStateNamesTheClientItIsPreparedForInTheRequestParameters(array $clientIdParameter): void
+    {
+        $this->requestParamsResolverMock = $this->createMock(RequestParamsResolver::class);
+        $this->requestParamsResolverMock->method('getAllBasedOnAllowedMethods')
+            ->willReturn(['redirect_uri' => self::AUTHZ_REQUEST_PARAMS['redirect_uri'], ...$clientIdParameter]);
+
+        $state = $this->mock()->prepareStateArray(
+            $this->authSimpleMock,
+            $this->clientEntityMock,
+            $this->serverRequestMock,
+            $this->authorizationRequestMock,
+        );
+
+        $this->assertEquals(self::AUTHZ_REQUEST_PARAMS, $state['Oidc']['AuthorizationRequestParameters']);
+    }
+
+
+    /**
+     * A wallet which is not registered: the request goes by the generic client, and its code is bound to the wallet's
+     * own identifier.
+     *
+     * @throws \SimpleSAML\Error\AuthSource
+     */
+    public function testStateNamesTheWalletWhichUsesTheGenericClientInTheRequestParameters(): void
+    {
+        $this->authorizationRequestMock->method('getBoundClientId')->willReturn('wallet');
+
+        $state = $this->mock()->prepareStateArray(
+            $this->authSimpleMock,
+            $this->clientEntityMock,
+            $this->serverRequestMock,
+            $this->authorizationRequestMock,
+        );
+
+        $this->assertSame('wallet', $state['Oidc']['AuthorizationRequestParameters']['client_id']);
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Destination']['entityid']);
+        $this->assertSame(self::CLIENT_ENTITY['id'], $state['Oidc']['RelyingPartyMetadata']['id']);
+    }
+
+
+    /**
+     * @return array<string,array{array<string,string>}>
+     */
+    public static function otherClientIdParameters(): array
+    {
+        return [
+            'another client' => [['client_id' => 'otherclientid']],
+            'none' => [[]],
+        ];
     }
 
 

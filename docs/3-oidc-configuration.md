@@ -2451,6 +2451,21 @@ Additional OIDC data in the state:
 - \['Oidc'\]\['RelyingPartyMetadata'\]
 - \['Oidc'\]\['AuthorizationRequestParameters'\]
 
+The last one has `response_type`, `client_id`, `redirect_uri`, `scope` and
+`code_challenge_method`, as far as the request has them:
+
+- They come from the query of a GET or the body of a POST, and from the Request
+Object, which takes precedence. For a pushed authorization request, they are the
+parameters which were pushed, and `scope` is the one the module gave the request
+if the client pushed none.
+- `client_id` is always the client the response is issued to, and the same as in
+\['Destination'\]\['entityid'\], with one exception. A wallet which is not
+registered (OpenID4VCI) uses the generic client: \['Destination'\] and
+\['RelyingPartyMetadata'\] are of that client, while `client_id` is the
+identifier the wallet gave for itself, which nothing vouches for.
+- The other values are as the client sent them: the module does not validate each
+of them in every flow.
+
 The authorization request itself, as the module validated it, is under
 \['authorizationRequest'\]. A filter which asks the End-User to consent to
 credentials has to read it: the parameters above leave out

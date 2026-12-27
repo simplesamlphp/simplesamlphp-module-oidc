@@ -30,6 +30,13 @@ disabled, nor the ones an earlier version left behind.
 Read [Version 6.6 to 6.7](#version-66-to-67) as well, since most of its changes
 apply to this version too.
 
+If you upgrade from a version before 6.7.1, also read
+[Version 6.7.0 to 6.7.1](#version-670-to-671). v7 has that security fix, but does
+not undo what a login before the upgrade can have left behind. What it says on
+`$state['Oidc']['AuthorizationRequestParameters']` is not all for v7, which has
+pushed authorization requests and wallets that are not registered: see
+[Authentication Processing filters](3-oidc-configuration.md#authentication-processing-filters-oidc).
+
 v7 requires **SimpleSAMLphp 2.5.3.1 or newer**, and now says so in
 `composer.json` (`simplesamlphp/simplesamlphp:^2.5.3.1`) rather than only in the
 compatibility table.
@@ -1050,6 +1057,44 @@ have been removed in favor of `simplesamlphp/openid`.
 favor of `nyholm/psr7` which is already required by SimpleSAMLphp.
 - The requirement on package `laminas/laminas-httphandlerrunner` has been
 removed (a remnant of older SimpleSAMLphp v1 SAPI emitter architecture)
+
+## Version 6.7.0 to 6.7.1
+
+A security fix. An authorization request could name two clients, for example
+one in the `client_id` parameter and another one in an unsigned Request Object.
+The authorization code, or the tokens in the implicit flow, were issued to one
+of them, while the other one decided which authentication source the user
+logged in with, and was the client the authentication processing filters saw in
+`$state['Destination']` and `$state['Oidc']['RelyingPartyMetadata']`. A user
+could so log in to a client without the authentication source set for it, or
+without the filter rules for it, using an account in the authentication source
+of the other client. The client the response is issued to now decides both.
+
+All versions from 6.0.0 to 6.7.0 are affected. If any of your clients has its
+own authentication source, or an authentication processing filter treats some
+clients differently, upgrade as soon as you can. This is most urgent if two
+authentication sources can give different people the same user identifier
+(`ModuleConfig::OPTION_AUTH_USER_IDENTIFIER_ATTRIBUTE`): a user of one could
+then log in as a user of the other. No configuration change is required.
+
+The upgrade protects new logins only. If you suspect that someone used this
+before it, also deal with what such a login left behind:
+
+- Its tokens stay valid until they expire or are revoked, and a refresh token
+can still be exchanged for new ones.
+- End the session in the client's application itself. A logout from the OP may
+not reach it, since the login was recorded for the other client.
+- If two authentication sources share user identifiers, the login may have
+replaced the stored claims of another user. Those are written again when that
+user next logs in.
+
+If you have your own authentication processing filter which reads
+`$state['Oidc']['AuthorizationRequestParameters']`: its values come from the
+query of a GET or the body of a POST, and from the Request Object, which takes
+precedence. Parameters in the other part of the request are no longer included,
+and `client_id` is always the client the response is issued to. The other values
+are as the client sent them: the module does not validate each of them in every
+flow.
 
 ## Version 6.6 to 6.7
 

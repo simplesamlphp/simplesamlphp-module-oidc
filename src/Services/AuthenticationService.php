@@ -296,6 +296,14 @@ class AuthenticationService
             ),
         ];
 
+        // Always the client the request was validated for, and the code is issued to. A client registered automatically
+        // (OpenID Federation) is identified by the issuer of its Request Object, and the client_id parameter can differ
+        // from it. A wallet which is not registered goes by the generic client, and its code is bound to the client_id
+        // it gave.
+        $state['Oidc']['AuthorizationRequestParameters']['client_id'] =
+        ($authorizationRequest instanceof AuthorizationRequest ? $authorizationRequest->getBoundClientId() : null) ??
+        $client->getIdentifier();
+
         // Source and destination entity IDs, useful for e.g. F-ticks logging...
         $state['Source'] = ['entityid' => $state['Oidc']['OpenIdProviderMetadata']['issuer']];
         $state['Destination'] = ['entityid' => $state['Oidc']['RelyingPartyMetadata']['id']];
