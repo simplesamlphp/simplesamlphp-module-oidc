@@ -556,7 +556,7 @@
                                     "xpath",
                                     "//*",
                                     10,
-                                    "The algorithm \"none\" is not supported.",
+                                    "The algorithm \\W*none\\W* is not supported",
                                     "update-image-placeholder"
                                 ]
                             ]
