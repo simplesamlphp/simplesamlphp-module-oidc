@@ -14,26 +14,26 @@ endpoint without checking who had signed it, or which Trust Mark it was about.
 
 What you have to do:
 
-- If a client in OIDC > Client Registry has a Signed JWKS URI, check its Federation
-JWKS: it has to have exactly one key with the `kid` which the client's signed JWKS
-names in its header. Without such a key, the OP can't get the keys of the client any
-more, and refuses its client assertions and signed Request Objects. It was enough that
-any of the keys verified the signature.
+- If a client in OIDC > Client Registry has a Signed JWKS URI and a Federation JWKS,
+check the latter: it has to have exactly one key with the `kid` which the client's
+signed JWKS names in its header. Without such a key, the OP can't get the keys of the
+client any more, and refuses its client assertions and signed Request Objects. It was
+enough that any of the keys verified the signature.
 - Upgrade all nodes at once, and don't let nodes with this version and with an
 earlier one serve requests at the same time. Neither finds what the other wrote to
 the protocol cache and the federation cache. So a token or a client which one of
 them revokes or disables can still be accepted by the other, which has a cached
-copy of its own, and an authorization code, client assertion or Request Object
-can be used once with each of them.
+copy of its own. An authorization code, a client assertion, and a Request Object
+which registers its client (OpenID Federation) can be used once with each of them.
 - If you keep authorization codes or access tokens in the cache only
 (`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`), the ones issued before the
 upgrade are lost. Users who are logging in at that moment have to start again, and
 a client whose access token is in the cache only has to get a new one. Tokens
 with a row in the database, such as every refresh token, stay valid.
-- A client assertion or a Request Object which was used just before the upgrade can
-be used once more until it expires, since the OP finds no record of its use. If that
-matters to you, keep traffic away from the OP during the upgrade, and until the last
-one has expired.
+- A client assertion, or a Request Object which registers its client, can be used again
+if it was used just before the upgrade, since the OP finds no record of its use. If that
+matters to you, keep traffic away from the OP during the upgrade, and until a minute
+after the last one has expired: the OP allows for that much difference between clocks.
 - If you have to go back to an earlier version, empty both caches before it serves
 requests, or give their adapters a namespace which has never been used. They still
 have what it wrote before the upgrade, such as a token which was revoked since. A
@@ -58,12 +58,12 @@ operators which OpenID Federation does not define, and must not be empty.
 - A token with the header parameter `crit` or `b64` is refused: a client assertion,
 a Request Object, an entity statement, a Trust Mark or a signed JWKS.
 - A Request Object with `request` or `request_uri` in it is refused.
-- A claim with a JSON object where an array is needed, such as in `aud`, is refused,
-and so is an `aud` with anything but strings in it, such as a number.
-- An error in a metadata policy makes the whole trust chain invalid, whichever
-entity type the policy is about, and so does a critical operator the OP does not
-know, whether a policy uses it or not. In both cases, another trust chain of the
-same entity can still be used.
+- An `aud` which is a JSON object, or has anything but strings in it, such as a number,
+is refused where the OP checks the audience, such as in a client assertion.
+- A metadata policy which has an error in it, or can't be combined with the one above
+it, makes the whole trust chain invalid, whichever entity type it is about. So does a
+critical operator the OP does not know, whether a policy uses it or not. In both cases,
+another trust chain of the same entity can still be used.
 - Metadata policies which were refused by mistake are accepted: an `essential` of
 `false` below one of `true`, and an operator the OP does not know which no
 statement marks as critical.
@@ -74,10 +74,10 @@ chain invalid.
 the one chain which was cached leaves relying parties out.
 
 In the text of the library's log messages, what comes from another party, such as an
-entity identifier, is in double quotes, on one line, and cut after 500 characters. The
-array printed after a message still has it as it is. What the OP fetches is no longer
-logged when it is fetched, but at the debug level, entity configurations, Trust Marks
-and trust chains still are when the OP evaluates them.
+entity identifier, is on one line, and cut after 500 characters at most. Most of it is
+in double quotes. The array printed after a message still has it as it is. What the OP
+fetches is no longer logged when it is fetched, but at the debug level, entity
+configurations, Trust Marks and trust chains still are when the OP evaluates them.
 
 ## Version 6.7.0 to 6.7.1
 
