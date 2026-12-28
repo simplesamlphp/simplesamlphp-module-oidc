@@ -336,7 +336,7 @@ class AuthorizationTest extends TestCase
 
         foreach (['requireAdminOrTokenForAnyOfScope', 'requireBearerTokenForAnyOfScope'] as $method) {
             try {
-                $this->sut()->$method($this->requestWithBearerToken(), $this->requiredScopes());
+                $this->sut()->{$method}($this->requestWithBearerToken(), $this->requiredScopes());
                 $this->fail($method . ' accepted a token without a required scope.');
             } catch (AuthorizationException) {
                 // Refused, as it should be.
@@ -357,7 +357,7 @@ class AuthorizationTest extends TestCase
 
         foreach (['requireAdminOrTokenForAnyOfScope', 'requireBearerTokenForAnyOfScope'] as $method) {
             try {
-                $this->sut()->$method($this->requestWithBearerToken(), $this->requiredScopes());
+                $this->sut()->{$method}($this->requestWithBearerToken(), $this->requiredScopes());
                 $this->fail($method . ' accepted a token whose credential configurations can not be read.');
             } catch (ConfigurationError $exception) {
                 $this->assertStringContainsString(

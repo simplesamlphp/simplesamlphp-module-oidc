@@ -96,7 +96,7 @@ class LoggerServiceTest extends TestCase
     {
         $this->expectOneLine($level, self::MESSAGE);
 
-        $this->sut()->$method(self::MESSAGE);
+        $this->sut()->{$method}(self::MESSAGE);
     }
 
 
@@ -249,7 +249,7 @@ class LoggerServiceTest extends TestCase
     {
         $this->expectOneLine($level, 'before after {"value":"before after"}');
 
-        $this->sut()->$method("before\nafter", ['value' => "before\u{0085}after"]);
+        $this->sut()->{$method}("before\nafter", ['value' => "before\u{0085}after"]);
     }
 
 

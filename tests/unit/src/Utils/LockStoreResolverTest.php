@@ -406,7 +406,7 @@ class LockStoreResolverTest extends TestCase
             $this->fail('A client which could not be built was accepted.');
         } catch (ConfigurationError $error) {
             $this->assertStringContainsString(
-                'can not be built from the lock store DSN (SimpleSAML\Error\ConfigurationError)',
+                'can not be built from the lock store DSN (' . ConfigurationError::class . ')',
                 $error->getMessage(),
             );
             $this->assertStringNotContainsString('s3cr3t-pa55', $error->getMessage());

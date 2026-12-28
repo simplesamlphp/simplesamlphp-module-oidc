@@ -6,6 +6,7 @@ namespace SimpleSAML\Module\oidc\Services;
 
 use DateTimeImmutable;
 use Exception;
+use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\OpenID\Codebooks\ClaimsEnum;
@@ -75,6 +76,8 @@ class NonceService
      * Whether the value is a nonce this issuer handed out and which has not expired: of the nonce type, signed with
      * one of this issuer's credential signing keys, naming this issuer, with a nonce value, and living no longer
      * than a nonce is given.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
      */
     public function validateNonce(string $nonce): bool
     {
@@ -122,6 +125,9 @@ class NonceService
 
             $this->loggerService->debug('Nonce validation succeeded.');
             return true;
+        } catch (ConfigurationError $configurationError) {
+            // This issuer's own fault, such as a key which can not be loaded, and no verdict on the nonce.
+            throw $configurationError;
         } catch (Exception $e) {
             $this->loggerService->warning('Nonce validation failed: ' . $e->getMessage());
             return false;

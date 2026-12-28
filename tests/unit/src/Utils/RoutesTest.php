@@ -262,11 +262,11 @@ class RoutesTest extends TestCase
     {
         $sut = $this->sut();
 
-        $this->assertSame(self::BASE_URL . $this->prefixed($path), $sut->$method());
+        $this->assertSame(self::BASE_URL . $this->prefixed($path), $sut->{$method}());
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame([], $this->lastParameters());
 
-        $sut->$method(['ui_locales' => 'en']);
+        $sut->{$method}(['ui_locales' => 'en']);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame(['ui_locales' => 'en'], $this->lastParameters());
@@ -303,7 +303,7 @@ class RoutesTest extends TestCase
     #[DataProvider('clientIdUrlMethodProvider')]
     public function testClientIdUrlMethodCarriesTheClientId(string $method, string $path): void
     {
-        $url = $this->sut()->$method(self::CLIENT_ID);
+        $url = $this->sut()->{$method}(self::CLIENT_ID);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame(['client_id' => self::CLIENT_ID], $this->lastParameters());
@@ -317,7 +317,7 @@ class RoutesTest extends TestCase
     #[DataProvider('clientIdUrlMethodProvider')]
     public function testClientIdUrlMethodKeepsCallerSuppliedParameters(string $method, string $path): void
     {
-        $this->sut()->$method(self::CLIENT_ID, ['ui_locales' => 'en']);
+        $this->sut()->{$method}(self::CLIENT_ID, ['ui_locales' => 'en']);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame(
@@ -334,7 +334,7 @@ class RoutesTest extends TestCase
     #[DataProvider('clientIdUrlMethodProvider')]
     public function testClientIdUrlMethodOverwritesACallerSuppliedClientId(string $method, string $path): void
     {
-        $this->sut()->$method(self::CLIENT_ID, ['client_id' => 'other-client-id']);
+        $this->sut()->{$method}(self::CLIENT_ID, ['client_id' => 'other-client-id']);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame(['client_id' => self::CLIENT_ID], $this->lastParameters());
@@ -388,7 +388,7 @@ class RoutesTest extends TestCase
     ): void {
         $path = self::filledPath($template, 'identifier-1');
 
-        $url = $this->sut()->$method('identifier-1', ['ui_locales' => 'en']);
+        $url = $this->sut()->{$method}('identifier-1', ['ui_locales' => 'en']);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame(['ui_locales' => 'en'], $this->lastParameters());
@@ -447,7 +447,7 @@ class RoutesTest extends TestCase
     ): void {
         $path = self::filledPath($template, $encoded);
 
-        $url = $this->sut()->$method($identifier);
+        $url = $this->sut()->{$method}($identifier);
 
         $this->assertSame($this->prefixed($path), $this->lastResource());
         $this->assertSame([], $this->lastParameters());

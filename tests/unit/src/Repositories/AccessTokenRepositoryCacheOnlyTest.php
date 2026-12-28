@@ -488,14 +488,14 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         [$codeId] = $this->issueCode($authCodeRepository);
         $this->beginRedemption($authCodeRepository, $context, $codeId);
         $accessToken = $this->newAccessToken($codeId);
-        $this->cacheAdapter->$fault = true;
+        $this->cacheAdapter->{$fault} = true;
 
         $this->assertServerError(
             fn() => $sut->persistNewAccessToken($accessToken),
             'A token whose write could not be confirmed was stored.',
         );
 
-        $this->cacheAdapter->$fault = false;
+        $this->cacheAdapter->{$fault} = false;
         $this->assertNull($this->rowOf($accessToken->getIdentifier()));
     }
 
@@ -518,7 +518,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         );
         [$sut] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true, loggerService: $loggerService);
         $failedToken = $this->newAccessToken(null);
-        $this->cacheAdapter->$fault = true;
+        $this->cacheAdapter->{$fault} = true;
 
         try {
             $sut->persistNewAccessToken($failedToken);
@@ -527,7 +527,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
             $this->assertSame('access_token_duplicate', $exception->getErrorType());
         }
 
-        $this->cacheAdapter->$fault = false;
+        $this->cacheAdapter->{$fault} = false;
         $this->assertNull($this->rowOf($failedToken->getIdentifier()));
         $this->assertCount(1, $warnings);
         $this->assertStringContainsString('access token', $warnings[0][0]);
@@ -560,7 +560,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
         [$sut, $authCodeRepository, $context] = $this->cacheOnlyRequest(isDatabaseFallbackEnabled: true);
         [$codeId] = $this->issueCode($authCodeRepository);
         $this->beginRedemption($authCodeRepository, $context, $codeId);
-        $this->cacheAdapter->$fault = true;
+        $this->cacheAdapter->{$fault} = true;
 
         try {
             $sut->persistNewAccessToken($this->newAccessToken(null));
@@ -574,7 +574,7 @@ class AccessTokenRepositoryCacheOnlyTest extends TestCase
             'A token issued for a code kept in the cache only was stored in the database.',
         );
 
-        $this->cacheAdapter->$fault = false;
+        $this->cacheAdapter->{$fault} = false;
         $this->assertNull($this->rowOf($accessToken->getIdentifier()));
         $nextToken = $this->newAccessToken($codeId);
         $sut->persistNewAccessToken($nextToken);

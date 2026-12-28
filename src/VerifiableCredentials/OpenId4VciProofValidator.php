@@ -1005,7 +1005,7 @@ class OpenId4VciProofValidator
             throw new CredentialRequestException('invalid_proof', $unreadableHeaderMessage);
         }
 
-        return property_exists($header, $parameter) && is_array($header->$parameter);
+        return property_exists($header, $parameter) && is_array($header->{$parameter});
     }
 
 

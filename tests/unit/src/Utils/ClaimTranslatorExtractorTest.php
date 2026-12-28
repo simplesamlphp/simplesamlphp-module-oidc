@@ -603,7 +603,7 @@ class ClaimTranslatorExtractorTest extends TestCase
             ),
         );
 
-        $claimTranslator->$method(...$arguments);
+        $claimTranslator->{$method}(...$arguments);
     }
 
 

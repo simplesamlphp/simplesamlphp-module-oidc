@@ -513,7 +513,7 @@ class AuthCodeEntityFactoryTest extends TestCase
     ): void {
         $entity = $this->sut()->fromState($this->row([$column => $value]));
 
-        $this->assertNull($entity->$getter());
+        $this->assertNull($entity->{$getter}());
     }
 
 
@@ -526,7 +526,7 @@ class AuthCodeEntityFactoryTest extends TestCase
     {
         $entity = $this->sut()->fromState($this->row([$column => 123]));
 
-        $this->assertSame('123', $entity->$getter());
+        $this->assertSame('123', $entity->{$getter}());
     }
 
 
@@ -665,7 +665,7 @@ class AuthCodeEntityFactoryTest extends TestCase
         $row = $this->row();
         unset($row[$column]);
 
-        $this->assertSame($expected, $this->sut()->fromState($row)->$getter());
+        $this->assertSame($expected, $this->sut()->fromState($row)->{$getter}());
     }
 
 

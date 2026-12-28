@@ -12,6 +12,7 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use SimpleSAML\Error\ConfigurationError;
 use SimpleSAML\Module\oidc\Helpers as OidcHelpers;
 use SimpleSAML\Module\oidc\Helpers\Random as OidcRandom;
 use SimpleSAML\Module\oidc\ModuleConfig;
@@ -274,6 +275,25 @@ class NonceServiceTest extends TestCase
             $this->oidcHelpersMock,
         );
         $this->assertTrue($sut->validateNonce('nonce_from_previous_key'));
+    }
+
+
+    /**
+     * Refusing the nonce would send the wallet for another one, and hide what is wrong with this issuer.
+     */
+    public function testAKeyWhichCanNotBeLoadedIsNoVerdictOnTheNonce(): void
+    {
+        $failure = new ConfigurationError('A key pair can not be used.');
+        $moduleConfigMock = $this->createMock(ModuleConfig::class);
+        $moduleConfigMock->method('getVciSignatureKeyPairBag')->willThrowException($failure);
+        $this->parsedJwsFactoryMock->method('fromToken')->willReturn($this->parsedJwsMock);
+        $this->parsedJwsMock->method('getType')->willReturn(NonceService::TYPE);
+        $this->parsedJwsMock->method('getKeyId')->willReturn(self::KEY_ID);
+
+        $sut = new NonceService($this->jwsMock, $moduleConfigMock, $this->loggerServiceMock, $this->oidcHelpersMock);
+
+        $this->expectExceptionObject($failure);
+        $sut->validateNonce('nonce');
     }
 
 

@@ -994,6 +994,12 @@ read as a string (`42` as `"42"`). RFC 7519 (section 2 and 4.1) and RFC 7515
 (section 4.1) define each of them as a string. A client which writes its
 identifier as a JSON number in its client assertion has to write it as a
 string. This comes with `simplesamlphp/openid` 0.10.
+- Other claims of such a JWT have to be of the type their specification gives them
+too: `aud` in each of them, `client_id` in a signed request object, `nonce` in a
+Verifiable Credential proof, and those of an ID token hint, such as `auth_time`,
+`acr` or `amr`. A JWT whose header has `crit` or `b64` is refused,
+since the OP implements no extension of JWS. This comes with `simplesamlphp/openid`
+0.17.
 - Client property `is_federated` has been removed, as the OP implementation
 can now only be a leaf entity in the federation context, and not a federation
 operator or intermediary entity. Previously, this property was used to

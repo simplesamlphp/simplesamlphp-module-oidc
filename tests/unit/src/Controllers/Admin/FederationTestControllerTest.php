@@ -29,6 +29,8 @@ use SimpleSAML\OpenID\Codebooks\TrustMarkStatusEndpointUsagePolicyEnum;
 use SimpleSAML\OpenID\Exceptions\TrustChainException;
 use SimpleSAML\OpenID\Exceptions\TrustMarkException;
 use SimpleSAML\OpenID\Federation;
+use SimpleSAML\OpenID\Federation\EntityCollection;
+use SimpleSAML\OpenID\Federation\FederationDiscovery;
 use SimpleSAML\OpenID\Federation\TrustChain;
 use SimpleSAML\OpenID\Federation\TrustChainBag;
 use SimpleSAML\OpenID\Federation\TrustChainResolver;
@@ -292,7 +294,7 @@ class FederationTestControllerTest extends TestCase
         ]));
 
         $this->assertStringContainsString(
-            '127.0.0.1 is not a public address',
+            '"127.0.0.1" is not a public address',
             implode("\n", (array)($this->templateData['logMessages'] ?? [])),
         );
     }
@@ -588,9 +590,6 @@ class FederationTestControllerTest extends TestCase
      * A federation whose Trust Anchor can not be reached yields no entities, and the page says so rather
      * than rendering an empty table with no explanation.
      *
-     * What can not be reached from here is the loop which turns discovered entities into rows: that needs
-     * a real federation to have been walked.
-     *
      * @throws \SimpleSAML\Error\ConfigurationError
      * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
      * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
@@ -621,6 +620,59 @@ class FederationTestControllerTest extends TestCase
 
 
     /**
+     * The federation is walked anew for each page, so the entity the asked page starts after can be gone from it. The
+     * first page is of more use then than an error.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     * @throws \SimpleSAML\Module\oidc\Exceptions\OidcException
+     * @throws \SimpleSAML\Module\oidc\Server\Exceptions\OidcServerException
+     */
+    public function testFederationDiscoveryStartsAgainAtTheFirstPageIfTheAskedOneIsGone(): void
+    {
+        $entities = [];
+        foreach (['https://a.example.org', 'https://b.example.org', 'https://c.example.org'] as $id) {
+            $entities[$id] = ['sub' => $id];
+        }
+        $federationDiscoveryMock = $this->createMock(FederationDiscovery::class);
+        $federationDiscoveryMock->method('discover')->willReturnCallback(
+            static fn(): EntityCollection => (new Federation())->entityCollectionFactory()->build($entities, 1),
+        );
+        $this->federationMock->method('federationDiscovery')->willReturn($federationDiscoveryMock);
+        $body = ['trustAnchorId' => self::TRUST_ANCHOR_ID, 'pageLimit' => '2'];
+        $sut = $this->sutWithMockedFederation();
+
+        $sut->federationDiscovery($this->request($body));
+        $nextPageToken = $this->templateData['nextPageToken'] ?? null;
+        $this->assertIsString($nextPageToken);
+
+        $sut->federationDiscovery($this->request($body + ['pageFrom' => $nextPageToken]));
+        $this->assertSame(['https://c.example.org'], array_column((array)$this->templateData['entities'], 'id'));
+        $this->assertSame([], $this->templateData['logMessages'] ?? null);
+
+        unset($entities['https://b.example.org']);
+        $entities['https://d.example.org'] = ['sub' => 'https://d.example.org'];
+        $federationDiscoveryMock = $this->createMock(FederationDiscovery::class);
+        $federationDiscoveryMock->method('discover')->willReturn(
+            (new Federation())->entityCollectionFactory()->build($entities, 2),
+        );
+        $this->federationMock = $this->createMock(Federation::class);
+        $this->federationMock->method('federationDiscovery')->willReturn($federationDiscoveryMock);
+
+        $this->sutWithMockedFederation()->federationDiscovery($this->request($body + ['pageFrom' => $nextPageToken]));
+        $this->assertSame(
+            ['https://a.example.org', 'https://c.example.org'],
+            array_column((array)$this->templateData['entities'], 'id'),
+        );
+        $this->assertNull($this->templateData['pageFrom']);
+        $this->assertSame(3, $this->templateData['totalCount']);
+        $this->assertStringContainsString(
+            'Showing the first page.',
+            implode("\n", (array)($this->templateData['logMessages'] ?? [])),
+        );
+    }
+
+
+    /**
      * Discovery walks a federation, so it fails in as many ways as the network and the entities in it do.
      * Whatever went wrong belongs on the page - naming the Trust Anchor it was walking - rather than in an
      * error handler, because this page is where an administrator came to find out.
@@ -631,14 +683,18 @@ class FederationTestControllerTest extends TestCase
      */
     public function testFederationDiscoveryReportsAnErrorFromTheWalkItself(): void
     {
-        // A page token which is not one this page issued, which is as far as the walk gets.
-        $this->sut()->federationDiscovery($this->request([
+        $federationDiscoveryMock = $this->createMock(FederationDiscovery::class);
+        $federationDiscoveryMock->method('discover')
+            ->willThrowException(new RuntimeException('No federation today.'));
+        $this->federationMock->method('federationDiscovery')->willReturn($federationDiscoveryMock);
+
+        $this->sutWithMockedFederation()->federationDiscovery($this->request([
             'trustAnchorId' => self::TRUST_ANCHOR_ID,
-            'pageFrom' => 'not a page token',
         ]));
 
         $this->assertStringContainsString(
-            'Error during entity discovery under Trust Anchor',
+            'Error during entity discovery under Trust Anchor ' . self::TRUST_ANCHOR_ID .
+            '. Error was No federation today.',
             implode("\n", (array)($this->templateData['logMessages'] ?? [])),
         );
         $this->assertSame([], $this->templateData['entities'] ?? null);

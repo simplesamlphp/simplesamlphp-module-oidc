@@ -13,6 +13,7 @@ use SimpleSAML\Module\oidc\Helpers;
 use SimpleSAML\Module\oidc\ModuleConfig;
 use SimpleSAML\Module\oidc\Utils\Debug\ArrayLogger;
 use SimpleSAML\OpenID\Codebooks\EntityTypesEnum;
+use SimpleSAML\OpenID\Exceptions\EntityDiscoveryException;
 use SimpleSAML\OpenID\Exceptions\TrustChainException;
 use SimpleSAML\OpenID\Federation;
 use Symfony\Component\HttpFoundation\Request;
@@ -279,7 +280,14 @@ class FederationTestController
 
                 // 3. Pagination
                 /** @var positive-int $pageLimit */
-                $entityCollection->paginate($pageLimit, $pageFrom);
+                try {
+                    $entityCollection->paginate($pageLimit, $pageFrom);
+                } catch (EntityDiscoveryException $exception) {
+                    // The federation is walked anew for each page, so the entity this one starts after can be gone.
+                    $this->arrayLogger->warning('Showing the first page. ' . $exception->getMessage());
+                    $pageFrom = null;
+                    $entityCollection->paginate($pageLimit);
+                }
 
                 $nextPageToken = $entityCollection->getNextPageToken();
 

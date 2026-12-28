@@ -528,7 +528,7 @@ class AuthCodeRepositoryCacheOnlyTest extends TestCase
     protected function breakCodeWrites(AuthCodeRepository $sut, string $codeId, string $fault): void
     {
         if ($fault !== 'entryAfterGuard') {
-            $this->cacheAdapter->$fault = true;
+            $this->cacheAdapter->{$fault} = true;
             return;
         }
 

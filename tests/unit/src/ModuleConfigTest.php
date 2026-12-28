@@ -16,6 +16,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Error\ConfigurationError;
@@ -6046,6 +6047,79 @@ class ModuleConfigTest extends TestCase
         $this->expectExceptionMessage('Option "vci_mdoc_signer_key_pairs" is not an array of document signers.');
 
         $sut->getVciMdocSignerKeyPairs();
+    }
+
+
+    /**
+     * Not the library's own exception: what checks a token takes that for a verdict on the token.
+     *
+     * @param callable(\SimpleSAML\Module\oidc\ModuleConfig): mixed $load
+     * @throws \Exception
+     */
+    #[DataProvider('signatureKeyPairOptionProvider')]
+    public function testAKeyWhichCanNotBeLoadedIsAFaultOfTheConfiguration(string $option, callable $load): void
+    {
+        $entry = $this->vciSignatureKeyPairEntry();
+        // There is a file, but no key in it.
+        $faulty = [...$entry, ModuleConfig::KEY_PRIVATE_KEY_FILENAME => '../../composer.json'];
+        $entries = $option === ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS ? [$faulty] : [$entry, $faulty];
+        $sut = $this->sut(overrides: $this->withOption($option, $entries), valueAbstracts: new ValueAbstracts());
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            sprintf('A key pair of option "%s" can not be used. Could not load the key: ', $option),
+        );
+
+        $load($sut);
+    }
+
+
+    /**
+     * The library has no exception of its own for a file which can not be read, or is empty.
+     *
+     * @throws \Exception
+     */
+    public function testAKeyFileWhichCanNotBeReadIsAFaultOfTheConfiguration(): void
+    {
+        $signatureKeyPairBagFactoryMock = $this->createMock(SignatureKeyPairBagFactory::class);
+        $signatureKeyPairBagFactoryMock->method('fromConfig')
+            ->willThrowException(new RuntimeException('Unable to read the file.'));
+        $valueAbstractsMock = $this->createMock(ValueAbstracts::class);
+        $valueAbstractsMock->method('signatureKeyPairBagFactory')->willReturn($signatureKeyPairBagFactoryMock);
+
+        $this->expectException(ConfigurationError::class);
+        $this->expectExceptionMessage(
+            'A key pair of option "vci_signature_key_pairs" can not be used. Unable to read the file.',
+        );
+
+        $this->sut(overrides: $this->withVciSignatureKeyPair(), valueAbstracts: $valueAbstractsMock)
+            ->getVciSignatureKeyPairBag();
+    }
+
+
+    /**
+     * @return array<string,array{string,callable(\SimpleSAML\Module\oidc\ModuleConfig): mixed}>
+     */
+    public static function signatureKeyPairOptionProvider(): array
+    {
+        return [
+            'protocol' => [
+                ModuleConfig::OPTION_PROTOCOL_SIGNATURE_KEY_PAIRS,
+                static fn(ModuleConfig $sut): SignatureKeyPairBag => $sut->getProtocolSignatureKeyPairBag(),
+            ],
+            'federation' => [
+                ModuleConfig::OPTION_FEDERATION_SIGNATURE_KEY_PAIRS,
+                static fn(ModuleConfig $sut): SignatureKeyPairBag => $sut->getFederationSignatureKeyPairBag(),
+            ],
+            'credentials' => [
+                ModuleConfig::OPTION_VCI_SIGNATURE_KEY_PAIRS,
+                static fn(ModuleConfig $sut): SignatureKeyPairBag => $sut->getVciSignatureKeyPairBag(),
+            ],
+            'mdoc signer' => [
+                ModuleConfig::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS,
+                static fn(ModuleConfig $sut): SignatureKeyPair => $sut->getVciMdocSignerKeyPair(0),
+            ],
+        ];
     }
 
 

@@ -1520,9 +1520,10 @@ class ModuleConfig
             return $this->protocolSignatureKeyPairBag;
         }
 
-        return $this->protocolSignatureKeyPairBag = $this->valueAbstracts
-            ->signatureKeyPairBagFactory()
-            ->fromConfig($this->getProtocolSignatureKeyPairConfigBag());
+        return $this->protocolSignatureKeyPairBag = $this->loadSignatureKeyPairBag(
+            $this->getProtocolSignatureKeyPairConfigBag(),
+            self::OPTION_PROTOCOL_SIGNATURE_KEY_PAIRS,
+        );
     }
 
 
@@ -1763,9 +1764,9 @@ class ModuleConfig
         } catch (CryptoException $exception) {
             throw new ConfigurationError(
                 sprintf(
-                    'Invalid value for %s. Expected an ASCII-safe string representation of a ' .
-                    '\Defuse\Crypto\Key. Error was: %s',
+                    'Invalid value for %s. Expected an ASCII-safe string representation of a \%s. Error was: %s',
                     self::OPTION_ENCRYPTION_KEY,
+                    Key::class,
                     $exception->getMessage(),
                 ),
             );
@@ -2149,9 +2150,10 @@ class ModuleConfig
 
         $signatureKeyPairConfigBag = $this->getSignatureKeyPairConfigBag($signatureKeyPairs);
 
-        return $this->federationSignatureKeyPairBag = $this->valueAbstracts
-            ->signatureKeyPairBagFactory()
-            ->fromConfig($signatureKeyPairConfigBag);
+        return $this->federationSignatureKeyPairBag = $this->loadSignatureKeyPairBag(
+            $signatureKeyPairConfigBag,
+            self::OPTION_FEDERATION_SIGNATURE_KEY_PAIRS,
+        );
     }
 
 
@@ -4053,9 +4055,10 @@ class ModuleConfig
             return $this->vciSignatureKeyPairBag;
         }
 
-        return $this->vciSignatureKeyPairBag = $this->valueAbstracts
-            ->signatureKeyPairBagFactory()
-            ->fromConfig($this->getVciSignatureKeyPairConfigBag());
+        return $this->vciSignatureKeyPairBag = $this->loadSignatureKeyPairBag(
+            $this->getVciSignatureKeyPairConfigBag(),
+            self::OPTION_VCI_SIGNATURE_KEY_PAIRS,
+        );
     }
 
 
@@ -4229,9 +4232,7 @@ class ModuleConfig
     {
         $signatureKeyPairConfigBag = $this->getSignatureKeyPairConfigBag([$this->getVciMdocSignerEntry($position)]);
 
-        return $this->valueAbstracts
-            ->signatureKeyPairBagFactory()
-            ->fromConfig($signatureKeyPairConfigBag)
+        return $this->loadSignatureKeyPairBag($signatureKeyPairConfigBag, self::OPTION_VCI_MDOC_SIGNER_KEY_PAIRS)
             ->getFirstOrFail();
     }
 
@@ -6603,6 +6604,28 @@ class ModuleConfig
         }
 
         return $signatureKeyPairConfigBag;
+    }
+
+
+    /**
+     * A key which can not be loaded is a fault of the configuration. Of the library's own exception, which is also what
+     * it says of a token it refuses, a caller would make a verdict on the token it was about to check. A file which can
+     * not be read has yet another one.
+     *
+     * @throws \SimpleSAML\Error\ConfigurationError
+     */
+    protected function loadSignatureKeyPairBag(
+        #[SensitiveParameter] SignatureKeyPairConfigBag $signatureKeyPairConfigBag,
+        string $option,
+    ): SignatureKeyPairBag {
+        try {
+            return $this->valueAbstracts->signatureKeyPairBagFactory()->fromConfig($signatureKeyPairConfigBag);
+        } catch (Throwable $throwable) {
+            throw new ConfigurationError(
+                sprintf('A key pair of option "%s" can not be used. %s', $option, $throwable->getMessage()),
+                self::DEFAULT_FILE_NAME,
+            );
+        }
     }
 
 
