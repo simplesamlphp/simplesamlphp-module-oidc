@@ -125,7 +125,7 @@ class BackChannelLogoutHandlerTest extends TestCase
             ->method('error')
             ->with($this->logicalAnd(
                 $this->stringContains('(index 0)'),
-                $this->stringContains('host 127.0.0.1 is not a public address'),
+                $this->stringContains('host "127.0.0.1" is not a public address'),
             ));
 
         $this->sut()->handle(

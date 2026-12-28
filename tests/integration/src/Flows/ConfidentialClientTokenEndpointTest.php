@@ -292,8 +292,17 @@ class ConfidentialClientTokenEndpointTest extends TestCase
 
 
     /**
-     * The library's answer to an unknown algorithm quotes the alg header, which nobody has verified at that point, so a
-     * caller who knows the client_id must not be able to write lines of their own into the log that way.
+     * The characters as the library writes them into its messages.
+     */
+    protected static function escaped(string $lineBreak): string
+    {
+        return trim(json_encode($lineBreak, JSON_THROW_ON_ERROR), '"');
+    }
+
+
+    /**
+     * The library's answer to an unknown algorithm quotes the alg header, as JSON. Nobody has verified it at that
+     * point, so a caller who knows the client_id must not be able to write lines of their own into the log that way.
      */
     #[DataProvider('lineBreakProvider')]
     public function testRefusedClientAssertionCanNotForgeLogLines(string $lineBreak): void
@@ -316,13 +325,13 @@ class ConfidentialClientTokenEndpointTest extends TestCase
             ],
         );
 
-        $this->assertForgedLineLoggedAsPartOfTheReason('RS256 FORGED LINE');
+        $this->assertForgedLineLoggedAsPartOfTheReason('RS256' . self::escaped($lineBreak) . 'FORGED LINE');
     }
 
 
     /**
-     * The library's answer to a claim of the wrong type quotes the claim. This one is the easier way in: the client
-     * needs no JWKS and the signature does not matter, as parsing comes before both.
+     * The library's answer to a claim of the wrong type quotes the claim, as JSON. This one is the easier way in: the
+     * client needs no JWKS and the signature does not matter, as parsing comes before both.
      */
     #[DataProvider('lineBreakProvider')]
     public function testClientAssertionWhichDoesNotParseCanNotForgeLogLines(string $lineBreak): void
@@ -342,7 +351,7 @@ class ConfidentialClientTokenEndpointTest extends TestCase
             ],
         );
 
-        $this->assertForgedLineLoggedAsPartOfTheReason('claim FORGED LINE');
+        $this->assertForgedLineLoggedAsPartOfTheReason('claim' . self::escaped($lineBreak) . 'FORGED LINE');
     }
 
 

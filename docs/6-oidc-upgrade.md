@@ -3,6 +3,82 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.7 to 6.8
+
+`simplesamlphp/openid`, the library the module uses for OpenID Federation and
+for what clients sign, moves from v0.13 to v0.17. This fixes security problems in
+OpenID Federation. If you limit participation by Trust Marks
+(`ModuleConfig::OPTION_FEDERATION_PARTICIPATION_LIMIT_BY_TRUST_MARKS`), upgrade as
+soon as you can: the OP took the status out of the response of a Trust Mark Status
+endpoint without checking who had signed it, or which Trust Mark it was about.
+
+What you have to do:
+
+- If a client in OIDC > Client Registry has a Signed JWKS URI, check its Federation
+JWKS: it has to have exactly one key with the `kid` which the client's signed JWKS
+names in its header. Without such a key, the OP can't get the keys of the client any
+more, and refuses its client assertions and signed Request Objects. It was enough that
+any of the keys verified the signature.
+- Upgrade all nodes at once, and don't let nodes with this version and with an
+earlier one serve requests at the same time. Neither finds what the other wrote to
+the protocol cache and the federation cache. So a token or a client which one of
+them revokes or disables can still be accepted by the other, which has a cached
+copy of its own, and an authorization code, client assertion or Request Object
+can be used once with each of them.
+- If you keep authorization codes or access tokens in the cache only
+(`ModuleConfig::OPTION_PROTOCOL_CACHE_ONLY_ARTIFACTS`), the ones issued before the
+upgrade are lost. Users who are logging in at that moment have to start again, and
+a client whose access token is in the cache only has to get a new one. Tokens
+with a row in the database, such as every refresh token, stay valid.
+- A client assertion or a Request Object which was used just before the upgrade can
+be used once more until it expires, since the OP finds no record of its use. If that
+matters to you, keep traffic away from the OP during the upgrade, and until the last
+one has expired.
+- If you have to go back to an earlier version, empty both caches before it serves
+requests, or give their adapters a namespace which has never been used. They still
+have what it wrote before the upgrade, such as a token which was revoked since. A
+cache can report a clear as successful, and still have entries left: see "Switching
+it on or off, and changing lifetimes" in the configuration documentation.
+
+Changes a client or a federation entity can see:
+
+- The response of a Trust Mark Status endpoint has to be signed by the issuer of the
+Trust Mark, have it in `iss`, and have the Trust Mark in question in
+`trust_mark`. Otherwise the Trust Mark is refused.
+- A Trust Mark, its delegation, the status response and a signed JWKS
+(`signed_jwks_uri`) have to be signed with the key their `kid` header parameter
+names, and the signer's keys have to have exactly one with that `kid`. The same goes
+for an entity configuration, and for the statement a Trust Anchor issues about the
+entity below it. It was enough that any key of the signer verified the signature.
+- An entity statement is refused if it has the claim `crit`, if one of its
+`trust_marks` is not a JSON object, if a subordinate statement has
+`trust_mark_owners`, or if an entity configuration has `metadata_policy_crit`. In a
+subordinate statement, `metadata_policy_crit` has to be an array of the names of
+operators which OpenID Federation does not define, and must not be empty.
+- A token with the header parameter `crit` or `b64` is refused: a client assertion,
+a Request Object, an entity statement, a Trust Mark or a signed JWKS.
+- A Request Object with `request` or `request_uri` in it is refused.
+- A claim with a JSON object where an array is needed, such as in `aud`, is refused,
+and so is an `aud` with anything but strings in it, such as a number.
+- An error in a metadata policy makes the whole trust chain invalid, whichever
+entity type the policy is about, and so does a critical operator the OP does not
+know, whether a policy uses it or not. In both cases, another trust chain of the
+same entity can still be used.
+- Metadata policies which were refused by mistake are accepted: an `essential` of
+`false` below one of `true`, and an operator the OP does not know which no
+statement marks as critical.
+- A metadata policy which would put something into `scope` that is not a single scope,
+such as a number or `"email phone"` in the array of `add` or `value`, makes the trust
+chain invalid.
+- An entity with several trust chains to a Trust Anchor is no longer refused while
+the one chain which was cached leaves relying parties out.
+
+In the text of the library's log messages, what comes from another party, such as an
+entity identifier, is in double quotes, on one line, and cut after 500 characters. The
+array printed after a message still has it as it is. What the OP fetches is no longer
+logged when it is fetched, but at the debug level, entity configurations, Trust Marks
+and trust chains still are when the OP evaluates them.
+
 ## Version 6.7.0 to 6.7.1
 
 A security fix. An authorization request could name two clients, for example
