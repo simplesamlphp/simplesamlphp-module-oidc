@@ -367,11 +367,7 @@ class AuthCodeGrantTest extends TestCase
 
         $this->resolverReturnsTheRequestBody($this->requestParamsResolverMock);
 
-        $this->captureLogs('debug');
-        $this->captureLogs('info');
-        $this->captureLogs('notice');
-        $this->captureLogs('warning');
-        $this->captureLogs('error');
+        $this->captureLogs();
     }
 
     // Authorization code intake.
@@ -2753,6 +2749,71 @@ class AuthCodeGrantTest extends TestCase
         $this->validatedAuthorizationRequest(ruleResults: [LoginHintRule::class => $loginHint]);
 
         $this->assertSecretsWereNotLogged($loginHint);
+    }
+
+
+    /**
+     * The response mode of `form_post` holds the services which render its page, and through them the configuration of
+     * SimpleSAMLphp and of the module, with all their secrets, and the session. The log is written with the private
+     * properties of an object in it.
+     */
+    public function testLogsTheResponseModeByItsValueOnly(): void
+    {
+        $this->formPostResponseModeMock->method('getMode')->willReturn(ResponseModesEnum::FormPost);
+
+        $request = $this->validatedAuthorizationRequest(
+            ruleResults: [ResponseModeRule::class => $this->formPostResponseModeMock],
+        );
+
+        $this->assertSame(ResponseModesEnum::FormPost, $request->getResponseMode());
+        $this->assertLogged('debug', 'AuthCodeGrant: Response mode: ', ['responseMode' => 'form_post']);
+    }
+
+
+    /**
+     * The same for everything else logged on the way: an object there is one of those known to hold nothing but what
+     * the request asked for.
+     */
+    public function testLogsNoObjectWhichCouldHoldAService(): void
+    {
+        $this->formPostResponseModeMock->method('getMode')->willReturn(ResponseModesEnum::FormPost);
+
+        $this->validatedAuthorizationRequest(
+            ruleResults: [
+                ResponseModeRule::class => $this->formPostResponseModeMock,
+                IdTokenHintRule::class => $this->createStub(IdTokenHint::class),
+                IssuerStateRule::class => new IssuerStateEntity(
+                    'issuer-state-value',
+                    new DateTimeImmutable(),
+                    new DateTimeImmutable('+1 hour'),
+                ),
+                MaxAgeRule::class => 1_700_000_000,
+                RequestedClaimsRule::class => ['userinfo' => ['email' => null]],
+                AuthorizationDetailsRule::class => [
+                    ['type' => 'openid_credential', 'credential_configuration_id' => 'some-configuration'],
+                ],
+            ],
+        );
+
+        $this->assertLogged('debug', 'AuthCodeGrant: Response mode: ', ['responseMode' => 'form_post']);
+        $this->assertSame([], array_values(array_diff(
+            $this->classesOfObjectsIn(array_column($this->logRecords, 'context')),
+            [ScopeEntity::class, Result::class, FlowTypeEnum::class],
+        )));
+    }
+
+
+    /**
+     * @return class-string[] With what the result of a rule holds, which is logged as well.
+     */
+    private function classesOfObjectsIn(mixed $value): array
+    {
+        return match (true) {
+            $value instanceof Result => [$value::class, ...$this->classesOfObjectsIn($value->getValue())],
+            is_object($value) => [$value::class],
+            is_array($value) => array_merge(...array_values(array_map($this->classesOfObjectsIn(...), $value))),
+            default => [],
+        };
     }
 
 
@@ -5383,9 +5444,10 @@ class AuthCodeGrantTest extends TestCase
             DpopJktRule::class => null,
             ResponseModeRule::class => new QueryResponseMode(),
         ];
+        $ruleResults = array_merge($defaults, $ruleResults);
 
         $checked = new ResultBag();
-        foreach (array_merge($defaults, $ruleResults) as $rule => $value) {
+        foreach ($ruleResults as $rule => $value) {
             // A rule class that is not imported still yields a `::class` string, just one in this namespace,
             // and the bag would then be missing the entry the grant asks for. Fail on the cause instead.
             $this->assertTrue(class_exists($rule), sprintf('Rule class "%s" does not exist.', $rule));
@@ -5411,7 +5473,7 @@ class AuthCodeGrantTest extends TestCase
         $incoming->add(new Result(ClientRedirectUriRule::class, self::REDIRECT_URI));
         $incoming->add(new Result(StateRule::class, self::STATE));
         $incoming->add(new Result(ClientRule::class, $client));
-        $incoming->add(new Result(ResponseModeRule::class, new QueryResponseMode()));
+        $incoming->add(new Result(ResponseModeRule::class, $ruleResults[ResponseModeRule::class]));
 
         return $this->sut()->validateAuthorizationRequestWithRequestRules($this->request($parsedBody), $incoming);
     }
@@ -5697,13 +5759,21 @@ class AuthCodeGrantTest extends TestCase
     }
 
 
-    private function captureLogs(string $level): void
+    /**
+     * What is logged through any method of the logger.
+     */
+    private function captureLogs(): void
     {
-        $this->loggerServiceMock->method($level)->willReturnCallback(
-            function (string|Stringable $message, array $context = []) use ($level): void {
-                $this->logRecords[] = ['level' => $level, 'message' => (string)$message, 'context' => $context];
-            },
-        );
+        $record = function (mixed $level, string|Stringable $message, array $context = []): void {
+            $this->logRecords[] = ['level' => $level, 'message' => (string)$message, 'context' => $context];
+        };
+
+        $this->loggerServiceMock->method('log')->willReturnCallback($record);
+        foreach (['emergency', 'alert', 'critical', 'error', 'warning', 'notice', 'info', 'debug'] as $level) {
+            $this->loggerServiceMock->method($level)->willReturnCallback(
+                static fn(string|Stringable $message, array $context = []) => $record($level, $message, $context),
+            );
+        }
     }
 
 

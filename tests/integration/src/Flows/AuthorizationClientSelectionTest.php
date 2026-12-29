@@ -16,6 +16,7 @@ use SimpleSAML\Auth\Source;
 use SimpleSAML\Configuration;
 use SimpleSAML\Database;
 use SimpleSAML\Kernel;
+use SimpleSAML\Logger;
 use SimpleSAML\Module\oidc\Controllers\AuthorizationController;
 use SimpleSAML\Module\oidc\Entities\ClientEntity;
 use SimpleSAML\Module\oidc\Entities\Interfaces\ClientEntityInterface;
@@ -37,7 +38,7 @@ use Symfony\Component\HttpFoundation\Request;
 
 /**
  * Which client decides how the user logs in, when an authorization request names two: it has to be the one the
- * authorization code is issued to, wherever the request names the other one.
+ * authorization code is issued to, wherever the request names the other one. And what such a request leaves in the log.
  *
  * Runs the authorization endpoint through the module's service definitions and an in-memory database. Only what
  * reaches the authentication source and the PHP session is replaced.
@@ -70,6 +71,12 @@ class AuthorizationClientSelectionTest extends TestCase
         'scope' => 'openid',
         'state' => 'state-value',
         'nonce' => 'nonce-value',
+    ];
+
+    /** Values of the SimpleSAMLphp configuration which must not leave it. */
+    protected const array CONFIGURED_SECRETS = [
+        'secretsalt' => 'the-secret-salt',
+        'auth.adminpassword' => 'the-admin-password',
     ];
 
 
@@ -115,7 +122,7 @@ class AuthorizationClientSelectionTest extends TestCase
         $config['database.persistent'] = false;
         $config['database.secondaries'] = [];
 
-        Configuration::loadFromArray($config, '', 'simplesaml');
+        Configuration::loadFromArray([...$config, ...self::CONFIGURED_SECRETS], '', 'simplesaml');
         (new DatabaseMigration())->migrate();
     }
 
@@ -177,6 +184,8 @@ class AuthorizationClientSelectionTest extends TestCase
 
     protected function tearDown(): void
     {
+        Logger::setCaptureLog(false);
+        Logger::clearCapturedLog();
         $_SERVER = $this->originalServer;
         array_map(fn(ClientEntityInterface $client) => $this->clientRepository->delete($client), $this->clients);
     }
@@ -288,6 +297,62 @@ class AuthorizationClientSelectionTest extends TestCase
 
         $this->assertSame([self::STRICT_AUTH_SOURCE], array_unique($this->usedAuthSourceIds));
         $this->assertSame([], $this->processedStates);
+    }
+
+
+    /**
+     * The debug log holds what the services were given. That of the `form_post` response mode renders a page, so it has
+     * the whole configuration behind it.
+     */
+    #[DataProvider('responseModeProvider')]
+    public function testTheConfigurationDoesNotGetIntoTheLog(
+        string $responseMode,
+        int $status,
+        string $codeDelivery,
+    ): void {
+        $this->authSimpleMock->method('isAuthenticated')->willReturn(true);
+        Logger::clearCapturedLog();
+        Logger::setCaptureLog();
+
+        $response = $this->authorizationController->authorization(Request::create(
+            self::AUTHORIZATION_URL . '?' .
+            http_build_query([...self::STRICT_CLIENT_PARAMS, 'response_mode' => $responseMode]),
+        ));
+
+        // The request went all the way, and in the response mode it asked for.
+        $this->assertSame([self::STRICT_CLIENT_ID], $this->clientIdsOfIssuedCodes());
+        $this->assertSame($status, $response->getStatusCode());
+        $this->assertMatchesRegularExpression(
+            $codeDelivery,
+            $response->headers->get('Location') ?? (string) $response->getContent(),
+        );
+
+        $log = implode("\n", Logger::getCapturedLog());
+        $this->assertStringContainsString(
+            sprintf('AuthCodeGrant: Response mode:  {"responseMode":"%s"}', $responseMode),
+            $log,
+        );
+        foreach ([...self::CONFIGURED_SECRETS, 'strict-client-secret'] as $secret) {
+            $this->assertStringNotContainsString($secret, $log);
+        }
+        foreach ([Configuration::class, ModuleConfig::class] as $class) {
+            $this->assertStringNotContainsString(addslashes($class) . '::__set_state', $log);
+        }
+    }
+
+
+    /**
+     * @return array<string,array{string,int,string}> The mode, the status of its response, and where that has the code.
+     */
+    public static function responseModeProvider(): array
+    {
+        $redirectUri = preg_quote(self::STRICT_REDIRECT_URI, '~');
+
+        return [
+            'query' => ['query', 302, '~^' . $redirectUri . '\?([^#]*&)?code=[^&#]+~'],
+            'fragment' => ['fragment', 302, '~^' . $redirectUri . '#(.*&)?code=[^&]+~'],
+            'form_post' => ['form_post', 200, '~<input type="hidden" name="code" value="[^"]+">~'],
+        ];
     }
 
 

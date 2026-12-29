@@ -2351,12 +2351,11 @@ class AuthCodeGrant extends OAuth2AuthCodeGrant implements
         // The key the code is to be bound to (RFC 9449 section 10), which the token request has to bring a proof by.
         $authorizationRequest->setDpopJkt($resultBag->get(DpopJktRule::class)?->getValue());
 
-        $responseMode = $resultBag->getOrFail(ResponseModeRule::class)->getValue();
-        $this->loggerService->debug(
-            'AuthCodeGrant: Response mode: ',
-            ['responseMode' => $responseMode],
-        );
-        $authorizationRequest->setResponseMode($responseMode->getMode());
+        // By its value, in the log too: the response mode of `form_post` holds the services which render its page, and
+        // through them the configuration with its secrets and the session.
+        $responseMode = $resultBag->getOrFail(ResponseModeRule::class)->getValue()->getMode();
+        $this->loggerService->debug('AuthCodeGrant: Response mode: ', ['responseMode' => $responseMode->value]);
+        $authorizationRequest->setResponseMode($responseMode);
 
         // A credential configuration named by an authorization detail is granted as the scope of its id. One the
         // client did not ask for as a scope is held for the credential alone: it releases no user claims in a token
