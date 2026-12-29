@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace SimpleSAML\Module\oidc\Services;
 
+use JsonException;
 use Psr\Log\InvalidArgumentException;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LogLevel;
+use ReflectionReference;
 use SimpleSAML\Logger;
 use Stringable;
 
@@ -15,21 +17,36 @@ class LoggerService implements LoggerInterface
     /**
      * What a line of the log may not hold: control characters, among them the C0 line breaks and U+0085, format
      * characters, among them the bidirectional overrides which make text read in another order, and the line and
-     * paragraph separators. A run of them gives way to one space.
+     * paragraph separators. In a message, a run of them gives way to one space.
      */
     protected const string NOT_IN_A_LOG_LINE = '/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/u';
 
     /**
-     * The same for a line which is not valid UTF-8, which the pattern above can not read: only printable ASCII stays.
+     * The same for a message which is not valid UTF-8, which the pattern above can not read: only printable ASCII
+     * stays.
      */
     protected const string NOT_IN_A_LOG_LINE_WHICH_IS_NOT_UTF8 = '/[^\x20-\x7E]+/';
 
     /**
-     * Text stays readable, and a context which can not be encoded in full is written as far as it can be: a value of
-     * another kind should not cost the whole log entry.
+     * What is a JSON escape in a context: the same characters, and the percent sign of what SimpleSAMLphp's logger
+     * takes for a part of its format, as it replaces those in the text it writes too. Another percent sign, such as
+     * in a URL, stays.
+     */
+    protected const string ESCAPED_IN_A_CONTEXT =
+    '/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+|%(?=date|level|msg|process|srcip|stat|trackid)/u';
+
+    /**
+     * Text stays readable. The exception, and not json_last_error(), tells of a failure, so the caller's own state
+     * there stays as it is.
      */
     protected const int CONTEXT_ENCODING = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE |
-    JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR;
+    JSON_PRESERVE_ZERO_FRACTION | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR;
+
+    /**
+     * How many arrays of a context, one in another, are written. JSON readers have a limit too, and would refuse the
+     * whole context: for json_decode() it is 512.
+     */
+    protected const int MAX_CONTEXT_LEVELS = 100;
 
 
     public function emergency(string|Stringable $message, array $context = []): void
@@ -105,29 +122,81 @@ class LoggerService implements LoggerInterface
     /**
      * A message and its context as the one line they are written on. Both often hold what a request sent, whether or
      * not the request goes on to be accepted, and SimpleSAMLphp's logger writes what it is given, so a line break in
-     * such a value would let the sender add lines of their own to the log. The context is JSON, which writes C0
-     * control characters, U+2028 and U+2029 as escapes, so a value holding those can still be read, and what is left
-     * of the disallowed characters gives way to a space.
-     *
-     * An object in the context is written as var_export() writes it, as text in the JSON: with its private properties
-     * and without running any of its code, where JSON would show its public properties only, or whatever its
-     * jsonSerialize() answers or throws.
+     * such a value would let the sender add lines of their own to the log.
      */
     protected function asOneLine(string|Stringable $message, array $context): string
     {
-        $line = (string)$message;
+        $message = (string)$message;
 
-        if ($context !== []) {
-            array_walk_recursive($context, static function (mixed &$value): void {
-                if (is_object($value)) {
-                    $value = var_export($value, true);
-                }
-            });
+        $line = preg_replace(self::NOT_IN_A_LOG_LINE, ' ', $message) ??
+        (string)preg_replace(self::NOT_IN_A_LOG_LINE_WHICH_IS_NOT_UTF8, ' ', $message);
 
-            $line .= ' ' . (string)json_encode($context, self::CONTEXT_ENCODING);
+        return $context === [] ? $line : $line . ' ' . $this->contextAsJson($context);
+    }
+
+
+    /**
+     * The context as one line of JSON. What JSON leaves as it is, but the line may not hold or SimpleSAMLphp's logger
+     * would replace, gets an escape too. So text can be read back as it was sent, and two keys which differ in such a
+     * character only stay two.
+     */
+    protected function contextAsJson(array $context): string
+    {
+        try {
+            $json = json_encode($this->asWritableValue($context), self::CONTEXT_ENCODING);
+        } catch (JsonException $exception) {
+            // The entry is worth more than its context.
+            return '(context not written: ' . $exception->getMessage() . ')';
         }
 
-        return preg_replace(self::NOT_IN_A_LOG_LINE, ' ', $line) ??
-        (string)preg_replace(self::NOT_IN_A_LOG_LINE_WHICH_IS_NOT_UTF8, ' ', $line);
+        return (string)preg_replace_callback(
+            self::ESCAPED_IN_A_CONTEXT,
+            // json_encode() leaves U+007F and the percent sign as they are, as any other ASCII.
+            static fn(array $match): string => str_replace(
+                ["\x7F", '%'],
+                ['\u007f', '\u0025'],
+                trim(json_encode($match[0], JSON_THROW_ON_ERROR), '"'),
+            ),
+            $json,
+        );
+    }
+
+
+    /**
+     * A copy of a value of the context in which JSON can write everything. It is built from the values, as a context
+     * can hold references, through which a change made in place would reach the caller's own variables.
+     *
+     * An object is written as var_export() writes it, as text: with its private properties and without running any of
+     * its code, where JSON would show its public properties only, or whatever its jsonSerialize() answers or throws.
+     * So is a number which is not finite, which JSON does not have, and any other value is there as its type.
+     *
+     * @param list<string> $within The references which the array is reached through, by which it is known if it holds
+     *   itself.
+     */
+    protected function asWritableValue(mixed $value, int $level = 1, array $within = []): mixed
+    {
+        if (is_array($value)) {
+            if ($level > self::MAX_CONTEXT_LEVELS) {
+                return '(nested too deeply)';
+            }
+
+            $writable = [];
+            /** @var mixed $item */
+            foreach ($value as $key => $item) {
+                $reference = is_array($item) ? ReflectionReference::fromArrayElement($value, $key)?->getId() : null;
+                /** @psalm-suppress MixedAssignment */
+                $writable[$key] = in_array($reference, $within, true) ?
+                '(refers to itself)' :
+                $this->asWritableValue($item, $level + 1, $reference === null ? $within : [...$within, $reference]);
+            }
+
+            return $writable;
+        }
+
+        if (is_object($value) || (is_float($value) && !is_finite($value))) {
+            return var_export($value, true);
+        }
+
+        return is_null($value) || is_scalar($value) ? $value : get_debug_type($value);
     }
 }

@@ -29,7 +29,7 @@ use Stringable;
  * PSR-3 level names and refuses any other. The tests stand a logging handler in for SimpleSAMLphp's own
  * -- the seam `Logger::setLoggingHandler()` offers -- and open the level up to debug, so every line
  * reaches the handler with its SimpleSAMLphp level and the line as the logger formats it, which ends with
- * what was logged. Both are put back afterwards.
+ * what was logged. What `Logger` had before is put back afterwards.
  */
 #[CoversClass(LoggerService::class)]
 #[AllowMockObjectsWithoutExpectations]
@@ -41,12 +41,24 @@ class LoggerServiceTest extends TestCase
 
     protected const string CONTEXT_AS_WRITTEN = '{"clientId":"client-a1b2c3","attempt":2}';
 
+    /**
+     * The state of SimpleSAMLphp's `Logger` which the tests change.
+     */
+    protected const array LOGGER_STATE = ['loggingHandler', 'logLevel', 'trackid'];
+
 
     protected MockObject $loggingHandlerMock;
+
+    /** @var array<string,mixed> */
+    protected array $loggerStateBefore = [];
 
 
     protected function setUp(): void
     {
+        foreach (self::LOGGER_STATE as $property) {
+            $this->loggerStateBefore[$property] = (new ReflectionProperty(Logger::class, $property))->getValue();
+        }
+
         $this->loggingHandlerMock = $this->createMock(LoggingHandlerInterface::class);
         Logger::setLoggingHandler($this->loggingHandlerMock);
         Logger::setLogLevel(Logger::DEBUG);
@@ -55,9 +67,9 @@ class LoggerServiceTest extends TestCase
 
     protected function tearDown(): void
     {
-        Logger::setLoggingHandler(null);
-        (new ReflectionProperty(Logger::class, 'logLevel'))->setValue(null, null);
-        Logger::setTrackId(Logger::NO_TRACKID);
+        foreach ($this->loggerStateBefore as $property => $value) {
+            (new ReflectionProperty(Logger::class, $property))->setValue(null, $value);
+        }
     }
 
 
@@ -195,8 +207,8 @@ class LoggerServiceTest extends TestCase
 
 
     /**
-     * In a value, a key and a value further in, as a query string sent to the OP can have all three. A character
-     * JSON escapes stays there as its escape, and any other gives way to a space.
+     * In a value, a key and a value further in, as a query string sent to the OP can have all three. The character
+     * stays there as its escape.
      */
     #[DataProvider('disallowedCharacterProvider')]
     public function testKeepsAContextToOneLine(string $character): void
@@ -214,7 +226,7 @@ class LoggerServiceTest extends TestCase
         $this->assertOneLine($line, $character);
         $this->assertSame(
             3,
-            preg_match_all('/before(?: |(?:\\\\[a-z]|\\\\u[0-9a-f]{4})+)after/', $line),
+            preg_match_all('/before(?:\\\\[a-z]|\\\\u[0-9a-f]{4})+after/', $line),
             'Each of the three places should still hold the text around the character: ' . $line,
         );
     }
@@ -240,6 +252,7 @@ class LoggerServiceTest extends TestCase
             'paragraph separator, U+2029' => ["\u{2029}"],
             'right-to-left override, U+202E' => ["\u{202E}"],
             'right-to-left isolate, U+2067' => ["\u{2067}"],
+            'tag, U+E0001, past the first plane' => ["\u{E0001}"],
         ];
     }
 
@@ -247,7 +260,7 @@ class LoggerServiceTest extends TestCase
     #[DataProvider('levelProvider')]
     public function testKeepsALineToOneAtEveryLevel(string $method, int $level): void
     {
-        $this->expectOneLine($level, 'before after {"value":"before after"}');
+        $this->expectOneLine($level, 'before after {"value":"before\u0085after"}');
 
         $this->sut()->{$method}("before\nafter", ['value' => "before\u{0085}after"]);
     }
@@ -264,40 +277,54 @@ class LoggerServiceTest extends TestCase
 
 
     /**
-     * A character JSON has an escape for stays in the value, so whoever reads the log can tell what was sent.
+     * Whoever reads the log can tell what was sent.
      */
-    #[DataProvider('characterJsonEscapesProvider')]
-    public function testAValueHoldingACharacterJsonEscapesCanStillBeReadBack(string $character): void
+    #[DataProvider('disallowedCharacterProvider')]
+    public function testAContextHoldingADisallowedCharacterCanStillBeReadBack(string $character): void
     {
         $sent = 'before' . $character . 'NOTICE [forged00] after';
 
-        $line = $this->lineWrittenBy(fn(LoggerService $logger) => $logger->warning(self::MESSAGE, ['value' => $sent]));
+        $line = $this->lineWrittenBy(
+            fn(LoggerService $logger) => $logger->warning(self::MESSAGE, ['value' => $sent, $sent => 'key']),
+        );
 
         $this->assertOneLine($line, $character);
-        $this->assertSame(
-            ['value' => $sent],
-            json_decode(substr($line, (int)strpos($line, '{"value"')), true, 512, JSON_THROW_ON_ERROR),
-        );
+        $this->assertSame(['value' => $sent, $sent => 'key'], $this->contextIn($line));
     }
 
 
     /**
-     * @return array<string,array{string}>
+     * Keys which differ in a disallowed character only stay two: a reader of the JSON would keep the last one of two
+     * equal keys, so a sender could hide a value behind another one.
      */
-    public static function characterJsonEscapesProvider(): array
+    public function testKeysWhichDifferInADisallowedCharacterOnlyStayTwo(): void
     {
-        return [
-            'line feed' => ["\n"],
-            'carriage return' => ["\r"],
-            'carriage return and line feed' => ["\r\n"],
-            'vertical tab' => ["\x0B"],
-            'form feed' => ["\x0C"],
-            'tab' => ["\t"],
-            'NUL' => ["\0"],
-            'escape, as ANSI sequences start with' => ["\x1B"],
-            'line separator, U+2028' => ["\u{2028}"],
-            'paragraph separator, U+2029' => ["\u{2029}"],
+        $context = ['a b' => 'shown', "a\u{200B}b" => 'hidden', "a\u{202E}b" => 'too'];
+
+        $line = $this->lineWrittenBy(fn(LoggerService $logger) => $logger->warning(self::MESSAGE, $context));
+
+        $this->assertStringEndsWith('{"a b":"shown","a\u200bb":"hidden","a\u202eb":"too"}', $line);
+        $this->assertSame($context, $this->contextIn($line));
+    }
+
+
+    /**
+     * SimpleSAMLphp's logger replaces the parts of its format in the text too: `%stat` with nothing, for one, which
+     * would make these two keys equal. The handlers do the same with the process name, the level and the date.
+     */
+    public function testAContextHoldingAPartOfTheLogFormatCanStillBeReadBack(): void
+    {
+        $context = [
+            'item%stat' => 'one',
+            'item' => 'two',
+            'all' => '%date{M j H:i:s} %process %level %stat[%trackid] %srcip %msg',
         ];
+
+        $line = $this->lineWrittenBy(fn(LoggerService $logger) => $logger->warning(self::MESSAGE, $context));
+
+        $written = substr($line, (int)strpos($line, '{"'));
+        $this->assertStringNotContainsString('%', $written);
+        $this->assertSame($context, $this->contextIn($line));
     }
 
 
@@ -310,12 +337,12 @@ class LoggerServiceTest extends TestCase
         $line = $this->lineWrittenBy(
             fn(LoggerService $logger) => $logger->notice('Ivančić, 日本語, 100% "quoted".', [
                 'name' => 'Ivančić',
-                'redirect_uri' => 'https://rp.example/cb?a=b',
+                'redirect_uri' => 'https://rp.example/cb?a=%C4%8D%da',
             ]),
         );
 
         $this->assertStringEndsWith(
-            '] Ivančić, 日本語, 100% "quoted". {"name":"Ivančić","redirect_uri":"https://rp.example/cb?a=b"}',
+            '] Ivančić, 日本語, 100% "quoted". {"name":"Ivančić","redirect_uri":"https://rp.example/cb?a=%C4%8D%da"}',
             $line,
         );
     }
@@ -323,30 +350,33 @@ class LoggerServiceTest extends TestCase
 
     /**
      * A request can send any bytes. The pattern which reads UTF-8 can not read these, and they must not get a
-     * disallowed character past it, a multi-byte one included, or cost the line altogether.
+     * disallowed character past it, a multi-byte one included, or cost the line altogether. The context stays as it is.
      */
     #[DataProvider('disallowedCharacterProvider')]
     public function testKeepsAMessageWhichIsNotUtf8ToOneLine(string $character): void
     {
         $line = $this->lineWrittenBy(
-            fn(LoggerService $logger) => $logger->warning("before\xFE" . $character . 'after', ['value' => 'kept']),
+            fn(LoggerService $logger) => $logger->warning("before\xFE" . $character . 'after', ['name' => 'Ivančić']),
         );
 
         $this->assertOneLine($line, $character);
         $this->assertOneLine($line, "\xFE");
-        $this->assertStringEndsWith('] before after {"value":"kept"}', $line);
+        $this->assertStringEndsWith('] before after {"name":"Ivančić"}', $line);
     }
 
 
     public function testKeepsAContextWhichIsNotUtf8ToOneLine(): void
     {
         $line = $this->lineWrittenBy(
-            fn(LoggerService $logger) => $logger->warning(self::MESSAGE, ['value' => "before\xFF\nafter", 'next' => 1]),
+            fn(LoggerService $logger) => $logger->warning(
+                self::MESSAGE,
+                ['value' => "before\xFF\nafter", "key\xFF" => 1],
+            ),
         );
 
         $this->assertOneLine($line, "\n");
         $this->assertOneLine($line, "\xFF");
-        $this->assertStringEndsWith(self::MESSAGE . " {\"value\":\"before\u{FFFD}\\nafter\",\"next\":1}", $line);
+        $this->assertStringEndsWith(self::MESSAGE . " {\"value\":\"before\u{FFFD}\\nafter\",\"key\u{FFFD}\":1}", $line);
     }
 
 
@@ -395,50 +425,164 @@ class LoggerServiceTest extends TestCase
 
 
     /**
-     * The entry is worth more than one value in its context: the line is written, and the values JSON can encode
-     * are in it.
+     * What JSON has no form for is there as text, and does not cost the entry, or pass for another value.
      */
-    #[DataProvider('contextJsonCanNotEncodeProvider')]
-    public function testStillWritesAContextJsonCanNotEncode(mixed $value): void
+    #[DataProvider('valueJsonHasNoFormForProvider')]
+    public function testWritesAValueJsonHasNoFormForAsText(mixed $value, string $expected): void
     {
-        $line = $this->lineWrittenBy(
-            fn(LoggerService $logger) => $logger->warning(self::MESSAGE, ['fine' => 'kept', 'other' => $value]),
-        );
+        $this->expectOneLine(Logger::WARNING, self::MESSAGE . ' {"fine":"kept","other":"' . $expected . '"}');
 
-        $this->assertOneLine($line, "\n");
-        $this->assertStringContainsString(self::MESSAGE . ' {"fine":"kept","other":', $line);
+        $this->sut()->warning(self::MESSAGE, ['fine' => 'kept', 'other' => $value]);
     }
 
 
     /**
-     * @return array<string,array{mixed}>
+     * @return array<string,array{mixed,string}>
      */
-    public static function contextJsonCanNotEncodeProvider(): array
+    public static function valueJsonHasNoFormForProvider(): array
     {
         return [
-            'infinity' => [INF],
-            'not a number' => [NAN],
-            'a resource' => [fopen('php://memory', 'r')],
+            'infinity' => [INF, 'INF'],
+            'negative infinity' => [-INF, '-INF'],
+            'not a number' => [NAN, 'NAN'],
+            'a resource' => [fopen('php://memory', 'r'), 'resource (stream)'],
         ];
     }
 
 
-    /**
-     * The same past the depth JSON allows, built here because PHPUnit can not export such a value from a provider.
-     */
-    public function testStillWritesAContextNestedPastTheDepthJsonAllows(): void
+    public function testWritesPlainValuesAsJsonHasThem(): void
     {
-        $tooDeep = 'bottom';
-        for ($depth = 0; $depth < 600; $depth++) {
-            $tooDeep = [$tooDeep];
-        }
-
-        $line = $this->lineWrittenBy(
-            fn(LoggerService $logger) => $logger->warning(self::MESSAGE, ['fine' => 'kept', 'other' => $tooDeep]),
+        $this->expectOneLine(
+            Logger::WARNING,
+            self::MESSAGE . ' {"null":null,"true":true,"int":1,"float":1.5,"whole":1.0,"list":[]}',
         );
 
-        $this->assertOneLine($line, "\n");
-        $this->assertStringContainsString(self::MESSAGE . ' {"fine":"kept","other":', $line);
+        $this->sut()->warning(
+            self::MESSAGE,
+            ['null' => null, 'true' => true, 'int' => 1, 'float' => 1.5, 'whole' => 1.0, 'list' => []],
+        );
+    }
+
+
+    /**
+     * Arrays one in another are written up to the hundredth, the context itself being the first, so that a reader with
+     * a limit of its own can still read the rest of the context.
+     */
+    public function testWritesAContextUpToAHundredLevels(): void
+    {
+        $line = $this->lineWrittenBy(
+            fn(LoggerService $logger) => $logger->warning(
+                self::MESSAGE,
+                ['fits' => $this->nested(99), 'other' => $this->nested(100), 'deep' => $this->nested(600)],
+            ),
+        );
+
+        $context = $this->contextIn($line);
+        $this->assertSame(['fits', 'other', 'deep'], array_keys($context));
+        $this->assertSame($this->nested(99), $context['fits']);
+        $this->assertSame($this->nested(99, '(nested too deeply)'), $context['other']);
+        $this->assertSame($context['other'], $context['deep']);
+    }
+
+
+    /**
+     * A context can hold references. What is behind them is the caller's, and stays as it was: a variable, and a
+     * property whose type would not even take the text.
+     */
+    public function testLeavesWhatAContextRefersToAsItWas(): void
+    {
+        $result = new Result('some-rule', 'value');
+        $variable = $result;
+        $owner = new class ($result) {
+            public function __construct(public Result $property)
+            {
+            }
+        };
+        $list = [$result];
+
+        $line = $this->lineWrittenBy(
+            function (LoggerService $logger) use (&$variable, $owner, &$list): void {
+                $logger->warning(
+                    self::MESSAGE,
+                    ['variable' => &$variable, 'property' => &$owner->property, 'list' => &$list],
+                );
+            },
+        );
+
+        $this->assertSame(3, substr_count($line, 'Result::__set_state'));
+        $this->assertSame($result, $variable);
+        $this->assertSame($result, $owner->property);
+        $this->assertSame([$result], $list);
+    }
+
+
+    /**
+     * However often it does. An array which is only there twice is written twice.
+     */
+    public function testStillWritesAnArrayWhichHoldsItself(): void
+    {
+        $context = ['fine' => 'kept'];
+        $context['itself'] = &$context;
+        $context['again'] = &$context;
+        $shared = ['value'];
+
+        $line = $this->lineWrittenBy(
+            function (LoggerService $logger) use (&$context, &$shared): void {
+                $logger->warning(self::MESSAGE, ['holds' => &$context, 'one' => &$shared, 'two' => &$shared]);
+            },
+        );
+
+        $this->assertSame(
+            [
+                'holds' => ['fine' => 'kept', 'itself' => '(refers to itself)', 'again' => '(refers to itself)'],
+                'one' => ['value'],
+                'two' => ['value'],
+            ],
+            $this->contextIn($line),
+        );
+    }
+
+
+    /**
+     * The caller may log what it got before it asks why JSON could not be read.
+     */
+    public function testLeavesTheLastJsonErrorOfTheCaller(): void
+    {
+        json_decode('{');
+        $this->assertSame(JSON_ERROR_SYNTAX, json_last_error());
+
+        $this->sut()->warning(self::MESSAGE, ['value' => "before\u{202E}after"]);
+
+        $this->assertSame(JSON_ERROR_SYNTAX, json_last_error());
+        json_decode('{}');
+    }
+
+
+    /**
+     * An array in as many arrays, itself included, as the levels say.
+     */
+    protected function nested(int $levels, mixed $bottom = []): array
+    {
+        $nested = $bottom;
+        for ($level = is_array($bottom) ? 1 : 0; $level < $levels; $level++) {
+            $nested = [$nested];
+        }
+
+        return (array)$nested;
+    }
+
+
+    /**
+     * The context as a reader of the log gets it, with the limits json_decode() has by default.
+     *
+     * @return array<array-key,mixed>
+     */
+    protected function contextIn(string $line): array
+    {
+        $context = json_decode(substr($line, (int)strpos($line, '{"')), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertIsArray($context);
+
+        return $context;
     }
 
 
