@@ -3,6 +3,26 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.8.0 to 6.8.1
+
+A log entry of the module is on one line, so that what another party sends can't look
+like an entry of its own. In earlier versions, a line break in it went to the log as it
+was. The server of a client could send one in its response to a back-channel logout
+request. With OpenID Federation enabled, anyone could put one into an entity identifier
+which the OP looks up. This is about the log only: what the OP accepts or refuses is the
+same as in 6.8.0.
+
+No configuration change is required. If a program reads these log entries, adjust it:
+
+- In the message, a line break, any other control character, and an invisible formatting
+character, such as one that changes the direction of the text, are replaced with a
+space. Several in a row become one space. A message which is not valid UTF-8 keeps its
+printable ASCII characters only.
+- The array after the message is JSON, and no longer the output of `var_export()`. The
+characters above are JSON escapes there, such as `\n`, and bytes which are not valid
+UTF-8 are U+FFFD. An object in the array is a string with the output of `var_export()`,
+and what is more than 100 arrays deep is `(nested too deeply)`.
+
 ## Version 6.7 to 6.8
 
 `simplesamlphp/openid`, the library the module uses for OpenID Federation and
@@ -75,9 +95,10 @@ the one chain which was cached leaves relying parties out.
 
 In the text of the library's log messages, what comes from another party, such as an
 entity identifier, is on one line, and cut after 500 characters at most. Most of it is
-in double quotes. The array printed after a message still has it as it is. What the OP
-fetches is no longer logged when it is fetched, but at the debug level, entity
-configurations, Trust Marks and trust chains still are when the OP evaluates them.
+in double quotes. In 6.8.0, the array printed after a message still has it as it is, line
+breaks included (see "Version 6.8.0 to 6.8.1"). What the OP fetches is no longer logged
+when it is fetched, but at the debug level, entity configurations, Trust Marks and trust
+chains still are when the OP evaluates them.
 
 ## Version 6.7.0 to 6.7.1
 
