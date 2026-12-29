@@ -118,7 +118,7 @@ class ClientController
         $this->clientRepository->update($client, $authedUserId);
 
         $message = Translate::noop('Client secret has been reset.');
-        $this->logger->info($message, $client->getState());
+        $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
         $this->sessionMessagesService->addMessage($message);
 
         return $this->routes->newRedirectResponseToModuleUrl(
@@ -145,7 +145,7 @@ class ClientController
         $this->clientRepository->delete($client, $authedUserId);
 
         $message = Translate::noop('Client has been deleted.');
-        $this->logger->warning($message, $client->getState());
+        $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
         $this->sessionMessagesService->addMessage($message);
 
         return $this->routes->newRedirectResponseToModuleUrl(
@@ -181,14 +181,14 @@ class ClientController
 
             if ($this->clientRepository->findById($client->getIdentifier())) {
                 $message = Translate::noop('Client with generated ID already exists.');
-                $this->logger->warning($message, $client->getState());
+                $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
             } elseif (
                 ($entityIdentifier = $client->getEntityIdentifier()) &&
                 $this->clientRepository->findByEntityIdentifier($entityIdentifier)
             ) {
                 $message = Translate::noop('Client with given entity identifier already exists.');
-                $this->logger->warning($message, $client->getState());
+                $this->logger->warning($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
             } else {
                 $this->clientRepository->add($client);
@@ -199,7 +199,7 @@ class ClientController
                 /** @var string[] $allowedOrigins */
                 $this->allowedOriginRepository->set($client->getIdentifier(), $allowedOrigins);
                 $message = Translate::noop('Client has been added.');
-                $this->logger->info($message, $client->getState());
+                $this->logger->info($message, [ParametersEnum::ClientId->value => $client->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
 
                 return $this->routes->newRedirectResponseToModuleUrl(
@@ -263,7 +263,7 @@ class ClientController
                 $updatedClient->getIdentifier() !== $clientByEntityIdentifier->getIdentifier()
             ) {
                 $message = Translate::noop('Client with given entity identifier already exists.');
-                $this->logger->warning($message, $updatedClient->getState());
+                $this->logger->warning($message, [ParametersEnum::ClientId->value => $updatedClient->getIdentifier()]);
                 $this->sessionMessagesService->addMessage($message);
             } else {
                 $authedUserId = $this->authorization->isAdmin() ? null : $this->authorization->getUserId();

@@ -3,6 +3,37 @@
 This is an upgrade guide from versions 1 → 6. Review the changes and
 apply those relevant to your deployment.
 
+## Version 6.8.1 to 6.8.2
+
+A security fix. Some actions in OIDC > Client Registry wrote the secret of the client to
+the log, in plain text. The log has the client ID only now. All versions from 6.0.0 to
+6.8.1 are affected. No configuration change is required.
+
+The log of an earlier version can still have such secrets. If anyone who should not know
+them has, or has had, access to the log or to a copy of it, such as in a backup or in a
+central log system, replace them:
+
+1. Upgrade every node first, since an earlier version can write the new secret to the log
+too.
+2. Look for these messages in the log. The array after the message has the client ID under
+`id`.
+    - "Client has been added." and "Client secret has been reset.": these are in the log
+    if `logging.level` in `config.php` was `INFO` or `DEBUG`, or was not set.
+    - "Client has been deleted.", "Client with given entity identifier already exists."
+    and "Client with generated ID already exists.": these are in the log at `WARNING` and
+    `NOTICE` too, which is the level in the configuration template of SimpleSAMLphp.
+3. In OIDC > Client Registry, reset the secret of each of these clients which is still
+there. If you can't search all of the log, do this for every confidential client.
+4. With a protocol cache, wait until the earlier copies of these clients have expired. Until
+then, a node can use such a copy, with the old secret. This takes 10 minutes, unless you
+set another time in `ModuleConfig::OPTION_PROTOCOL_CLIENT_ENTITY_CACHE_DURATION`.
+5. Give each client its new secret, as the registry shows it now.
+
+The registry shows no secret for a public client, which does not authenticate with it, but
+the log can have it. If you make such a client confidential later, disable it in the same
+change, then reset its secret, and then enable it. With a protocol cache, wait as in step 4
+after each of these changes.
+
 ## Version 6.8.0 to 6.8.1
 
 A log entry of the module is on one line, so that what another party sends can't look

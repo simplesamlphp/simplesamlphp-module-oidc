@@ -217,6 +217,9 @@ class ClientControllerTest extends TestCase
         $this->clientEntityMock->expects($this->once())->method('restoreSecret');
         $this->clientRepositoryMock->expects($this->once())->method('update')
             ->with($this->clientEntityMock);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->loggerMock->expects($this->once())->method('info')
+            ->with('Client secret has been reset.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('secret'));
 
@@ -252,6 +255,9 @@ class ClientControllerTest extends TestCase
         $this->clientEntityMock->expects($this->once())->method('getSecret')->willReturn('123');
         $this->clientRepositoryMock->expects($this->once())->method('findById')->with('clientId')
             ->willReturn($this->clientEntityMock);
+        $this->clientEntityMock->method('getIdentifier')->willReturn('clientId');
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client has been deleted.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('deleted'));
         $this->clientRepositoryMock->expects($this->once())->method('delete')
@@ -286,6 +292,8 @@ class ClientControllerTest extends TestCase
         $this->clientEntityFactoryMock->expects($this->once())->method('fromData')
         ->willReturn($this->clientEntityMock);
 
+        $this->loggerMock->expects($this->once())->method('info')
+            ->with('Client has been added.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('added'));
 
@@ -319,6 +327,8 @@ class ClientControllerTest extends TestCase
         $this->clientRepositoryMock->expects($this->once())->method('findById')
             ->willReturn($this->createMock(ClientEntityInterface::class));
 
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client with generated ID already exists.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('exists'));
 
@@ -339,6 +349,8 @@ class ClientControllerTest extends TestCase
         $this->clientRepositoryMock->expects($this->once())->method('findByEntityIdentifier')
             ->willReturn($this->createMock(ClientEntityInterface::class));
 
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client with given entity identifier already exists.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
             ->with($this->stringContains('exists'));
 
@@ -454,6 +466,8 @@ class ClientControllerTest extends TestCase
         $this->clientRepositoryMock->expects($this->never())->method('update');
         $this->allowedOriginRepositoryMock->expects($this->never())->method('set');
 
+        $this->loggerMock->expects($this->once())->method('warning')
+            ->with('Client with given entity identifier already exists.', ['client_id' => 'clientId']);
         $this->sessionMessagesServiceMock->expects($this->once())->method('addMessage')
         ->with($this->stringContains('exists'));
 
